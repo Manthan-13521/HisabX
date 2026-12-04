@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
-import { BookOpenCheck, Lock, AlertCircle, ShieldAlert, Loader2 } from "lucide-react";
+import { BookOpenCheck, CloudDownload, Lock, AlertCircle, ShieldAlert, Loader2 } from "lucide-react";
 import toast from "react-hot-toast";
+import { CloudRecoveryModal } from "../components/CloudRecoveryModal";
 import { useAuth } from "../lib/auth";
 import { ipc, parseIpcError } from "../lib/ipc";
 
@@ -13,6 +14,7 @@ export function LoginPage() {
   const [restorePath, setRestorePath] = useState("");
   const [confirmRestoreText, setConfirmRestoreText] = useState("");
   const [restoring, setRestoring] = useState(false);
+  const [cloudRecoverOpen, setCloudRecoverOpen] = useState(false);
 
   const dbBroken = status && !status.dbIntegrityOk;
 
@@ -163,10 +165,31 @@ export function LoginPage() {
           </button>
         </form>
 
+        {status?.canCloudRecoverOnLogin && (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setCloudRecoverOpen(true)}
+              className="w-full py-2 px-3 rounded-xl border border-brand/40 bg-brand/10 hover:bg-brand/20 text-xs font-semibold text-brand inline-flex items-center justify-center gap-1.5"
+            >
+              <CloudDownload className="w-4 h-4" /> Recover Business from Cloud Backup
+            </button>
+          </div>
+        )}
+
         <div className="text-center text-xs text-muted pt-2 border-t border-border">
           100% Offline • Encrypted Argon2id Session • Local SQLite WAL
         </div>
       </div>
+
+      <CloudRecoveryModal
+        open={cloudRecoverOpen}
+        onClose={() => setCloudRecoverOpen(false)}
+        mode="login"
+        onRestored={async () => {
+          await refreshStatus();
+        }}
+      />
     </div>
   );
 }

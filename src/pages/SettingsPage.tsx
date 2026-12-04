@@ -16,6 +16,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import toast from "react-hot-toast";
+import { CloudBackupSection } from "../components/CloudBackupSection";
 import { Modal } from "../components/Modal";
 import {
   downloadExportResult,
@@ -737,6 +738,9 @@ export function SettingsPage() {
           </div>
         </div>
       </div>
+
+      {/* 4. Dual Cloud Backup & Disaster Recovery */}
+      <CloudBackupSection />
 
       <Modal
         open={Boolean(pendingRestoreTarget)}

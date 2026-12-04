@@ -74,6 +74,7 @@ export interface AuthStatusResponse {
   dbIntegrityOk: boolean;
   dbIntegrityError?: string;
   startupWarnings: string[];
+  canCloudRecoverOnLogin?: boolean;
 }
 
 export interface BusinessProfile {
@@ -792,6 +793,96 @@ export interface PreRestoreEntry {
   valid: boolean;
 }
 
+export type CloudProviderKind = "google_drive" | "cloudflare_r2";
+
+export interface CloudRemoteBackup {
+  provider: CloudProviderKind | string;
+  remoteId: string;
+  remoteName: string;
+  businessId: string;
+  businessName: string;
+  backupId: string;
+  createdAt: string;
+  ciphertextSizeBytes: number;
+  plaintextSizeBytes: number;
+  ciphertextSha256: string;
+  manifestSha256: string;
+  datasetFingerprint: string;
+  verified: boolean;
+}
+
+export interface CloudProviderStatusView {
+  provider: CloudProviderKind | string;
+  enabled: boolean;
+  connected: boolean;
+  accountLabel: string;
+  status: string;
+  lastSyncAt?: string | null;
+  lastSuccessAt?: string | null;
+  nextScheduledAt?: string | null;
+  activeBackupCount: number;
+  retentionLimit: number;
+  totalBytesUsed: number;
+  quotaTotalBytes?: number | null;
+  quotaUsedBytes?: number | null;
+  estimatedRotationPeakBytes: number;
+  quotaWarning?: string | null;
+  pendingUpload: boolean;
+  pendingReason: string;
+  lastError?: string | null;
+  consecutiveFailures: number;
+  backups: CloudRemoteBackup[];
+}
+
+export interface CloudBackupOverview {
+  autoCloudEnabled: boolean;
+  intervalHours: number;
+  recoveryKeyConfigured: boolean;
+  currentDataFingerprint: string;
+  dataChangedSinceLastCloud: boolean;
+  outdatedWarning?: string | null;
+  googleClientId: string;
+  googleEndpointOverride: string;
+  r2AccountId: string;
+  r2BucketName: string;
+  r2EndpointOverride: string;
+  googleDrive: CloudProviderStatusView;
+  cloudflareR2: CloudProviderStatusView;
+}
+
+export interface UpdateCloudSettingsInput {
+  autoCloudEnabled?: boolean;
+  intervalHours?: number;
+  googleClientId?: string;
+  googleClientSecret?: string;
+  googleEndpointOverride?: string;
+}
+
+export interface SaveR2ConfigInput {
+  accountId: string;
+  bucketName: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  endpointOverride?: string;
+  enabled?: boolean;
+}
+
+export interface ProviderSyncOutcome {
+  provider: string;
+  success: boolean;
+  rotatedDeletedCount: number;
+  activeCount: number;
+  totalBytesUsed: number;
+  error?: string | null;
+}
+
+export interface CloudSyncRunResult {
+  skippedUnchanged: boolean;
+  backupId?: string | null;
+  googleResult?: ProviderSyncOutcome | null;
+  r2Result?: ProviderSyncOutcome | null;
+}
+
 export interface DiagnosticsResponse {
   dataDir: string;
   backupsDir: string;
@@ -973,6 +1064,93 @@ export const ipc = {
       backupPath,
       password: options?.password ?? null,
       confirmText: options?.confirmText ?? null,
+    }),
+
+  // Dual Cloud Backup & Disaster Recovery
+  getCloudOverview: () => authedInvoke<CloudBackupOverview>("cmd_get_cloud_overview"),
+  updateCloudSettings: (input: UpdateCloudSettingsInput) =>
+    authedInvoke<CloudBackupOverview>("cmd_update_cloud_settings", { input }),
+  setCloudRecoveryPassword: (password: string) =>
+    authedInvoke<CloudBackupOverview>("cmd_set_cloud_recovery_password", { password }),
+  verifyCloudRecoveryPassword: (password: string) =>
+    authedInvoke<boolean>("cmd_verify_cloud_recovery_password", { password }),
+  connectGoogleDrive: (clientId: string, clientSecret?: string, endpointOverride?: string) =>
+    authedInvoke<CloudBackupOverview>("cmd_connect_google_drive", {
+      clientId,
+      clientSecret,
+      endpointOverride,
+    }),
+  disconnectGoogleDrive: () => authedInvoke<CloudBackupOverview>("cmd_disconnect_google_drive"),
+  saveAndTestR2: (input: SaveR2ConfigInput) =>
+    authedInvoke<CloudBackupOverview>("cmd_save_and_test_r2", { input }),
+  disconnectR2: () => authedInvoke<CloudBackupOverview>("cmd_disconnect_r2"),
+  runCloudBackupNow: (providers?: CloudProviderKind[]) =>
+    authedInvoke<CloudSyncRunResult>("cmd_run_cloud_backup_now", { providers }),
+  discoverCloudBackups: (
+    provider: CloudProviderKind,
+    r2Override?: SaveR2ConfigInput,
+    allBusinesses = false,
+  ) =>
+    authedInvoke<CloudRemoteBackup[]>("cmd_discover_cloud_backups", {
+      provider,
+      r2Override,
+      allBusinesses,
+    }),
+  restoreFromCloud: (
+    provider: CloudProviderKind,
+    backup: CloudRemoteBackup,
+    recoveryPassword: string,
+    pin: string,
+    confirmText: string,
+    r2Override?: SaveR2ConfigInput,
+  ) =>
+    authedInvoke<string>("cmd_restore_from_cloud", {
+      provider,
+      backup,
+      recoveryPassword,
+      pin,
+      confirmText,
+      r2Override,
+    }),
+  loginConnectGoogleDrive: (clientId: string, clientSecret?: string, endpointOverride?: string) =>
+    invoke<{ email: string }>("cmd_login_connect_google_drive", {
+      clientId,
+      clientSecret,
+      endpointOverride,
+    }),
+  loginDiscoverCloudBackups: (
+    provider: CloudProviderKind,
+    options?: {
+      googleClientId?: string;
+      googleEndpointOverride?: string;
+      r2Config?: SaveR2ConfigInput;
+    },
+  ) =>
+    invoke<CloudRemoteBackup[]>("cmd_login_discover_cloud_backups", {
+      provider,
+      googleClientId: options?.googleClientId,
+      googleEndpointOverride: options?.googleEndpointOverride,
+      r2Config: options?.r2Config,
+    }),
+  loginRestoreFromCloud: (
+    provider: CloudProviderKind,
+    backup: CloudRemoteBackup,
+    recoveryPassword: string,
+    confirmText: string,
+    options?: {
+      googleClientId?: string;
+      googleEndpointOverride?: string;
+      r2Config?: SaveR2ConfigInput;
+    },
+  ) =>
+    invoke<string>("cmd_login_restore_from_cloud", {
+      provider,
+      backup,
+      recoveryPassword,
+      confirmText,
+      googleClientId: options?.googleClientId,
+      googleEndpointOverride: options?.googleEndpointOverride,
+      r2Config: options?.r2Config,
     }),
   getDiagnostics: () => authedInvoke<DiagnosticsResponse>("cmd_get_diagnostics"),
   getShortcuts: () => authedInvoke<ShortcutBinding[]>("cmd_get_shortcuts"),

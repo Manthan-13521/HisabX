@@ -427,7 +427,7 @@ pub fn stage_pre_restore_backup(
     Ok(verified_dir)
 }
 
-fn has_active_restore_work(paths: &DbPaths) -> AppResult<bool> {
+pub fn has_active_restore_work(paths: &DbPaths) -> AppResult<bool> {
     if restore_pending(&paths.data_dir)? {
         return Ok(true);
     }

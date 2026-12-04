@@ -1,5 +1,6 @@
 use crate::auth::DEFAULT_BOOTSTRAP_ARGON2_HASH;
 use crate::backup;
+use crate::cloud::secrets::{OsKeyringStore, SecretStore};
 use crate::dataset_lock::DatasetLock;
 use crate::db::{open_connection, open_existing_connection, run_migrations, seed_defaults, DbPaths};
 use crate::error::{AppError, AppResult};
@@ -8,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 fn has_recovery_artifacts(paths: &DbPaths, initialized_marker: &Path) -> AppResult<bool> {
     if initialized_marker.try_exists()?
@@ -43,6 +44,8 @@ pub struct AppState {
     pub paths: DbPaths,
     pub conn: Mutex<Option<Connection>>,
     pub backup_lock: Mutex<()>,
+    pub cloud_sync_lock: Mutex<()>,
+    pub secrets: Arc<dyn SecretStore>,
     pub db_integrity_ok: Mutex<bool>,
     pub db_integrity_error: Mutex<Option<String>>,
     pub startup_warnings: Mutex<Vec<String>>,
@@ -51,6 +54,17 @@ pub struct AppState {
 
 impl AppState {
     pub fn initialize(data_dir: PathBuf) -> AppResult<Self> {
+        let ns = data_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "default".into());
+        Self::initialize_with_secrets(data_dir, Arc::new(OsKeyringStore::new(ns)))
+    }
+
+    pub fn initialize_with_secrets(
+        data_dir: PathBuf,
+        secrets: Arc<dyn SecretStore>,
+    ) -> AppResult<Self> {
         let mut dataset_lock = DatasetLock::shared(&data_dir)?;
         if backup::restore_pending(&data_dir)? {
             dataset_lock.release()?;
@@ -109,10 +123,22 @@ impl AppState {
             Err(e) => return Err(e),
         }
 
+        // Best-effort cleanup of interrupted cloud upload/restore temporary staging folders
+        if let Ok(entries) = fs::read_dir(&paths.data_dir) {
+            for e in entries.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.starts_with(".cloud-staging-") || n.starts_with(".cloud-restore-stage-") {
+                    let _ = fs::remove_dir_all(e.path());
+                }
+            }
+        }
+
         Ok(Self {
             paths,
             conn: Mutex::new(active_conn),
             backup_lock: Mutex::new(()),
+            cloud_sync_lock: Mutex::new(()),
+            secrets,
             db_integrity_ok: Mutex::new(db_integrity_ok),
             db_integrity_error: Mutex::new(db_integrity_error),
             startup_warnings: Mutex::new(startup_warnings),

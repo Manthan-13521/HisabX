@@ -27,6 +27,7 @@ pub struct AuthStatusResponse {
     pub db_integrity_ok: bool,
     pub db_integrity_error: Option<String>,
     pub startup_warnings: Vec<String>,
+    pub can_cloud_recover_on_login: bool,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

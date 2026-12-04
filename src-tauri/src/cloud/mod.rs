@@ -1,0 +1,211 @@
+//! Automatic Dual Cloud Backup & Disaster Recovery (Google Drive + Cloudflare R2).
+//!
+//! Architecture:
+//!   - Strict independent 2-backup retention per provider (Google Drive: 2, Cloudflare R2: 2).
+//!   - Portable AES-256-GCM + Argon2id `.hisab.enc` encrypted archives.
+//!   - OS Credential Storage via `keyring` (`secrets.rs`).
+//!   - Independent upload state & retry persistence (`sync.rs`).
+
+pub mod crypto;
+pub mod google_drive;
+pub mod r2;
+pub mod secrets;
+pub mod sync;
+
+use crate::error::{AppError, AppResult};
+use chrono::{DateTime, Utc};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const CLOUD_RETENTION_KEEP_COUNT: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudProviderKind {
+    GoogleDrive,
+    CloudflareR2,
+}
+
+impl CloudProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CloudProviderKind::GoogleDrive => "google_drive",
+            CloudProviderKind::CloudflareR2 => "cloudflare_r2",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            CloudProviderKind::GoogleDrive => "Google Drive",
+            CloudProviderKind::CloudflareR2 => "Cloudflare R2",
+        }
+    }
+
+    pub fn from_str(s: &str) -> AppResult<Self> {
+        match s.trim() {
+            "google_drive" => Ok(CloudProviderKind::GoogleDrive),
+            "cloudflare_r2" => Ok(CloudProviderKind::CloudflareR2),
+            other => Err(AppError::Validation(format!(
+                "Unsupported cloud provider: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRemoteBackup {
+    pub provider: String,
+    pub remote_id: String,
+    pub remote_name: String,
+    pub business_id: String,
+    pub business_name: String,
+    pub backup_id: String,
+    pub created_at: String,
+    pub ciphertext_size_bytes: u64,
+    pub plaintext_size_bytes: u64,
+    pub ciphertext_sha256: String,
+    pub manifest_sha256: String,
+    pub dataset_fingerprint: String,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudProviderStatusView {
+    pub provider: String,
+    pub enabled: bool,
+    pub connected: bool,
+    pub account_label: String,
+    pub status: String,
+    pub last_sync_at: Option<String>,
+    pub last_success_at: Option<String>,
+    pub next_scheduled_at: Option<String>,
+    pub active_backup_count: usize,
+    pub retention_limit: usize,
+    pub total_bytes_used: u64,
+    pub quota_total_bytes: Option<u64>,
+    pub quota_used_bytes: Option<u64>,
+    pub estimated_rotation_peak_bytes: u64,
+    pub quota_warning: Option<String>,
+    pub pending_upload: bool,
+    pub pending_reason: String,
+    pub last_error: Option<String>,
+    pub consecutive_failures: i64,
+    pub backups: Vec<CloudRemoteBackup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudBackupOverview {
+    pub auto_cloud_enabled: bool,
+    pub interval_hours: i64,
+    pub recovery_key_configured: bool,
+    pub current_data_fingerprint: String,
+    pub data_changed_since_last_cloud: bool,
+    pub outdated_warning: Option<String>,
+    pub google_client_id: String,
+    pub google_endpoint_override: String,
+    pub r2_account_id: String,
+    pub r2_bucket_name: String,
+    pub r2_endpoint_override: String,
+    pub google_drive: CloudProviderStatusView,
+    pub cloudflare_r2: CloudProviderStatusView,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCloudSettingsInput {
+    pub auto_cloud_enabled: Option<bool>,
+    pub interval_hours: Option<i64>,
+    pub google_client_id: Option<String>,
+    pub google_client_secret: Option<String>,
+    pub google_endpoint_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveR2ConfigInput {
+    pub account_id: String,
+    pub bucket_name: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub endpoint_override: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSyncRunResult {
+    pub skipped_unchanged: bool,
+    pub backup_id: Option<String>,
+    pub google_result: Option<ProviderSyncOutcome>,
+    pub r2_result: Option<ProviderSyncOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSyncOutcome {
+    pub provider: String,
+    pub success: bool,
+    pub rotated_deleted_count: usize,
+    pub active_count: usize,
+    pub total_bytes_used: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleOAuthTokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: String,
+}
+
+/// Computes a deterministic SHA-256 fingerprint across all business accounting tables
+/// so the scheduler knows when data actually changed since the previous cloud upload.
+pub fn compute_dataset_fingerprint(conn: &Connection) -> AppResult<String> {
+    let queries = [
+        ("biz", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM business_profile"),
+        ("cust", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM customers"),
+        ("prod", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM product_catalog"),
+        ("tx", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM transactions"),
+        ("inv", "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM invoices"),
+        ("exp", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM expenses"),
+        ("lab", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM labour_staff"),
+        ("att", "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM labour_attendance"),
+        ("adv", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM labour_advance_entries"),
+        ("pay", "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM labour_payments"),
+        ("doc", "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM attachments WHERE status='COMMITTED'"),
+    ];
+    let mut h = Sha256::new();
+    for (tag, sql) in queries {
+        let (cnt, max_ts): (i64, String) = conn
+            .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap_or((0, String::new()));
+        h.update(tag.as_bytes());
+        h.update(b":");
+        h.update(cnt.to_string().as_bytes());
+        h.update(b":");
+        h.update(max_ts.as_bytes());
+        h.update(b";");
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Deterministic sorting of managed cloud backups (newest verified backup first).
+pub fn sort_remote_backups_desc(list: &mut [CloudRemoteBackup]) {
+    list.sort_by(|a, b| {
+        let dt_a = DateTime::parse_from_rfc3339(&a.created_at)
+            .ok()
+            .map(|d| d.with_timezone(&Utc));
+        let dt_b = DateTime::parse_from_rfc3339(&b.created_at)
+            .ok()
+            .map(|d| d.with_timezone(&Utc));
+        dt_b.cmp(&dt_a)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| b.backup_id.cmp(&a.backup_id))
+            .then_with(|| b.remote_id.cmp(&a.remote_id))
+    });
+}

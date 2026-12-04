@@ -473,6 +473,50 @@ function installDefaultInvokeMocks() {
         return Promise.resolve([]);
       case "cmd_list_pre_restores":
         return Promise.resolve([]);
+      case "cmd_get_cloud_overview":
+        return Promise.resolve({
+          autoCloudEnabled: true,
+          intervalHours: 6,
+          recoveryKeyConfigured: true,
+          currentDataFingerprint: "fp_1",
+          dataChangedSinceLastCloud: false,
+          outdatedWarning: null,
+          googleClientId: "",
+          googleEndpointOverride: "",
+          r2AccountId: "",
+          r2BucketName: "",
+          r2EndpointOverride: "",
+          googleDrive: {
+            provider: "google_drive",
+            enabled: true,
+            connected: true,
+            accountLabel: "owner@hisab.example",
+            status: "IDLE",
+            activeBackupCount: 2,
+            retentionLimit: 2,
+            totalBytesUsed: 128 * 1024 * 1024,
+            estimatedRotationPeakBytes: 192 * 1024 * 1024,
+            pendingUpload: false,
+            pendingReason: "",
+            consecutiveFailures: 0,
+            backups: [],
+          },
+          cloudflareR2: {
+            provider: "cloudflare_r2",
+            enabled: false,
+            connected: false,
+            accountLabel: "",
+            status: "DISABLED",
+            activeBackupCount: 0,
+            retentionLimit: 2,
+            totalBytesUsed: 0,
+            estimatedRotationPeakBytes: 1024,
+            pendingUpload: false,
+            pendingReason: "",
+            consecutiveFailures: 0,
+            backups: [],
+          },
+        });
       case "cmd_get_diagnostics":
         return Promise.resolve({
           dataDir: "/tmp/hisab-data",
@@ -734,15 +778,28 @@ describe("Hisab primary pages render & core interactions", () => {
     });
   });
 
-  it("renders Business Settings with profile, backups, and diagnostics", async () => {
+  it("renders Business Settings with profile, backups, cloud backup cards, and diagnostics", async () => {
     wrap(<SettingsPage />);
     expect(await screen.findByDisplayValue("Sharma Trading Co.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Save Settings/i })).toBeInTheDocument();
+    expect(await screen.findByText("Cloud Backup & Recovery")).toBeInTheDocument();
+    expect(screen.getByText("2 / 2")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Restore from Cloud/i })).toBeInTheDocument();
   });
 
-  it("renders LoginPage and invokes sign-in", async () => {
+  it("renders LoginPage with cloud disaster recovery option when fresh install or damaged DB", async () => {
+    authStatusOverride = {
+      authenticated: false,
+      mustChangePassword: true,
+      dbIntegrityOk: true,
+      canCloudRecoverOnLogin: true,
+      startupWarnings: [],
+    };
     loginMock.mockResolvedValue({ mustChangePassword: false });
     wrap(<LoginPage />, "/login");
+    expect(
+      screen.getByRole("button", { name: /Recover Business from Cloud Backup/i }),
+    ).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText(/Password \/ PIN/i), { target: { value: "hisab123" } });
     const submitBtn = screen.getByRole("button", { name: /Unlock Hisab Vault/i });
     fireEvent.click(submitBtn);

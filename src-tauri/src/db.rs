@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const HISAB_INITIAL_SQL: &str = include_str!("../migrations/001_hisab_initial.sql");
-pub const SCHEMA_VERSION: i64 = 1;
+pub const HISAB_MIGRATION_002_SQL: &str = include_str!("../migrations/002_hisab_cloud_backup.sql");
+pub const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -185,6 +186,25 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                     rusqlite::params![1, "001_hisab_initial", now_str],
                 )?;
             }
+            if current_version < 2 {
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute_batch(HISAB_MIGRATION_002_SQL)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO cloud_backup_settings (id, updated_at) VALUES (1, ?1)",
+                    rusqlite::params![now_str],
+                )?;
+                for prov in ["google_drive", "cloudflare_r2"] {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO cloud_provider_state (provider, status, updated_at)
+                         VALUES (?1, 'DISABLED', ?2)",
+                        rusqlite::params![prov, now_str],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![2, "002_hisab_cloud_backup", now_str],
+                )?;
+            }
             tx.commit()?;
             Ok(())
         })();
@@ -258,6 +278,18 @@ pub fn seed_defaults(conn: &Connection, initial_password_hash: &str) -> AppResul
 
     crate::services::expenses::seed_default_expense_categories_in_tx(conn)?;
     crate::services::accounting::ensure_system_accounts_in_tx(conn)?;
+
+    conn.execute(
+        "INSERT OR IGNORE INTO cloud_backup_settings (id, updated_at) VALUES (1, ?1)",
+        [&now],
+    )?;
+    for prov in ["google_drive", "cloudflare_r2"] {
+        conn.execute(
+            "INSERT OR IGNORE INTO cloud_provider_state (provider, status, updated_at)
+             VALUES (?1, 'DISABLED', ?2)",
+            rusqlite::params![prov, now],
+        )?;
+    }
 
     Ok(())
 }

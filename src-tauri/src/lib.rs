@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod backup;
+pub mod cloud;
 pub mod dataset_lock;
 pub mod db;
 pub mod error;
@@ -65,6 +66,8 @@ fn cmd_auth_status(
         .map_err(|_| "Lock poisoned")?
         .clone();
 
+    let can_cloud_recover = cloud::sync::is_fresh_or_damaged_for_login_recovery(&state);
+
     if !ok {
         return Ok(AuthStatusResponse {
             authenticated: false,
@@ -73,12 +76,15 @@ fn cmd_auth_status(
             db_integrity_ok: false,
             db_integrity_error: err_msg,
             startup_warnings: warnings,
+            can_cloud_recover_on_login: can_cloud_recover,
         });
     }
 
-    state
+    let mut resp = state
         .with_conn(|conn| auth::auth_status(conn, token.as_deref(), ok, err_msg, warnings))
-        .map_err(|e| e.to_ipc_string())
+        .map_err(|e| e.to_ipc_string())?;
+    resp.can_cloud_recover_on_login = can_cloud_recover;
+    Ok(resp)
 }
 
 #[tauri::command]
@@ -1068,6 +1074,282 @@ fn cmd_export_worker_statement_xlsx(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// CLOUD BACKUP & DISASTER RECOVERY
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_get_cloud_overview(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<cloud::CloudBackupOverview, String> {
+    state
+        .with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    cloud::sync::get_cloud_overview(&state).map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_cloud_settings(
+    token: String,
+    input: cloud::UpdateCloudSettingsInput,
+    state: tauri::State<AppState>,
+) -> Result<cloud::CloudBackupOverview, String> {
+    state
+        .with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    cloud::sync::update_cloud_settings(&state, input).map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_set_cloud_recovery_password(
+    token: String,
+    password: String,
+    state: tauri::State<AppState>,
+) -> Result<cloud::CloudBackupOverview, String> {
+    state
+        .with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    cloud::sync::set_recovery_password(&state, password).map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_verify_cloud_recovery_password(
+    token: String,
+    password: String,
+    state: tauri::State<AppState>,
+) -> Result<bool, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            cloud::sync::verify_stored_recovery_password(conn, &password)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+async fn cmd_connect_google_drive(
+    token: String,
+    client_id: String,
+    client_secret: Option<String>,
+    endpoint_override: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<cloud::CloudBackupOverview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        st.with_conn(|conn| auth::require_session(conn, &token))
+            .map_err(|e| e.to_ipc_string())?;
+        cloud::sync::connect_google_drive_oauth(&st, client_id, client_secret, endpoint_override)
+            .map_err(|e| e.to_ipc_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+fn cmd_disconnect_google_drive(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<cloud::CloudBackupOverview, String> {
+    state
+        .with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    cloud::sync::disconnect_google_drive(&state).map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+async fn cmd_save_and_test_r2(
+    token: String,
+    input: cloud::SaveR2ConfigInput,
+    app: tauri::AppHandle,
+) -> Result<cloud::CloudBackupOverview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        st.with_conn(|conn| auth::require_session(conn, &token))
+            .map_err(|e| e.to_ipc_string())?;
+        cloud::sync::save_and_test_r2_config(&st, input).map_err(|e| e.to_ipc_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+fn cmd_disconnect_r2(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<cloud::CloudBackupOverview, String> {
+    state
+        .with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    cloud::sync::disconnect_r2(&state).map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+async fn cmd_run_cloud_backup_now(
+    token: String,
+    providers: Option<Vec<cloud::CloudProviderKind>>,
+    app: tauri::AppHandle,
+) -> Result<cloud::CloudSyncRunResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        st.with_conn(|conn| auth::require_session(conn, &token))
+            .map_err(|e| e.to_ipc_string())?;
+        cloud::sync::run_cloud_sync(&st, true, providers, "manual")
+            .map_err(|e| e.to_ipc_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn cmd_discover_cloud_backups(
+    token: String,
+    provider: cloud::CloudProviderKind,
+    r2_override: Option<cloud::SaveR2ConfigInput>,
+    all_businesses: Option<bool>,
+    app: tauri::AppHandle,
+) -> Result<Vec<cloud::CloudRemoteBackup>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        st.with_conn(|conn| auth::require_session(conn, &token))
+            .map_err(|e| e.to_ipc_string())?;
+        cloud::sync::discover_cloud_backups(&st, provider, r2_override, all_businesses.unwrap_or(false))
+            .map_err(|e| e.to_ipc_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn cmd_restore_from_cloud(
+    token: String,
+    provider: cloud::CloudProviderKind,
+    backup: cloud::CloudRemoteBackup,
+    recovery_password: String,
+    pin: String,
+    confirm_text: String,
+    r2_override: Option<cloud::SaveR2ConfigInput>,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        st.with_conn(|conn| {
+            let account_id = auth::require_session(conn, &token)?;
+            auth::verify_account_password(conn, &account_id, pin)
+        })
+        .map_err(|e| e.to_ipc_string())?;
+        cloud::sync::restore_from_cloud_backup(
+            &st,
+            provider,
+            backup,
+            &recovery_password,
+            &confirm_text,
+            r2_override,
+        )
+        .map_err(|e| e.to_ipc_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn cmd_login_connect_google_drive(
+    client_id: String,
+    client_secret: Option<String>,
+    endpoint_override: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<cloud::google_drive::GoogleQuotaInfoSer, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        if !cloud::sync::is_fresh_or_damaged_for_login_recovery(&st) {
+            return Err(error::AppError::Unauthorized.to_ipc_string());
+        }
+        let info = cloud::google_drive::run_oauth_pkce_flow(
+            st.secrets.as_ref(),
+            &client_id,
+            client_secret.as_deref(),
+            &endpoint_override.unwrap_or_default(),
+        )
+        .map_err(|e| e.to_ipc_string())?;
+        Ok(cloud::google_drive::GoogleQuotaInfoSer { email: info.email })
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn cmd_login_discover_cloud_backups(
+    provider: cloud::CloudProviderKind,
+    google_client_id: Option<String>,
+    google_endpoint_override: Option<String>,
+    r2_config: Option<cloud::SaveR2ConfigInput>,
+    app: tauri::AppHandle,
+) -> Result<Vec<cloud::CloudRemoteBackup>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        if !cloud::sync::is_fresh_or_damaged_for_login_recovery(&st) {
+            return Err(error::AppError::Unauthorized.to_ipc_string());
+        }
+        match provider {
+            cloud::CloudProviderKind::GoogleDrive => cloud::google_drive::list_managed_backups(
+                st.secrets.as_ref(),
+                &google_client_id.unwrap_or_default(),
+                &google_endpoint_override.unwrap_or_default(),
+                None,
+                None,
+            )
+            .map_err(|e| e.to_ipc_string()),
+            cloud::CloudProviderKind::CloudflareR2 => {
+                cloud::sync::discover_cloud_backups(&st, provider, r2_config, true)
+                    .map_err(|e| e.to_ipc_string())
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn cmd_login_restore_from_cloud(
+    provider: cloud::CloudProviderKind,
+    backup: cloud::CloudRemoteBackup,
+    recovery_password: String,
+    confirm_text: String,
+    google_client_id: Option<String>,
+    google_endpoint_override: Option<String>,
+    r2_config: Option<cloud::SaveR2ConfigInput>,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        if !cloud::sync::is_fresh_or_damaged_for_login_recovery(&st) {
+            return Err(error::AppError::Unauthorized.to_ipc_string());
+        }
+        if matches!(provider, cloud::CloudProviderKind::GoogleDrive) {
+            if let Some(cid) = google_client_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let _ = st.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE cloud_backup_settings SET google_client_id = ?1, google_endpoint_override = ?2 WHERE id = 1",
+                        rusqlite::params![cid.trim(), google_endpoint_override.as_deref().unwrap_or("")],
+                    )?;
+                    Ok(())
+                });
+            }
+        }
+        cloud::sync::restore_from_cloud_backup(
+            &st,
+            provider,
+            backup,
+            &recovery_password,
+            &confirm_text,
+            r2_config,
+        )
+        .map_err(|e| e.to_ipc_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // APP ENTRY POINT
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -1100,6 +1382,22 @@ pub fn run() {
                     let st = app_handle.state::<AppState>();
                     st.run_auto_backup_if_due();
                     std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
+            });
+
+            let cloud_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(8));
+                use tauri::Manager;
+                {
+                    let st = cloud_handle.state::<AppState>();
+                    cloud::sync::run_scheduled_cloud_sync_if_due(&st.paths, &st, "startup");
+                }
+                loop {
+                    // Check every 5 minutes for overdue 6h schedule OR pending connectivity recovery retry
+                    std::thread::sleep(std::time::Duration::from_secs(300));
+                    let st = cloud_handle.state::<AppState>();
+                    cloud::sync::run_scheduled_cloud_sync_if_due(&st.paths, &st, "scheduler");
                 }
             });
             Ok(())
@@ -1181,6 +1479,20 @@ pub fn run() {
             cmd_export_worker_statement_pdf,
             cmd_export_analysis_xlsx,
             cmd_export_analysis_pdf,
+            cmd_get_cloud_overview,
+            cmd_update_cloud_settings,
+            cmd_set_cloud_recovery_password,
+            cmd_verify_cloud_recovery_password,
+            cmd_connect_google_drive,
+            cmd_disconnect_google_drive,
+            cmd_save_and_test_r2,
+            cmd_disconnect_r2,
+            cmd_run_cloud_backup_now,
+            cmd_discover_cloud_backups,
+            cmd_restore_from_cloud,
+            cmd_login_connect_google_drive,
+            cmd_login_discover_cloud_backups,
+            cmd_login_restore_from_cloud,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Hisab Desktop")
@@ -1188,6 +1500,8 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 use tauri::Manager;
                 let st = app_handle.state::<AppState>();
+                // Run best-effort shutdown cloud sync if data changed & due (or mark pending cleanly)
+                cloud::sync::run_scheduled_cloud_sync_if_due(&st.paths, &st, "shutdown");
                 st.checkpoint_wal_truncate();
             }
         });

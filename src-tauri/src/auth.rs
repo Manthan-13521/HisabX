@@ -267,6 +267,7 @@ pub fn auth_status(
         db_integrity_ok,
         db_integrity_error,
         startup_warnings,
+        can_cloud_recover_on_login: false,
     })
 }
 

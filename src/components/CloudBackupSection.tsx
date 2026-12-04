@@ -1,0 +1,679 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cloud,
+  CloudDownload,
+  CloudUpload,
+  KeyRound,
+  Loader2,
+  ShieldCheck,
+  Unplug,
+} from "lucide-react";
+import toast from "react-hot-toast";
+import { CloudRecoveryModal } from "./CloudRecoveryModal";
+import { ipc, parseIpcError, type CloudProviderStatusView } from "../lib/ipc";
+import { useAuth } from "../lib/auth";
+
+function formatStorageSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 MB";
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatCloudTs(iso?: string | null): string {
+  if (!iso) return "Never";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 16).replace("T", " ");
+  return d.toLocaleString(undefined, {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function StatusBadge({ view }: { view: CloudProviderStatusView }) {
+  if (!view.enabled || !view.connected) {
+    return (
+      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-surface-hover text-muted">
+        Not Connected
+      </span>
+    );
+  }
+  if (view.status === "AUTH_EXPIRED") {
+    return (
+      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/15 text-rose-400">
+        Auth Expired
+      </span>
+    );
+  }
+  if (view.status === "ERROR") {
+    return (
+      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-400">
+        Retry Pending
+      </span>
+    );
+  }
+  if (view.status === "UPLOADING" || view.status === "ROTATING" || view.status === "VERIFYING") {
+    return (
+      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-brand/15 text-brand">
+        {view.status}
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-400">
+      <CheckCircle2 className="w-3 h-3" /> Connected
+    </span>
+  );
+}
+
+export function CloudBackupSection() {
+  const qc = useQueryClient();
+  const { refreshStatus } = useAuth();
+
+  const [showGoogleSetup, setShowGoogleSetup] = useState(false);
+  const [googleClientId, setGoogleClientId] = useState("");
+  const [googleClientSecret, setGoogleClientSecret] = useState("");
+
+  const [showR2Setup, setShowR2Setup] = useState(false);
+  const [r2AccountId, setR2AccountId] = useState("");
+  const [r2BucketName, setR2BucketName] = useState("");
+  const [r2AccessKeyId, setR2AccessKeyId] = useState("");
+  const [r2SecretKey, setR2SecretKey] = useState("");
+
+  const [recoveryPassword, setRecoveryPassword] = useState("");
+  const [recoveryModalOpen, setRecoveryModalOpen] = useState(false);
+
+  const { data: overview } = useQuery({
+    queryKey: ["cloud-overview"],
+    queryFn: () => ipc.getCloudOverview(),
+  });
+
+  useEffect(() => {
+    if (!overview) return;
+    if (overview.googleClientId && !googleClientId) {
+      setGoogleClientId(overview.googleClientId);
+    }
+    if (overview.r2AccountId && !r2AccountId) {
+      setR2AccountId(overview.r2AccountId);
+    }
+    if (overview.r2BucketName && !r2BucketName) {
+      setR2BucketName(overview.r2BucketName);
+    }
+  }, [overview, googleClientId, r2AccountId, r2BucketName]);
+
+  const invalidateCloud = () => {
+    void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
+    void qc.invalidateQueries({ queryKey: ["backups-list"] });
+  };
+
+  const connectGoogleMut = useMutation({
+    mutationFn: () =>
+      ipc.connectGoogleDrive(
+        googleClientId.trim(),
+        googleClientSecret.trim() || undefined,
+        overview?.googleEndpointOverride || undefined,
+      ),
+    onSuccess: () => {
+      toast.success("Google Drive connected cleanly");
+      setShowGoogleSetup(false);
+      setGoogleClientSecret("");
+      invalidateCloud();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const disconnectGoogleMut = useMutation({
+    mutationFn: () => ipc.disconnectGoogleDrive(),
+    onSuccess: () => {
+      toast.success("Google Drive disconnected");
+      invalidateCloud();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const saveR2Mut = useMutation({
+    mutationFn: () =>
+      ipc.saveAndTestR2({
+        accountId: r2AccountId.trim(),
+        bucketName: r2BucketName.trim(),
+        accessKeyId: r2AccessKeyId.trim(),
+        secretAccessKey: r2SecretKey.trim(),
+        endpointOverride: overview?.r2EndpointOverride || undefined,
+        enabled: true,
+      }),
+    onSuccess: () => {
+      toast.success("Cloudflare R2 verified & connected");
+      setShowR2Setup(false);
+      setR2SecretKey("");
+      invalidateCloud();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const disconnectR2Mut = useMutation({
+    mutationFn: () => ipc.disconnectR2(),
+    onSuccess: () => {
+      toast.success("Cloudflare R2 disconnected");
+      invalidateCloud();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const setRecoveryPwMut = useMutation({
+    mutationFn: () => ipc.setCloudRecoveryPassword(recoveryPassword),
+    onSuccess: () => {
+      toast.success("Portable Cloud Recovery Password saved in OS credential vault");
+      setRecoveryPassword("");
+      invalidateCloud();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const updateScheduleMut = useMutation({
+    mutationFn: (vars: { autoCloudEnabled?: boolean; intervalHours?: number }) =>
+      ipc.updateCloudSettings(vars),
+    onSuccess: () => {
+      toast.success("Cloud backup schedule updated");
+      invalidateCloud();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const backupNowMut = useMutation({
+    mutationFn: () => ipc.runCloudBackupNow(),
+    onSuccess: (res) => {
+      const outcomes = [res.googleResult, res.r2Result].filter(Boolean);
+      const okCount = outcomes.filter((o) => o?.success).length;
+      const failCount = outcomes.length - okCount;
+      if (failCount === 0 && okCount > 0) {
+        toast.success(`Encrypted cloud backup verified on ${okCount} provider(s)`);
+      } else if (okCount > 0 && failCount > 0) {
+        toast.error(`Uploaded to ${okCount} provider(s); ${failCount} failed and queued to retry`);
+      } else if (failCount > 0) {
+        toast.error("Cloud upload failed and queued for retry — existing backups preserved");
+      } else {
+        toast.success("Cloud backups are already up to date");
+      }
+      invalidateCloud();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const gd = overview?.googleDrive;
+  const r2 = overview?.cloudflareR2;
+  const anyConnected = Boolean(gd?.connected || r2?.connected);
+
+  return (
+    <div className="p-5 rounded-2xl bg-surface border border-border space-y-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <Cloud className="w-5 h-5 text-brand" />
+            <h2 className="font-semibold text-base text-foreground">Cloud Backup & Recovery</h2>
+          </div>
+          <p className="text-xs text-muted">
+            Keep your business safe beyond your computer. Encrypted copies are retained independently:
+            Google Drive keeps <strong>2</strong> and Cloudflare R2 keeps <strong>2</strong> (local
+            storage retains <strong>3</strong> + <strong>3</strong> pre-restore snapshots).
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={backupNowMut.isPending || !anyConnected}
+            onClick={() => backupNowMut.mutate()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-brand text-white text-xs font-semibold disabled:opacity-50"
+          >
+            {backupNowMut.isPending ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <CloudUpload className="w-3.5 h-3.5" />
+            )}
+            {backupNowMut.isPending ? "Encrypting & Uploading..." : "Back Up Now"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setRecoveryModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-surface-hover text-xs font-semibold"
+          >
+            <CloudDownload className="w-3.5 h-3.5 text-brand" /> Restore from Cloud
+          </button>
+        </div>
+      </div>
+
+      {/* Prominent warning banner for outdated, auth-expired, missing recovery password, or failed backups */}
+      {overview?.outdatedWarning && (
+        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300 flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+          <span>{overview.outdatedWarning}</span>
+        </div>
+      )}
+
+      {/* Dual Provider Status Cards */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Google Drive Card */}
+        <div className="p-4 rounded-2xl bg-background border border-border space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="font-semibold text-sm text-foreground">Google Drive</div>
+              <div className="text-xs text-muted">
+                {gd?.connected
+                  ? `Connected${gd.accountLabel ? ` • ${gd.accountLabel}` : ""}`
+                  : "Scope: drive.file (dedicated Hisab folder only)"}
+              </div>
+            </div>
+            {gd && <StatusBadge view={gd} />}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="p-2.5 rounded-xl bg-surface border border-border">
+              <div className="text-[11px] text-muted">Active backups</div>
+              <div className="text-lg font-bold text-foreground">
+                {gd?.activeBackupCount ?? 0} / {gd?.retentionLimit ?? 2}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-surface border border-border">
+              <div className="text-[11px] text-muted">Storage used</div>
+              <div className="text-lg font-bold text-foreground">
+                {formatStorageSize(gd?.totalBytesUsed ?? 0)}
+              </div>
+              {gd?.quotaTotalBytes ? (
+                <div className="text-[10px] text-muted">
+                  Drive used: {formatStorageSize(gd.quotaUsedBytes ?? 0)} /{" "}
+                  {formatStorageSize(gd.quotaTotalBytes)}
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          {gd?.connected && (
+            <div className="text-[11px] text-muted space-y-0.5">
+              <div>Last synced: {formatCloudTs(gd.lastSuccessAt)}</div>
+              <div>
+                Next scheduled: {formatCloudTs(gd.nextScheduledAt)} • Est. rotation peak:{" "}
+                {formatStorageSize(gd.estimatedRotationPeakBytes)}
+              </div>
+            </div>
+          )}
+
+          {gd?.quotaWarning && (
+            <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-300">
+              {gd.quotaWarning}
+            </div>
+          )}
+          {gd?.lastError && (
+            <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/25 text-[11px] text-rose-300">
+              {gd.lastError}
+            </div>
+          )}
+
+          {gd && gd.backups.length > 0 && (
+            <div className="space-y-1.5 text-xs">
+              {gd.backups.slice(0, 2).map((b) => (
+                <div
+                  key={b.remoteId}
+                  className="px-2.5 py-1.5 rounded-xl bg-surface border border-border flex items-center justify-between gap-2"
+                >
+                  <div className="truncate">
+                    <div className="font-medium text-foreground truncate">{b.backupId}</div>
+                    <div className="text-[11px] text-muted">
+                      {formatCloudTs(b.createdAt)} • {formatStorageSize(b.ciphertextSizeBytes)}
+                    </div>
+                  </div>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400 shrink-0">
+                    <ShieldCheck className="w-3 h-3" /> Encrypted · Verified
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {(!gd?.connected || gd.status === "AUTH_EXPIRED" || showGoogleSetup) && (
+            <form
+              onSubmit={(e: FormEvent) => {
+                e.preventDefault();
+                connectGoogleMut.mutate();
+              }}
+              className="space-y-2 pt-2 border-t border-border text-xs"
+            >
+              <input
+                type="text"
+                required
+                value={googleClientId}
+                onChange={(e) => setGoogleClientId(e.target.value)}
+                placeholder="Google Desktop OAuth Client ID *"
+                className="w-full px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+              />
+              <input
+                type="password"
+                value={googleClientSecret}
+                onChange={(e) => setGoogleClientSecret(e.target.value)}
+                placeholder="Client Secret (optional for PKCE Desktop client)"
+                className="w-full px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+              />
+              <div className="flex gap-2">
+                <button
+                  type="submit"
+                  disabled={connectGoogleMut.isPending || !googleClientId.trim()}
+                  className="px-3 py-1.5 rounded-xl bg-brand text-white font-semibold disabled:opacity-50"
+                >
+                  {connectGoogleMut.isPending
+                    ? "Signing in via Browser..."
+                    : gd?.connected
+                      ? "Reconnect Google Drive"
+                      : "Connect Google Drive"}
+                </button>
+                {showGoogleSetup && (
+                  <button
+                    type="button"
+                    onClick={() => setShowGoogleSetup(false)}
+                    className="px-3 py-1.5 rounded-xl border border-border text-muted"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            </form>
+          )}
+
+          {gd?.connected && !showGoogleSetup && (
+            <div className="flex gap-2 pt-1 text-xs">
+              <button
+                type="button"
+                onClick={() => setShowGoogleSetup(true)}
+                className="px-2.5 py-1 rounded-lg border border-border hover:bg-surface-hover text-muted"
+              >
+                Reconfigure OAuth
+              </button>
+              <button
+                type="button"
+                disabled={disconnectGoogleMut.isPending}
+                onClick={() => disconnectGoogleMut.mutate()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 text-rose-400 hover:bg-rose-500/20"
+              >
+                <Unplug className="w-3 h-3" /> Disconnect
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Cloudflare R2 Card */}
+        <div className="p-4 rounded-2xl bg-background border border-border space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="font-semibold text-sm text-foreground">Cloudflare R2</div>
+              <div className="text-xs text-muted">
+                {r2?.connected
+                  ? `Connected • Bucket: ${overview?.r2BucketName}`
+                  : "Private S3-compatible bucket (AES-256-GCM objects)"}
+              </div>
+            </div>
+            {r2 && <StatusBadge view={r2} />}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="p-2.5 rounded-xl bg-surface border border-border">
+              <div className="text-[11px] text-muted">Active backups</div>
+              <div className="text-lg font-bold text-foreground">
+                {r2?.activeBackupCount ?? 0} / {r2?.retentionLimit ?? 2}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-surface border border-border">
+              <div className="text-[11px] text-muted">Storage used</div>
+              <div className="text-lg font-bold text-foreground">
+                {formatStorageSize(r2?.totalBytesUsed ?? 0)}
+              </div>
+              <div className="text-[10px] text-muted">10 GB free-tier baseline</div>
+            </div>
+          </div>
+
+          {r2?.connected && (
+            <div className="text-[11px] text-muted space-y-0.5">
+              <div>Last synced: {formatCloudTs(r2.lastSuccessAt)}</div>
+              <div>
+                Next scheduled: {formatCloudTs(r2.nextScheduledAt)} • Est. rotation peak:{" "}
+                {formatStorageSize(r2.estimatedRotationPeakBytes)}
+              </div>
+            </div>
+          )}
+
+          {r2?.quotaWarning && (
+            <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-300">
+              {r2.quotaWarning}
+            </div>
+          )}
+          {r2?.lastError && (
+            <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/25 text-[11px] text-rose-300">
+              {r2.lastError}
+            </div>
+          )}
+
+          {r2 && r2.backups.length > 0 && (
+            <div className="space-y-1.5 text-xs">
+              {r2.backups.slice(0, 2).map((b) => (
+                <div
+                  key={b.remoteId}
+                  className="px-2.5 py-1.5 rounded-xl bg-surface border border-border flex items-center justify-between gap-2"
+                >
+                  <div className="truncate">
+                    <div className="font-medium text-foreground truncate">{b.backupId}</div>
+                    <div className="text-[11px] text-muted">
+                      {formatCloudTs(b.createdAt)} • {formatStorageSize(b.ciphertextSizeBytes)}
+                    </div>
+                  </div>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400 shrink-0">
+                    <ShieldCheck className="w-3 h-3" /> Encrypted · Verified
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {(!r2?.connected || showR2Setup) && (
+            <form
+              onSubmit={(e: FormEvent) => {
+                e.preventDefault();
+                saveR2Mut.mutate();
+              }}
+              className="space-y-2 pt-2 border-t border-border text-xs"
+            >
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  required
+                  value={r2AccountId}
+                  onChange={(e) => setR2AccountId(e.target.value)}
+                  placeholder="Cloudflare Account ID *"
+                  className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                />
+                <input
+                  type="text"
+                  required
+                  value={r2BucketName}
+                  onChange={(e) => setR2BucketName(e.target.value)}
+                  placeholder="Bucket Name *"
+                  className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                />
+                <input
+                  type="text"
+                  required
+                  value={r2AccessKeyId}
+                  onChange={(e) => setR2AccessKeyId(e.target.value)}
+                  placeholder="R2 Access Key ID *"
+                  className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                />
+                <input
+                  type="password"
+                  required
+                  value={r2SecretKey}
+                  onChange={(e) => setR2SecretKey(e.target.value)}
+                  placeholder="R2 Secret Access Key *"
+                  className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                />
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="submit"
+                  disabled={saveR2Mut.isPending}
+                  className="px-3 py-1.5 rounded-xl bg-brand text-white font-semibold disabled:opacity-50"
+                >
+                  {saveR2Mut.isPending ? "Testing Connection..." : "Test & Connect R2"}
+                </button>
+                {showR2Setup && (
+                  <button
+                    type="button"
+                    onClick={() => setShowR2Setup(false)}
+                    className="px-3 py-1.5 rounded-xl border border-border text-muted"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            </form>
+          )}
+
+          {r2?.connected && !showR2Setup && (
+            <div className="flex gap-2 pt-1 text-xs">
+              <button
+                type="button"
+                onClick={() => setShowR2Setup(true)}
+                className="px-2.5 py-1 rounded-lg border border-border hover:bg-surface-hover text-muted"
+              >
+                Update Keys
+              </button>
+              <button
+                type="button"
+                disabled={disconnectR2Mut.isPending}
+                onClick={() => disconnectR2Mut.mutate()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 text-rose-400 hover:bg-rose-500/20"
+              >
+                <Unplug className="w-3 h-3" /> Disconnect
+              </button>
+            </div>
+          )}
+
+          <div className="text-[11px] text-muted">
+            Provider charges may apply if usage exceeds Cloudflare R2 free-tier allowances (10
+            GB/month storage, 1M Class A, 10M Class B requests).
+          </div>
+        </div>
+      </div>
+
+      {/* Automation & Portable Encryption Key Setup */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+        <div className="p-3.5 rounded-xl bg-background border border-border space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-foreground">
+              Automatic backup &amp; deletion
+            </span>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={overview?.autoCloudEnabled ?? true}
+                onChange={(e) =>
+                  updateScheduleMut.mutate({ autoCloudEnabled: e.target.checked })
+                }
+                className="rounded border-input-border accent-brand"
+              />
+              <span className="text-muted">Enabled</span>
+            </label>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-muted">Sync interval when data changes</span>
+            <select
+              aria-label="Cloud backup interval"
+              value={overview?.intervalHours ?? 6}
+              onChange={(e) =>
+                updateScheduleMut.mutate({ intervalHours: Number(e.target.value) })
+              }
+              className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-xs"
+            >
+              <option value={1}>Every 1 hour</option>
+              <option value={3}>Every 3 hours</option>
+              <option value={6}>Every 6 hours (Recommended)</option>
+              <option value={12}>Every 12 hours</option>
+              <option value={24}>Every 24 hours</option>
+            </select>
+          </div>
+          <div className="text-[11px] text-muted">
+            Automatic deletion keeps only the latest <strong>2</strong> verified backups per cloud
+            provider. Scheduled backups run while Hisab is open and cannot run while this computer
+            is powered off.
+          </div>
+        </div>
+
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            setRecoveryPwMut.mutate();
+          }}
+          className="p-3.5 rounded-xl bg-background border border-border space-y-2 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-foreground inline-flex items-center gap-1.5">
+              <KeyRound className="w-3.5 h-3.5 text-brand" />
+              Portable Cloud Recovery Password
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                overview?.recoveryKeyConfigured
+                  ? "bg-emerald-500/15 text-emerald-400"
+                  : "bg-amber-500/15 text-amber-400"
+              }`}
+            >
+              {overview?.recoveryKeyConfigured ? "Configured" : "Required"}
+            </span>
+          </div>
+          <div className="flex gap-2">
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={recoveryPassword}
+              onChange={(e) => setRecoveryPassword(e.target.value)}
+              placeholder={
+                overview?.recoveryKeyConfigured
+                  ? "Enter new recovery password (8+ chars) to rotate..."
+                  : "Set recovery password (8+ chars) *"
+              }
+              className="flex-1 px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+            />
+            <button
+              type="submit"
+              disabled={setRecoveryPwMut.isPending || recoveryPassword.trim().length < 8}
+              className="px-3 py-1.5 rounded-xl bg-surface-hover border border-border font-semibold hover:border-brand disabled:opacity-50"
+            >
+              Save Key
+            </button>
+          </div>
+          <div className="text-[11px] text-muted">
+            Used with AES-256-GCM to encrypt cloud backups. Store a copy safely offline so you can
+            recover your business on another computer even if this laptop is lost.
+          </div>
+        </form>
+      </div>
+
+      <CloudRecoveryModal
+        open={recoveryModalOpen}
+        onClose={() => setRecoveryModalOpen(false)}
+        mode="authenticated"
+        defaultGoogleClientId={overview?.googleClientId || ""}
+        defaultGoogleEndpoint={overview?.googleEndpointOverride || ""}
+        defaultR2AccountId={overview?.r2AccountId || ""}
+        defaultR2BucketName={overview?.r2BucketName || ""}
+        defaultR2Endpoint={overview?.r2EndpointOverride || ""}
+        googleConnected={Boolean(gd?.connected)}
+        r2Connected={Boolean(r2?.connected)}
+        onRestored={async () => {
+          await refreshStatus();
+        }}
+      />
+    </div>
+  );
+}
