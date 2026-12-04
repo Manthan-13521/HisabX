@@ -694,6 +694,7 @@ describe("Hisab primary pages render & core interactions", () => {
     expect(screen.getByText("Receipt")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Add Sale/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Add Payment/i })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Filter by product")).toBeNull();
 
     // Clicking Add Sale opens New Product Transaction with locked customer and no Linked Payment
     fireEvent.click(screen.getByRole("button", { name: /Add Sale/i }));
@@ -710,6 +711,7 @@ describe("Hisab primary pages render & core interactions", () => {
     localStorage.removeItem("hisab:last_sale_gst_rates");
     const first = wrap(<SalesPage />);
     expect(await screen.findByText("Rajeshwari Traders")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Filter by product")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /New Entry/i }));
 
     expect(await screen.findByText("New Product Transaction")).toBeInTheDocument();

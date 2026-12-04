@@ -27,7 +27,6 @@ export function SalesPage() {
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
   const [customerIdFilter, setCustomerIdFilter] = useState("");
-  const [productFilter, setProductFilter] = useState("");
   const [directionFilter, setDirectionFilter] = useState("");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
@@ -59,7 +58,6 @@ export function SalesPage() {
   const filter = useMemo(
     () => ({
       customerId: customerIdFilter || undefined,
-      productName: productFilter || undefined,
       transactionType: directionFilter || undefined,
       startDate: dateRange.startDate,
       endDate: dateRange.endDate,
@@ -68,17 +66,12 @@ export function SalesPage() {
       page,
       limit: 50,
     }),
-    [customerIdFilter, productFilter, directionFilter, dateRange, search, page]
+    [customerIdFilter, directionFilter, dateRange, search, page]
   );
 
   const { data: reg, isLoading } = useQuery({
     queryKey: ["sales-register", filter],
     queryFn: () => ipc.listSalesRegister(filter),
-  });
-
-  const { data: catalog = [] } = useQuery({
-    queryKey: ["product-catalog"],
-    queryFn: () => ipc.listProductCatalog(undefined, false),
   });
 
   const rows = reg?.data ?? [];
@@ -136,7 +129,7 @@ export function SalesPage() {
 
       {/* Filters */}
       <div className="p-4 rounded-2xl bg-surface border border-border space-y-3">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-muted absolute left-3 top-2.5" />
             <input
@@ -159,23 +152,6 @@ export function SalesPage() {
             }}
             placeholder="All Customers"
           />
-
-          <select
-            aria-label="Filter by product"
-            value={productFilter}
-            onChange={(e) => {
-              setProductFilter(e.target.value);
-              setPage(1);
-            }}
-            className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
-          >
-            <option value="">All Products</option>
-            {catalog.map((p) => (
-              <option key={p.id} value={p.name}>
-                {p.name}
-              </option>
-            ))}
-          </select>
 
           <select
             aria-label="Filter by direction"

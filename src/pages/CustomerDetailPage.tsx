@@ -48,7 +48,6 @@ export function CustomerDetailPage() {
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
   const [txTypeFilter, setTxTypeFilter] = useState("");
-  const [productFilter, setProductFilter] = useState("");
   const [methodFilter, setMethodFilter] = useState("");
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<"date" | "amount" | "type">("date");
@@ -79,11 +78,6 @@ export function CustomerDetailPage() {
     enabled: Boolean(customerId),
   });
 
-  const { data: products = [] } = useQuery({
-    queryKey: ["product-catalog"],
-    queryFn: () => ipc.listProductCatalog(undefined, true),
-  });
-
   const dateRange = useMemo(() => {
     if (datePreset === "custom") {
       return {
@@ -104,7 +98,6 @@ export function CustomerDetailPage() {
       startDate: dateRange.startDate,
       endDate: dateRange.endDate,
       transactionType: txTypeFilter || undefined,
-      productName: productFilter || undefined,
       paymentMethod: methodFilter || undefined,
       search: search.trim() || undefined,
       sortBy,
@@ -113,7 +106,7 @@ export function CustomerDetailPage() {
       page: 1,
       limit: 500,
     }),
-    [customerId, dateRange, txTypeFilter, productFilter, methodFilter, search, sortBy, sortDir]
+    [customerId, dateRange, txTypeFilter, methodFilter, search, sortBy, sortDir]
   );
 
   const { data: txData, isLoading: txLoading } = useQuery({
@@ -123,17 +116,9 @@ export function CustomerDetailPage() {
   });
 
   const { rows: ledgerRows, totals } = useMemo(
-    () => buildLedgerDisplayRows(txData?.data ?? [], productFilter),
-    [txData?.data, productFilter]
+    () => buildLedgerDisplayRows(txData?.data ?? []),
+    [txData?.data]
   );
-
-  // Distinct products that appear either in catalog or in customer's ledger
-  const filterProductNames = useMemo(() => {
-    const set = new Set<string>();
-    products.forEach((p) => set.add(p.name));
-    (txData?.data ?? []).forEach((t) => t.items.forEach((i) => set.add(i.name)));
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [products, txData?.data]);
 
   const invalidateAll = () => {
     void qc.invalidateQueries({ queryKey: ["customer-detail", customerId] });
@@ -270,7 +255,6 @@ export function CustomerDetailPage() {
                 customerId,
                 startDate: dateRange.startDate,
                 endDate: dateRange.endDate,
-                productName: productFilter || undefined,
                 transactionType: txTypeFilter || undefined,
                 paymentMethod: methodFilter || undefined,
               };
@@ -318,7 +302,7 @@ export function CustomerDetailPage() {
 
       {/* Combinable Filters */}
       <div className="p-4 rounded-2xl bg-surface border border-border space-y-3">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-muted absolute left-3 top-2.5" />
             <input
@@ -329,20 +313,6 @@ export function CustomerDetailPage() {
               className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
             />
           </div>
-
-          <select
-            aria-label="Filter by product"
-            value={productFilter}
-            onChange={(e) => setProductFilter(e.target.value)}
-            className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
-          >
-            <option value="">All Products</option>
-            {filterProductNames.map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-          </select>
 
           <select
             aria-label="Filter by transaction type"
