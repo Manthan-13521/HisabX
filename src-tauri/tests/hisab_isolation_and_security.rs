@@ -204,4 +204,32 @@ fn backup_and_restore_rejects_cross_app_and_missing_payloads() {
             Ok(())
         })
         .unwrap();
+
+    // Pre-restore snapshot created during restore is discoverable and restorable
+    let pre_restores = backup::list_pre_restores(&state.paths).unwrap();
+    assert_eq!(pre_restores.len(), 1);
+    assert!(pre_restores[0].valid);
+    assert!(pre_restores[0].snapshot_id.starts_with("pre_restore_"));
+
+    let stage_dir = state
+        .paths
+        .backups_dir
+        .join(format!(".hisab-pre-restore-stage-{}", uuid::Uuid::new_v4()));
+    let verified = backup::stage_pre_restore_backup(
+        &state.paths,
+        std::path::Path::new(&pre_restores[0].path),
+        &stage_dir,
+    )
+    .unwrap();
+    state.restore_from_backup_folder(&verified).unwrap();
+    let _ = fs::remove_dir_all(&stage_dir);
+
+    // Restoring that pre-restore snapshot recovers the deleted post-backup customer cleanly!
+    state
+        .with_conn(|conn| {
+            let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM customers", [], |r| r.get(0))?;
+            assert_eq!(cnt, 1);
+            Ok(())
+        })
+        .unwrap();
 }

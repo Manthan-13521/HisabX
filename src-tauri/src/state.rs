@@ -146,7 +146,12 @@ impl AppState {
         let due = match last_at {
             None => true,
             Some(ref s) => DateTime::parse_from_rfc3339(s)
-                .map(|dt| Utc::now() - dt.with_timezone(&Utc) >= Duration::hours(24))
+                .map(|dt| {
+                    let utc_dt = dt.with_timezone(&Utc);
+                    let last_local_day = utc_dt.with_timezone(&chrono::Local).date_naive();
+                    let today_local_day = chrono::Local::now().date_naive();
+                    last_local_day < today_local_day || (Utc::now() - utc_dt) >= Duration::hours(24)
+                })
                 .unwrap_or(true),
         };
         if !due {

@@ -471,9 +471,12 @@ function installDefaultInvokeMocks() {
         });
       case "cmd_list_backups":
         return Promise.resolve([]);
+      case "cmd_list_pre_restores":
+        return Promise.resolve([]);
       case "cmd_get_diagnostics":
         return Promise.resolve({
           dataDir: "/tmp/hisab-data",
+          backupsDir: "/tmp/hisab-data/backups",
           dbPath: "/tmp/hisab-data/data/hisab.db",
           dbSizeBytes: 245760,
           walSizeBytes: 0,

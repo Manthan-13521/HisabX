@@ -11,6 +11,7 @@ export function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restorePath, setRestorePath] = useState("");
+  const [confirmRestoreText, setConfirmRestoreText] = useState("");
   const [restoring, setRestoring] = useState(false);
 
   const dbBroken = status && !status.dbIntegrityOk;
@@ -30,11 +31,12 @@ export function LoginPage() {
   };
 
   const handleEmergencyRestore = async () => {
-    if (!restorePath.trim()) return;
+    if (!restorePath.trim() || confirmRestoreText.trim() !== "RESTORE") return;
     setRestoring(true);
     try {
-      await ipc.restoreBackup(restorePath.trim());
+      await ipc.restoreBackup(restorePath.trim(), { confirmText: confirmRestoreText.trim() });
       toast.success("Backup verified and restored! You can sign in now.");
+      setConfirmRestoreText("");
       await refreshStatus();
     } catch (err) {
       toast.error(parseIpcError(err));
@@ -78,9 +80,17 @@ export function LoginPage() {
                 placeholder="C:\Users\...\backups\hisab_backup_..."
                 className="w-full px-3 py-2 text-xs rounded-xl bg-input border border-input-border text-foreground"
               />
+              <input
+                id="emergency-restore-confirm"
+                type="text"
+                value={confirmRestoreText}
+                onChange={(e) => setConfirmRestoreText(e.target.value)}
+                placeholder="Type RESTORE to confirm"
+                className="w-full px-3 py-2 text-xs rounded-xl bg-input border border-input-border text-foreground font-mono"
+              />
               <button
                 type="button"
-                disabled={restoring}
+                disabled={restoring || !restorePath.trim() || confirmRestoreText.trim() !== "RESTORE"}
                 onClick={handleEmergencyRestore}
                 className="w-full py-2 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-500 disabled:opacity-50"
               >

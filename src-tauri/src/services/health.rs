@@ -68,6 +68,7 @@ pub fn get_diagnostics(conn: &Connection, paths: &DbPaths) -> AppResult<Diagnost
 
     Ok(DiagnosticsResponse {
         data_dir: paths.data_dir.to_string_lossy().to_string(),
+        backups_dir: paths.backups_dir.to_string_lossy().to_string(),
         db_path: paths.db_path.to_string_lossy().to_string(),
         db_size_bytes,
         wal_size_bytes,

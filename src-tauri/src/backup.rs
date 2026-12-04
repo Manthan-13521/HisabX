@@ -1,8 +1,8 @@
 use crate::db::{verify_db_integrity, verify_foreign_keys, DbPaths};
 use crate::error::{AppError, AppResult};
-use crate::models::BackupEntry;
+use crate::models::{BackupEntry, PreRestoreEntry};
 use crate::storage::sha256_file;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -241,6 +241,153 @@ pub fn list_backups(paths: &DbPaths, custom_dir: Option<&Path>) -> AppResult<Vec
     }
     out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     Ok(out)
+}
+
+pub fn list_pre_restores(paths: &DbPaths) -> AppResult<Vec<PreRestoreEntry>> {
+    if !paths.backups_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&paths.backups_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("pre_restore_") {
+            continue;
+        }
+        let created_at = name
+            .strip_prefix("pre_restore_")
+            .and_then(|rest| rest.split('_').next())
+            .and_then(|ts_part| NaiveDateTime::parse_from_str(ts_part, "%Y%m%dT%H%M%SZ").ok())
+            .map(|ndt| ndt.and_utc().to_rfc3339())
+            .unwrap_or_else(|| {
+                meta.modified()
+                    .ok()
+                    .map(|st| DateTime::<Utc>::from(st).to_rfc3339())
+                    .unwrap_or_else(|| Utc::now().to_rfc3339())
+            });
+        let db_file = path.join("hisab.db");
+        let (valid, db_size_bytes) = match fs::symlink_metadata(&db_file) {
+            Ok(m) if m.is_file() => (true, m.len()),
+            _ => (false, 0),
+        };
+        let has_objects = fs::symlink_metadata(path.join("objects"))
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        out.push(PreRestoreEntry {
+            snapshot_id: name,
+            path: path.to_string_lossy().to_string(),
+            created_at,
+            db_size_bytes,
+            has_objects,
+            valid,
+        });
+    }
+    out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    Ok(out)
+}
+
+/// Converts an existing `pre_restore_*` snapshot inside `paths.backups_dir` into a
+/// verified single-file backup directory inside `stage_dir` so it can go through
+/// the exact atomic restore & recovery pipeline.
+pub fn stage_pre_restore_backup(
+    paths: &DbPaths,
+    snapshot_dir: &Path,
+    stage_dir: &Path,
+) -> AppResult<PathBuf> {
+    let canonical_backups = fs::canonicalize(&paths.backups_dir)?;
+    let canonical_snap = fs::canonicalize(snapshot_dir)
+        .map_err(|_| AppError::Validation("Selected pre-restore snapshot does not exist".into()))?;
+    if !canonical_snap.starts_with(&canonical_backups) || canonical_snap == canonical_backups {
+        return Err(AppError::Validation(
+            "Pre-restore snapshot must reside inside Hisab backups directory".into(),
+        ));
+    }
+    let snap_name = canonical_snap
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !snap_name.starts_with("pre_restore_") {
+        return Err(AppError::Validation("Selected folder is not a pre-restore snapshot".into()));
+    }
+    regular_directory(&canonical_snap)?;
+
+    let raw_dir = stage_dir.join("raw");
+    let verified_dir = stage_dir.join("verified");
+    let attachments_dir = verified_dir.join("attachments");
+    fs::create_dir_all(&raw_dir)?;
+    fs::create_dir_all(&attachments_dir)?;
+
+    let mut copied_any_db = false;
+    for sidecar in ["hisab.db", "hisab.db-wal", "hisab.db-shm", "hisab.db-journal"] {
+        let src = canonical_snap.join(sidecar);
+        if src.try_exists()? {
+            copy_flushed(&src, &raw_dir.join(sidecar))?;
+            if sidecar == "hisab.db" {
+                copied_any_db = true;
+            }
+        }
+    }
+    if !copied_any_db {
+        return Err(AppError::Validation("Pre-restore snapshot is missing hisab.db".into()));
+    }
+
+    let verified_db = verified_dir.join("hisab.db");
+    let attachments = {
+        let raw_conn = Connection::open(raw_dir.join("hisab.db"))?;
+        raw_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA foreign_keys = ON;")?;
+        let mut dst_conn = Connection::open(&verified_db)?;
+        {
+            let backup = rusqlite::backup::Backup::new(&raw_conn, &mut dst_conn)?;
+            backup.run_to_completion(200, std::time::Duration::from_millis(2), None)?;
+        }
+        verify_db_integrity(&dst_conn)?;
+        if !verify_foreign_keys(&dst_conn)? {
+            return Err(AppError::Validation(
+                "Pre-restore snapshot failed foreign-key integrity check".into(),
+            ));
+        }
+        committed_backup_attachments(&dst_conn)?
+    };
+
+    let db_size_bytes = regular_file(&verified_db)?.len();
+    let db_sha256 = sha256_file(&verified_db)?;
+
+    for att in &attachments {
+        let safe_rel = validate_safe_rel_path(&att.relative_path)?;
+        let src_file = canonical_snap.join(safe_rel);
+        let dst_file = verified_dir.join("attachments").join(safe_rel);
+        if let Some(parent) = dst_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if !dst_file.try_exists()? {
+            copy_flushed(&src_file, &dst_file)?;
+        }
+        check_receipt(&dst_file, att)?;
+    }
+
+    let manifest = BackupManifest {
+        format_version: 1,
+        app_id: "hisab".to_string(),
+        backup_id: snap_name,
+        label: "pre_restore".to_string(),
+        created_at: Utc::now().to_rfc3339(),
+        db_sha256,
+        db_size_bytes,
+        attachments,
+    };
+    fs::write(
+        verified_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).map_err(|e| AppError::Internal(e.to_string()))?,
+    )?;
+    Ok(verified_dir)
 }
 
 pub fn apply_retention(backup_dir: &Path, retention_days: i64) -> AppResult<usize> {

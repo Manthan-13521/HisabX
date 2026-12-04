@@ -3,15 +3,20 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   ArchiveRestore,
+  Copy,
   DatabaseBackup,
   Download,
+  FolderOpen,
+  History,
   KeyRound,
   Package,
   Plus,
   Save,
+  ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
 import toast from "react-hot-toast";
+import { Modal } from "../components/Modal";
 import {
   downloadExportResult,
   formatRupees,
@@ -58,8 +63,15 @@ export function SettingsPage() {
   const [curPin, setCurPin] = useState("");
   const [newPin, setNewPin] = useState("");
 
-  // Restore backup path
+  // Restore backup path & strict confirmation modal state
   const [restorePath, setRestorePath] = useState("");
+  const [pendingRestoreTarget, setPendingRestoreTarget] = useState<{
+    path: string;
+    label: string;
+    kind: "backup" | "pre_restore" | "custom";
+  } | null>(null);
+  const [restorePin, setRestorePin] = useState("");
+  const [restoreConfirmText, setRestoreConfirmText] = useState("");
 
   useEffect(() => {
     if (!profile) return;
@@ -94,6 +106,14 @@ export function SettingsPage() {
     queryKey: ["backups-list"],
     queryFn: () => ipc.listBackups(),
   });
+
+  const { data: preRestores = [] } = useQuery({
+    queryKey: ["pre-restores-list"],
+    queryFn: () => ipc.listPreRestores(),
+  });
+
+  const recentBackups = backups.slice(0, 3);
+  const recentRestores = preRestores.slice(0, 3);
 
   const { data: diagnostics } = useQuery({
     queryKey: ["diagnostics"],
@@ -165,14 +185,52 @@ export function SettingsPage() {
   });
 
   const restoreMut = useMutation({
-    mutationFn: (path: string) => ipc.restoreBackup(path),
+    mutationFn: (vars: { path: string; password: string; confirmText: string }) =>
+      ipc.restoreBackup(vars.path, {
+        password: vars.password,
+        confirmText: vars.confirmText,
+      }),
     onSuccess: async () => {
+      setPendingRestoreTarget(null);
+      setRestorePin("");
+      setRestoreConfirmText("");
       setRestorePath("");
       await refreshStatus();
       toast.success("Backup restored cleanly! Please sign in to continue.");
     },
     onError: (err) => toast.error(parseIpcError(err)),
   });
+
+  const toggleAutoBackupMut = useMutation({
+    mutationFn: (enabled: boolean) => ipc.updateBusinessProfile({ autoBackupEnabled: enabled }),
+    onSuccess: async (updated) => {
+      setAutoBackup(updated.autoBackupEnabled);
+      await refreshProfile();
+      toast.success(
+        updated.autoBackupEnabled
+          ? "Daily automatic backup enabled"
+          : "Daily automatic backup disabled",
+      );
+    },
+    onError: (err) => toast.error(parseIpcError(err)),
+  });
+
+  const openRestoreConfirm = (
+    path: string,
+    label: string,
+    kind: "backup" | "pre_restore" | "custom",
+  ) => {
+    setRestorePin("");
+    setRestoreConfirmText("");
+    setPendingRestoreTarget({ path, label, kind });
+  };
+
+  const closeRestoreConfirm = () => {
+    if (restoreMut.isPending) return;
+    setPendingRestoreTarget(null);
+    setRestorePin("");
+    setRestoreConfirmText("");
+  };
 
   const changePinMut = useMutation({
     mutationFn: () => ipc.changePassword(curPin, newPin),
@@ -424,9 +482,50 @@ export function SettingsPage() {
       {/* 3. Appearance & Backups / Data Export */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         <div className="p-5 rounded-2xl bg-surface border border-border space-y-4">
-          <div className="flex items-center gap-2">
-            <DatabaseBackup className="w-4 h-4 text-brand" />
-            <h2 className="font-semibold text-base">Backups, Restore & Data Export</h2>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <DatabaseBackup className="w-4 h-4 text-brand" />
+              <h2 className="font-semibold text-base">Backups, Restore & Data Export</h2>
+            </div>
+            <label className="inline-flex items-center gap-2 text-xs text-muted cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoBackup}
+                disabled={toggleAutoBackupMut.isPending}
+                onChange={(e) => toggleAutoBackupMut.mutate(e.target.checked)}
+                className="rounded border-input-border accent-brand"
+              />
+              <span>Daily Auto-Backup</span>
+            </label>
+          </div>
+
+          <div className="p-2.5 rounded-xl bg-background border border-border text-xs space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                <FolderOpen className="w-3.5 h-3.5 text-brand" />
+                Backup & Restore Storage Folder
+              </span>
+              {diagnostics?.backupsDir && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(diagnostics.backupsDir);
+                    toast.success("Backup folder path copied");
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-border hover:bg-surface-hover text-[11px] text-muted"
+                >
+                  <Copy className="w-3 h-3" /> Copy Path
+                </button>
+              )}
+            </div>
+            <div className="font-mono text-[11px] text-muted break-all">
+              {diagnostics?.backupsDir || "Loading folder path..."}
+            </div>
+            <div className="text-[11px] text-muted">
+              {autoBackup
+                ? `Everyday automatic backup is ON${profile?.lastAutoBackupAt ? ` • Last daily run: ${profile.lastAutoBackupAt.slice(0, 16).replace("T", " ")} UTC` : " • Runs automatically once per day"}`
+                : "Daily automatic backup is OFF — only manual backups will be created."}
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-2">
@@ -455,29 +554,78 @@ export function SettingsPage() {
             </button>
           </div>
 
-          <div className="space-y-1.5 max-h-36 overflow-y-auto custom-scrollbar text-xs">
-            {backups.map((b) => (
-              <div
-                key={b.backupId}
-                className="p-2 rounded-xl bg-background border border-border flex items-center justify-between gap-2"
-              >
-                <div className="truncate">
-                  <div className="font-medium truncate">{b.backupId}</div>
-                  <div className="text-muted">
-                    {b.createdAt.slice(0, 16)} • {b.manifestValid ? "Verified" : "Invalid"}
-                  </div>
-                </div>
-                {b.manifestValid && (
-                  <button
-                    type="button"
-                    onClick={() => restoreMut.mutate(b.path)}
-                    className="px-2 py-1 rounded-lg bg-amber-500/15 text-amber-500 hover:bg-amber-500/25 shrink-0"
-                  >
-                    <ArchiveRestore className="w-3 h-3 inline mr-1" /> Restore
-                  </button>
-                )}
+          <div className="space-y-1.5 text-xs">
+            <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-muted">
+              <span>Recent Backups (Last 3)</span>
+              <span>{recentBackups.length} / 3 shown</span>
+            </div>
+            {recentBackups.length === 0 ? (
+              <div className="p-2.5 rounded-xl bg-background border border-border text-muted">
+                No backups created yet. Click &quot;Create Backup Now&quot; to create one.
               </div>
-            ))}
+            ) : (
+              recentBackups.map((b) => (
+                <div
+                  key={b.backupId}
+                  className="p-2 rounded-xl bg-background border border-border flex items-center justify-between gap-2"
+                >
+                  <div className="truncate">
+                    <div className="font-medium truncate">{b.backupId}</div>
+                    <div className="text-muted">
+                      {b.createdAt.slice(0, 16).replace("T", " ")} • {(b.dbSizeBytes / 1024).toFixed(0)} KB •{" "}
+                      {b.manifestValid ? "Verified" : "Invalid"}
+                    </div>
+                  </div>
+                  {b.manifestValid && (
+                    <button
+                      type="button"
+                      onClick={() => openRestoreConfirm(b.path, b.backupId, "backup")}
+                      className="px-2 py-1 rounded-lg bg-amber-500/15 text-amber-500 hover:bg-amber-500/25 shrink-0"
+                    >
+                      <ArchiveRestore className="w-3 h-3 inline mr-1" /> Restore
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="space-y-1.5 text-xs">
+            <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-muted">
+              <span className="inline-flex items-center gap-1">
+                <History className="w-3 h-3" /> Recent Pre-Restore Snapshots (Last 3)
+              </span>
+              <span>{recentRestores.length} / 3 shown</span>
+            </div>
+            {recentRestores.length === 0 ? (
+              <div className="p-2.5 rounded-xl bg-background border border-border text-muted">
+                No restore snapshots yet. Hisab automatically saves your previous database here before every restore.
+              </div>
+            ) : (
+              recentRestores.map((r) => (
+                <div
+                  key={r.snapshotId}
+                  className="p-2 rounded-xl bg-background border border-border flex items-center justify-between gap-2"
+                >
+                  <div className="truncate">
+                    <div className="font-medium truncate">{r.snapshotId}</div>
+                    <div className="text-muted">
+                      {r.createdAt.slice(0, 16).replace("T", " ")} • {(r.dbSizeBytes / 1024).toFixed(0)} KB •{" "}
+                      {r.valid ? "Pre-Restore Snapshot" : "Incomplete"}
+                    </div>
+                  </div>
+                  {r.valid && (
+                    <button
+                      type="button"
+                      onClick={() => openRestoreConfirm(r.path, r.snapshotId, "pre_restore")}
+                      className="px-2 py-1 rounded-lg bg-amber-500/15 text-amber-500 hover:bg-amber-500/25 shrink-0"
+                    >
+                      <ArchiveRestore className="w-3 h-3 inline mr-1" /> Restore
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
           </div>
 
           <div className="flex gap-2">
@@ -491,10 +639,12 @@ export function SettingsPage() {
             <button
               type="button"
               disabled={!restorePath.trim() || restoreMut.isPending}
-              onClick={() => restoreMut.mutate(restorePath.trim())}
+              onClick={() =>
+                openRestoreConfirm(restorePath.trim(), restorePath.trim(), "custom")
+              }
               className="px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-semibold"
             >
-              Restore
+              Restore Path
             </button>
           </div>
         </div>
@@ -585,6 +735,109 @@ export function SettingsPage() {
           </div>
         </div>
       </div>
+
+      <Modal
+        open={Boolean(pendingRestoreTarget)}
+        onClose={closeRestoreConfirm}
+        title="Confirm Restore Backup"
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!pendingRestoreTarget) return;
+            restoreMut.mutate({
+              path: pendingRestoreTarget.path,
+              password: restorePin,
+              confirmText: restoreConfirmText.trim(),
+            });
+          }}
+          className="space-y-4"
+        >
+          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300 flex items-start gap-2.5">
+            <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+            <div className="space-y-1">
+              <div className="font-semibold text-amber-200">
+                Replacing Live Business Database
+              </div>
+              <p>
+                Restoring replaces all current customers, sales, payments, expenses, payroll, and
+                invoices with the selected snapshot. A safety snapshot of your current data will be
+                saved automatically before restoring, and you will be asked to sign in again.
+              </p>
+            </div>
+          </div>
+
+          {pendingRestoreTarget && (
+            <div className="p-2.5 rounded-xl bg-background border border-border text-xs space-y-0.5">
+              <div className="font-semibold text-foreground break-all">
+                {pendingRestoreTarget.label}
+              </div>
+              <div className="font-mono text-[11px] text-muted break-all">
+                {pendingRestoreTarget.path}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label
+              htmlFor="restore-pin-input"
+              className="block text-xs font-medium text-muted mb-1"
+            >
+              Enter Current PIN / Password *
+            </label>
+            <input
+              id="restore-pin-input"
+              type="password"
+              required
+              autoFocus
+              value={restorePin}
+              onChange={(e) => setRestorePin(e.target.value)}
+              placeholder="Current PIN / password"
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="restore-confirm-input"
+              className="block text-xs font-medium text-muted mb-1"
+            >
+              Type <span className="font-mono font-bold text-foreground">RESTORE</span> to confirm *
+            </label>
+            <input
+              id="restore-confirm-input"
+              type="text"
+              required
+              value={restoreConfirmText}
+              onChange={(e) => setRestoreConfirmText(e.target.value)}
+              placeholder="Type RESTORE"
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm font-mono"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={closeRestoreConfirm}
+              disabled={restoreMut.isPending}
+              className="px-4 py-2 rounded-xl border border-border bg-background hover:bg-surface-hover text-xs font-medium"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={
+                !restorePin.trim() ||
+                restoreConfirmText.trim() !== "RESTORE" ||
+                restoreMut.isPending
+              }
+              className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold disabled:opacity-50"
+            >
+              {restoreMut.isPending ? "Verifying & Restoring..." : "Confirm Restore"}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

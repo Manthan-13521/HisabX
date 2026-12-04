@@ -783,8 +783,18 @@ export interface BackupEntry {
   manifestValid: boolean;
 }
 
+export interface PreRestoreEntry {
+  snapshotId: string;
+  path: string;
+  createdAt: string;
+  dbSizeBytes: number;
+  hasObjects: boolean;
+  valid: boolean;
+}
+
 export interface DiagnosticsResponse {
   dataDir: string;
+  backupsDir: string;
   dbPath: string;
   dbSizeBytes: number;
   walSizeBytes: number;
@@ -953,10 +963,16 @@ export const ipc = {
     authedInvoke<BackupEntry>("cmd_create_backup", { customDir, label }),
   listBackups: (customDir?: string) =>
     authedInvoke<BackupEntry[]>("cmd_list_backups", { customDir }),
-  restoreBackup: (backupPath: string) =>
+  listPreRestores: () => authedInvoke<PreRestoreEntry[]>("cmd_list_pre_restores"),
+  restoreBackup: (
+    backupPath: string,
+    options?: { password?: string; confirmText?: string },
+  ) =>
     invoke<string>("cmd_validate_and_restore_backup", {
       token: getAuthToken() || null,
       backupPath,
+      password: options?.password ?? null,
+      confirmText: options?.confirmText ?? null,
     }),
   getDiagnostics: () => authedInvoke<DiagnosticsResponse>("cmd_get_diagnostics"),
   getShortcuts: () => authedInvoke<ShortcutBinding[]>("cmd_get_shortcuts"),

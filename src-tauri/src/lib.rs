@@ -733,26 +733,72 @@ fn cmd_list_backups(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    backup::list_backups(&state.paths, dir_path.as_deref()).map_err(|e| e.to_ipc_string())
+    let mut entries =
+        backup::list_backups(&state.paths, dir_path.as_deref()).map_err(|e| e.to_ipc_string())?;
+    entries.truncate(3);
+    Ok(entries)
+}
+
+#[tauri::command]
+fn cmd_list_pre_restores(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<Vec<PreRestoreEntry>, String> {
+    state
+        .with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    let mut entries = backup::list_pre_restores(&state.paths).map_err(|e| e.to_ipc_string())?;
+    entries.truncate(3);
+    Ok(entries)
 }
 
 #[tauri::command]
 fn cmd_validate_and_restore_backup(
     token: Option<String>,
     backup_path: String,
+    password: Option<String>,
+    confirm_text: Option<String>,
     state: tauri::State<AppState>,
 ) -> Result<String, String> {
+    if confirm_text.as_deref().map(str::trim) != Some("RESTORE") {
+        return Err(error::AppError::Validation(
+            "Type RESTORE in uppercase to confirm restoring this backup".into(),
+        )
+        .to_ipc_string());
+    }
     let integrity_ok = *state.db_integrity_ok.lock().map_err(|_| "Lock poisoned")?;
     if integrity_ok {
         let tok = token.unwrap_or_default();
+        let pw = password.unwrap_or_default();
         state
-            .with_conn(|conn| auth::require_session(conn, &tok))
+            .with_conn(|conn| {
+                let account_id = auth::require_session(conn, &tok)?;
+                auth::verify_account_password(conn, &account_id, pw)
+            })
             .map_err(|e| e.to_ipc_string())?;
     }
     let folder = PathBuf::from(backup_path.trim());
-    let pre_dir = state
-        .restore_from_backup_folder(&folder)
-        .map_err(|e| e.to_ipc_string())?;
+    let is_pre_restore = !folder.join("manifest.json").exists()
+        && folder
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with("pre_restore_"))
+            .unwrap_or(false);
+    let pre_dir = if is_pre_restore {
+        let stage_dir = state
+            .paths
+            .backups_dir
+            .join(format!(".hisab-pre-restore-stage-{}", uuid::Uuid::new_v4()));
+        let res = (|| -> error::AppResult<PathBuf> {
+            let verified = backup::stage_pre_restore_backup(&state.paths, &folder, &stage_dir)?;
+            state.restore_from_backup_folder(&verified)
+        })();
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        res.map_err(|e| e.to_ipc_string())?
+    } else {
+        state
+            .restore_from_backup_folder(&folder)
+            .map_err(|e| e.to_ipc_string())?
+    };
     Ok(pre_dir.to_string_lossy().to_string())
 }
 
@@ -1030,9 +1076,12 @@ pub fn run() {
             let app_handle = app.handle().clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(3));
-                use tauri::Manager;
-                let st = app_handle.state::<AppState>();
-                st.run_auto_backup_if_due();
+                loop {
+                    use tauri::Manager;
+                    let st = app_handle.state::<AppState>();
+                    st.run_auto_backup_if_due();
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
             });
             Ok(())
         })
@@ -1082,6 +1131,7 @@ pub fn run() {
             cmd_resolve_attachment_path,
             cmd_create_backup,
             cmd_list_backups,
+            cmd_list_pre_restores,
             cmd_validate_and_restore_backup,
             cmd_get_diagnostics,
             cmd_get_shortcuts,

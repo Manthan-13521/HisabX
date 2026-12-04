@@ -954,8 +954,20 @@ pub struct BackupEntry {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PreRestoreEntry {
+    pub snapshot_id: String,
+    pub path: String,
+    pub created_at: String,
+    pub db_size_bytes: u64,
+    pub has_objects: bool,
+    pub valid: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiagnosticsResponse {
     pub data_dir: String,
+    pub backups_dir: String,
     pub db_path: String,
     pub db_size_bytes: u64,
     pub wal_size_bytes: u64,

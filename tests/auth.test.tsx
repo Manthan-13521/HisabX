@@ -129,17 +129,65 @@ describe("AuthProvider session sync & backup restore", () => {
               attachmentCount: 0,
               manifestValid: true,
             },
+            {
+              backupId: "hisab_backup_20261203T081807Z_daily",
+              path: "C:\\Backups\\hisab_backup_20261203T081807Z_daily",
+              createdAt: "2026-12-03T08:18:07Z",
+              dbSizeBytes: 102400,
+              attachmentCount: 0,
+              manifestValid: true,
+            },
+            {
+              backupId: "hisab_backup_20261202T081807Z_daily",
+              path: "C:\\Backups\\hisab_backup_20261202T081807Z_daily",
+              createdAt: "2026-12-02T08:18:07Z",
+              dbSizeBytes: 102400,
+              attachmentCount: 0,
+              manifestValid: true,
+            },
+            {
+              backupId: "hisab_backup_20261201T081807Z_old",
+              path: "C:\\Backups\\hisab_backup_20261201T081807Z_old",
+              createdAt: "2026-12-01T08:18:07Z",
+              dbSizeBytes: 102400,
+              attachmentCount: 0,
+              manifestValid: true,
+            },
+          ]);
+        case "cmd_list_pre_restores":
+          return Promise.resolve([
+            {
+              snapshotId: "pre_restore_20261204T084731Z_uuid1",
+              path: "C:\\Backups\\pre_restore_20261204T084731Z_uuid1",
+              createdAt: "2026-12-04T08:47:31Z",
+              dbSizeBytes: 98304,
+              hasObjects: true,
+              valid: true,
+            },
           ]);
         case "cmd_get_diagnostics":
           return Promise.resolve({
             appName: "Hisab",
             appVersion: "1.0.0",
             dbIntegrityOk: true,
-            dataDir: "/tmp/hisab",
+            dataDir: "C:\\Users\\manth\\AppData\\Local\\com.hisab.business",
+            backupsDir: "C:\\Users\\manth\\AppData\\Local\\com.hisab.business\\backups",
+            dbPath: "C:\\Users\\manth\\AppData\\Local\\com.hisab.business\\data\\hisab.db",
+            dbSizeBytes: 102400,
+            walSizeBytes: 0,
             backupCount: 1,
             attachmentCount: 0,
+            attachmentBytes: 0,
+            missingAttachments: [],
+            quarantinedFiles: 0,
+            foreignKeyOk: true,
+            customerBalanceMismatches: 0,
+            schemaVersion: 1,
+            sourceBaseline: "aquasync-350367573691f29294153e1e901bac2cdbf72ec9",
           });
         case "cmd_validate_and_restore_backup":
+          expect(args.password).toBe("1234");
+          expect(args.confirmText).toBe("RESTORE");
           // Restoring an older backup replaces auth_sessions with older DB state
           validToken = null;
           return Promise.resolve("C:\\Backups\\pre_restore_1");
@@ -154,10 +202,28 @@ describe("AuthProvider session sync & backup restore", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Trigger Login" }));
     expect(await screen.findByDisplayValue("Hisab Test Co.")).toBeInTheDocument();
     expect(await screen.findByText("hisab_backup_20261204T081807Z_daily")).toBeInTheDocument();
+    expect(screen.queryByText("hisab_backup_20261201T081807Z_old")).not.toBeInTheDocument();
+    expect(screen.getByText("pre_restore_20261204T084731Z_uuid1")).toBeInTheDocument();
+    expect(
+      screen.getByText("C:\\Users\\manth\\AppData\\Local\\com.hisab.business\\backups"),
+    ).toBeInTheDocument();
     expect(getAuthToken()).toBe("tok_live_1");
 
-    // Click Restore -> backend clears old sessions in restored DB -> UI returns cleanly to LoginPage
+    // Click Restore -> opens strict confirmation modal requiring PIN + typing RESTORE
     fireEvent.click(screen.getAllByRole("button", { name: /^Restore$/i })[0]);
+    const confirmBtn = await screen.findByRole("button", { name: /Confirm Restore/i });
+    expect(confirmBtn).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText(/Enter Current PIN/i), {
+      target: { value: "1234" },
+    });
+    expect(confirmBtn).toBeDisabled();
+
+    fireEvent.change(screen.getByPlaceholderText("Type RESTORE"), {
+      target: { value: "RESTORE" },
+    });
+    expect(confirmBtn).not.toBeDisabled();
+    fireEvent.click(confirmBtn);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /Unlock Hisab Vault/i })).toBeInTheDocument();
@@ -194,14 +260,27 @@ describe("AuthProvider session sync & backup restore", () => {
           return Promise.resolve([]);
         case "cmd_list_backups":
           return Promise.resolve([]);
+        case "cmd_list_pre_restores":
+          return Promise.resolve([]);
         case "cmd_get_diagnostics":
           return Promise.resolve({
             appName: "Hisab",
             appVersion: "1.0.0",
             dbIntegrityOk: true,
             dataDir: "/tmp/hisab",
+            backupsDir: "/tmp/hisab/backups",
+            dbPath: "/tmp/hisab/data/hisab.db",
+            dbSizeBytes: 102400,
+            walSizeBytes: 0,
             backupCount: 0,
             attachmentCount: 0,
+            attachmentBytes: 0,
+            missingAttachments: [],
+            quarantinedFiles: 0,
+            foreignKeyOk: true,
+            customerBalanceMismatches: 0,
+            schemaVersion: 1,
+            sourceBaseline: "aquasync-350367573691f29294153e1e901bac2cdbf72ec9",
           });
         case "cmd_create_backup":
           validToken = null;

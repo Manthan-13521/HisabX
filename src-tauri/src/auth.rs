@@ -352,3 +352,56 @@ pub fn change_password(
     )?;
     Ok(())
 }
+
+/// Verifies the active account's PIN/password with existing lockout & rate-limit enforcement.
+pub fn verify_account_password(
+    conn: &Connection,
+    account_id: &str,
+    mut password: String,
+) -> AppResult<()> {
+    if password.is_empty() {
+        return Err(AppError::Validation("Current PIN / password is required".into()));
+    }
+    let (existing_hash, failed_attempts, locked_until): (String, i64, Option<String>) = conn
+        .query_row(
+            "SELECT password_hash, failed_attempts, locked_until FROM auth_account WHERE id = ?1",
+            [account_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+
+    let now = Utc::now();
+    if let Some(ref locked_str) = locked_until {
+        if let Ok(lock_dt) = DateTime::parse_from_rfc3339(locked_str) {
+            if lock_dt.with_timezone(&Utc) > now {
+                password.zeroize();
+                return Err(AppError::AccountLocked {
+                    until: locked_str.clone(),
+                });
+            }
+        }
+    }
+
+    let valid = verify_password(&password, &existing_hash)?;
+    password.zeroize();
+    if !valid {
+        let lock_until = record_failed_password_attempt(
+            conn,
+            account_id,
+            failed_attempts,
+            now,
+            "RESTORE_PIN_FAILED",
+        )?;
+        if let Some(until) = lock_until {
+            return Err(AppError::AccountLocked { until });
+        }
+        return Err(AppError::Validation("Incorrect PIN / password".into()));
+    }
+
+    if failed_attempts != 0 || locked_until.is_some() {
+        conn.execute(
+            "UPDATE auth_account SET failed_attempts = 0, locked_until = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now.to_rfc3339(), account_id],
+        )?;
+    }
+    Ok(())
+}
