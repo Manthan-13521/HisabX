@@ -14,7 +14,8 @@ use crate::services::labour::{
     get_labour_list, list_labour_advance_entries, list_labour_payments,
 };
 use crate::services::ledger::{list_payments_with_summary, list_sales_register};
-use crate::services::pdf::{PdfDoc, PdfFont, PdfLayer};
+use crate::services::pdf::{text_width, PdfFont};
+use crate::services::report_layout::{display_date, Column, ReportPdf, ReportTable, LEFT};
 use crate::services::{ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms};
 use base64::Engine as _;
 use chrono::Utc;
@@ -145,61 +146,8 @@ fn validate_optional_date_range(
     Ok((s, e, s_ms, e_ms))
 }
 
-fn wrap_chars(text: &str, max_chars: usize) -> Vec<String> {
-    let limit = max_chars.max(8);
-    let clean = text.trim();
-    if clean.is_empty() {
-        return vec!["-".to_string()];
-    }
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut cur_len = 0usize;
-    for word in clean.split_whitespace() {
-        let wlen = word.chars().count();
-        if wlen > limit {
-            if !current.is_empty() {
-                lines.push(current);
-                current = String::new();
-                cur_len = 0;
-            }
-            let mut chunk = String::new();
-            let mut clen = 0usize;
-            for ch in word.chars() {
-                chunk.push(ch);
-                clen += 1;
-                if clen >= limit {
-                    lines.push(chunk);
-                    chunk = String::new();
-                    clen = 0;
-                }
-            }
-            if !chunk.is_empty() {
-                current = chunk;
-                cur_len = clen;
-            }
-        } else if cur_len == 0 {
-            current.push_str(word);
-            cur_len = wlen;
-        } else if cur_len + 1 + wlen <= limit {
-            current.push(' ');
-            current.push_str(word);
-            cur_len += 1 + wlen;
-        } else {
-            lines.push(current);
-            current = word.to_string();
-            cur_len = wlen;
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    if lines.is_empty() {
-        lines.push("-".to_string());
-    }
-    lines
-}
-
 #[derive(Clone)]
+#[allow(dead_code)]
 struct PdfCol {
     header: &'static str,
     x_mm: f32,
@@ -227,167 +175,108 @@ struct PdfReportSpec {
 }
 
 fn render_pdf_report(spec: PdfReportSpec) -> ExportResult {
-    let mut doc = PdfDoc::new(spec.title.clone());
-    let mut layer = PdfLayer::new();
-    let mut page_no = 1usize;
-
-    let stamp_footer = |layer: &mut PdfLayer, page: usize| {
-        layer.draw_line(12.0, 14.5, 198.0, 14.5);
-        layer.write_text(
-            PdfFont::Regular,
-            7.4,
-            12.0,
-            10.5,
-            &format!(
-                "Page {} | {} | {} | Generated {} | Hisab Desktop",
-                page, spec.title, spec.period_label, spec.generated_at
-            ),
-        );
-    };
-
-    let next_page = |doc: &mut PdfDoc, mut cur: PdfLayer, page: &mut usize| -> (PdfLayer, f32) {
-        stamp_footer(&mut cur, *page);
-        *page += 1;
-        let mut fresh = doc.finish_page_and_next(cur);
-        fresh.write_text(
-            PdfFont::Bold,
-            9.0,
-            12.0,
-            283.0,
-            &format!("{} - {} ({})", spec.biz_name, spec.title, spec.period_label),
-        );
-        fresh.draw_line(12.0, 280.0, 198.0, 280.0);
-        (fresh, 274.0)
-    };
-
-    let draw_table_hdr = |layer: &mut PdfLayer, cols: &[PdfCol], y: &mut f32| {
-        for c in cols {
-            layer.write_text(PdfFont::Bold, 7.4, c.x_mm, *y, c.header);
-        }
-        layer.draw_line(12.0, *y - 2.0, 198.0, *y - 2.0);
-        *y -= 5.4;
-    };
-
-    layer.write_text(PdfFont::Bold, 14.5, 12.0, 283.0, &spec.biz_name);
-    layer.write_text(PdfFont::Bold, 10.5, 12.0, 277.0, &spec.title);
-    layer.write_text(
-        PdfFont::Regular,
-        7.9,
-        12.0,
-        272.0,
-        &format!(
-            "Period / Filter: {} | Generated: {} | GSTIN: {}",
-            spec.period_label,
-            spec.generated_at,
-            if spec.biz_gst.trim().is_empty() {
-                "N/A"
-            } else {
-                spec.biz_gst.trim()
-            }
-        ),
-    );
-    layer.draw_line(12.0, 269.0, 198.0, 269.0);
-
-    let mut y = 263.5f32;
-    if !spec.summary_lines.is_empty() {
-        for sline in &spec.summary_lines {
-            for wrapped in wrap_chars(sline, 112) {
-                if y < 22.0 {
-                    let (nl, ny) = next_page(&mut doc, layer, &mut page_no);
-                    layer = nl;
-                    y = ny;
-                }
-                layer.write_text(PdfFont::Regular, 8.0, 12.0, y, &wrapped);
-                y -= 4.2;
-            }
-        }
-        layer.draw_line(12.0, y + 1.0, 198.0, y + 1.0);
-        y -= 4.0;
+    let landscape = spec.sections.iter().any(|section| section.cols.len() >= 6);
+    let mut report = ReportPdf::new(&spec.biz_name, &spec.title, &spec.period_label, landscape);
+    report.heading();
+    if !spec.biz_gst.trim().is_empty() {
+        report.paragraph(PdfFont::Regular, 10.0, &format!("GSTIN: {}", spec.biz_gst));
     }
+    report.paragraph(PdfFont::Regular, 10.0, &format!("Generated {}", spec.generated_at));
+    let fields: Vec<_> = spec.summary_lines.iter().flat_map(|line| line.split(" | ")).collect();
+    let summary_font = |text: &str| {
+        if text.starts_with("Closing") || text.starts_with("Net ") || text.starts_with("Balanced") {
+            PdfFont::Bold
+        } else {
+            PdfFont::Regular
+        }
+    };
+    let width = (report.right - LEFT) / 2.0;
+    let mut fields = fields.into_iter().peekable();
+    while let Some(field) = fields.next() {
+        let font = summary_font(field);
+        if let Some(next) = fields.peek() {
+            let next_font = summary_font(next);
+            if text_width(font, 11.0, field) <= width - 5.0
+                && text_width(next_font, 11.0, next) <= width
+            {
+                report.reserve(7.0);
+                report.layer.write_text(font, 11.0, LEFT, report.y, field);
+                report.layer.write_text(next_font, 11.0, LEFT + width, report.y, next);
+                report.y -= 5.5;
+                fields.next();
+                continue;
+            }
+        }
+        report.paragraph(font, 11.0, field);
+    }
+    report.y -= 4.0;
 
     for section in &spec.sections {
-        if y < 34.0 {
-            let (nl, ny) = next_page(&mut doc, layer, &mut page_no);
-            layer = nl;
-            y = ny;
-        }
-        layer.write_text(PdfFont::Bold, 9.2, 12.0, y, &section.heading);
-        y -= 5.0;
-
         if section.rows.is_empty() {
-            layer.write_text(PdfFont::Regular, 8.0, 12.0, y, section.empty_note);
-            y -= 6.0;
-            continue;
-        }
-
-        draw_table_hdr(&mut layer, &section.cols, &mut y);
-
-        for row in &section.rows {
-            let mut wrapped_cols: Vec<Vec<String>> = Vec::with_capacity(section.cols.len());
-            let mut max_lines = 1usize;
-            for (i, col) in section.cols.iter().enumerate() {
-                let raw = row.get(i).map(String::as_str).unwrap_or("-");
-                let w = wrap_chars(raw, col.max_chars);
-                if w.len() > max_lines {
-                    max_lines = w.len();
-                }
-                wrapped_cols.push(w);
-            }
-            let row_h = (max_lines as f32) * 3.7 + 1.6;
-            if y - row_h < 18.5 {
-                let (nl, ny) = next_page(&mut doc, layer, &mut page_no);
-                layer = nl;
-                y = ny;
-                layer.write_text(
-                    PdfFont::Bold,
-                    8.4,
-                    12.0,
-                    y,
-                    &format!("{} (continued)", section.heading),
-                );
-                y -= 4.6;
-                draw_table_hdr(&mut layer, &section.cols, &mut y);
-            }
-
-            for li in 0..max_lines {
-                let line_y = y - (li as f32) * 3.7;
-                for (ci, col) in section.cols.iter().enumerate() {
-                    if let Some(txt) = wrapped_cols[ci].get(li) {
-                        let font = if col.bold && li == 0 {
-                            PdfFont::Bold
+            report.reserve(17.0);
+            report.paragraph(PdfFont::Bold, 13.0, &section.heading);
+            report.paragraph(PdfFont::Regular, 11.0, section.empty_note);
+        } else {
+            let columns: Vec<_> = section
+                .cols
+                .iter()
+                .enumerate()
+                .map(|(index, col)| {
+                    let end = section.cols.get(index + 1).map_or(198.0, |next| next.x_mm);
+                    let right = col.header.ends_with("(Rs.)")
+                        || matches!(
+                            col.header,
+                            "Qty"
+                                | "Total Qty"
+                                | "Unit Price"
+                                | "Total"
+                                | "Earned"
+                                | "Earned Base"
+                                | "Paid (All)"
+                                | "Advance"
+                                | "OT + Bonus"
+                                | "Ded + Adv"
+                                | "Sent"
+                                | "Recv"
+                                | "Pay In"
+                                | "Balance"
+                        );
+                    Column {
+                        label: col.header,
+                        weight: (end - col.x_mm).max(8.0),
+                        right,
+                        bold: col.bold,
+                    }
+                })
+                .collect();
+            let mut table = ReportTable::new(&section.heading, &columns);
+            for (index, row) in section.rows.iter().enumerate() {
+                let display: Vec<_> = row
+                    .iter()
+                    .zip(&columns)
+                    .map(|(cell, column)| {
+                        if column.label == "Date" {
+                            display_date(cell)
                         } else {
-                            PdfFont::Regular
-                        };
-                        layer.write_text(font, 7.2, col.x_mm, line_y, txt);
+                            cell.clone()
+                        }
+                    })
+                    .collect();
+                if index + 1 == section.rows.len() {
+                    if let Some(totals) = &section.totals {
+                        table.keep_with_total(&mut report, &display, totals);
                     }
                 }
+                table.row(&mut report, &display, false);
             }
-            y -= row_h;
+            if let Some(totals) = &section.totals {
+                table.row(&mut report, totals, true);
+            }
         }
-
-        if let Some(totals) = &section.totals {
-            if y < 24.0 {
-                let (nl, ny) = next_page(&mut doc, layer, &mut page_no);
-                layer = nl;
-                y = ny;
-            }
-            layer.draw_line(12.0, y + 1.2, 198.0, y + 1.2);
-            y -= 3.2;
-            for (ci, col) in section.cols.iter().enumerate() {
-                if let Some(val) = totals.get(ci) {
-                    if !val.is_empty() {
-                        layer.write_text(PdfFont::Bold, 7.5, col.x_mm, y, val);
-                    }
-                }
-            }
-            y -= 6.0;
-        }
-        y -= 2.0;
+        report.y -= 6.0;
     }
 
-    stamp_footer(&mut layer, page_no);
-    let bytes = doc.finish(layer);
-    to_export_result(spec.filename, "application/pdf", bytes)
+    to_export_result(spec.filename, "application/pdf", report.finish())
 }
 
 #[derive(Clone)]

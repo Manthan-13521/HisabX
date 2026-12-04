@@ -10,7 +10,7 @@ endobj
 
 3 0 obj
 <<
-  /Title (Hisab Customers Report)
+  /Title (Customers Directory & Balance Summary)
   /Creator (Hisab Desktop)
 >>
 endobj
@@ -50,119 +50,163 @@ endobj
 
 7 0 obj
 <<
-  /Length 1270
+  /Length 1700
 >>
 stream
 BT
-/F2 15 Tf
-39.68504 793.7008 Td
+/F2 24 Tf
+39.68504 790.86615 Td
 (Sharma Electricals & Hardware) Tj
 ET
 BT
-/F2 11 Tf
-39.68504 771.0236 Td
+/F2 19 Tf
+39.68504 761.3262 Td
 (Customers Directory & Balance Summary) Tj
 ET
+BT
+/F1 11 Tf
+39.68504 739.59393 Td
+(All dates) Tj
+ET
 q
-0.2 0.2 0.2 RG
-1 w
-34.015747 756.8504 m
-561.2599 756.8504 l
+0.74 G
+0.45 w
+39.68504 725.81854 m
+555.5906 725.81854 l
 S
 Q
+q
+0.91 g
+39.68504 676.9209 515.9055 26.220472 re
+f
+Q
 BT
-/F2 8.5 Tf
-39.68504 737.0079 Td
+/F2 10 Tf
+46.062992 687.55084 Td
 (Customer) Tj
 ET
 BT
-/F2 8.5 Tf
-192.7559 737.0079 Td
+/F2 10 Tf
+210.47244 687.55084 Td
 (Phone) Tj
 ET
 BT
-/F2 8.5 Tf
-283.46457 737.0079 Td
-(Billed) Tj
+/F2 10 Tf
+315.56528 687.55084 Td
+(Billed (Rs.)) Tj
 ET
 BT
-/F2 8.5 Tf
-379.84253 737.0079 Td
-(Settled) Tj
+/F2 10 Tf
+394.49466 687.55084 Td
+(Settled (Rs.)) Tj
 ET
 BT
-/F2 8.5 Tf
-476.2205 737.0079 Td
-(Net Balance) Tj
+/F2 10 Tf
+466.9726 687.55084 Td
+(Net Balance (Rs.)) Tj
 ET
 q
-0.2 0.2 0.2 RG
-1 w
-34.015747 731.3386 m
-561.2599 731.3386 l
+0.74 G
+0.45 w
+39.68504 676.9209 m
+555.5906 676.9209 l
 S
 Q
 BT
-/F1 8 Tf
-39.68504 717.16534 Td
+/F2 11 Tf
+46.062992 661.3303 Td
 (Kaveri Packaging Works) Tj
 ET
 BT
-/F1 8 Tf
-192.7559 717.16534 Td
+/F1 11 Tf
+210.47244 661.3303 Td
 (99001 44556) Tj
 ET
 BT
-/F1 8 Tf
-283.46457 717.16534 Td
+/F1 11 Tf
+326.8313 661.3303 Td
 (Rs. 0.00) Tj
 ET
 BT
-/F1 8 Tf
-379.84253 717.16534 Td
+/F1 11 Tf
+411.87067 661.3303 Td
 (Rs. 0.00) Tj
 ET
 BT
-/F2 8 Tf
-476.2205 717.16534 Td
-(Rs. 850.00 (Pay)) Tj
+/F2 11 Tf
+495.40063 661.3303 Td
+(Rs. 850.00) Tj
 ET
 BT
-/F1 8 Tf
-39.68504 701.5748 Td
+/F2 11 Tf
+522.3176 647.8658 Td
+((Pay)) Tj
+ET
+q
+0.74 G
+0.45 w
+39.68504 637.23584 m
+555.5906 637.23584 l
+S
+Q
+q
+0.975 g
+39.68504 597.55084 515.9055 39.68504 re
+f
+Q
+BT
+/F2 11 Tf
+46.062992 621.6453 Td
 (Rajeshwari Electricals) Tj
 ET
 BT
-/F1 8 Tf
-192.7559 701.5748 Td
+/F1 11 Tf
+210.47244 621.6453 Td
 (98800 11223) Tj
 ET
 BT
-/F1 8 Tf
-283.46457 701.5748 Td
+/F1 11 Tf
+305.4253 621.6453 Td
 (Rs. 9,500.00) Tj
 ET
 BT
-/F1 8 Tf
-379.84253 701.5748 Td
+/F1 11 Tf
+390.46466 621.6453 Td
 (Rs. 5,000.00) Tj
 ET
 BT
-/F2 8 Tf
-476.2205 701.5748 Td
-(Rs. 7,000.00 (Recv)) Tj
+/F2 11 Tf
+486.22662 621.6453 Td
+(Rs. 7,000.00) Tj
+ET
+BT
+/F2 11 Tf
+515.5966 608.1807 Td
+((Recv)) Tj
 ET
 q
-0.2 0.2 0.2 RG
-1 w
-34.015747 685.98425 m
-561.2599 685.98425 l
+0.74 G
+0.45 w
+39.68504 597.55084 m
+555.5906 597.55084 l
 S
 Q
 BT
-/F2 9 Tf
-39.68504 668.9764 Td
-(Total Customers: 2  |  Net Balance: Rs. 6,150.00) Tj
+/F2 12 Tf
+39.68504 577.7083 Td
+(Total Customers: 2 | Net Balance: Rs. 6,150.00) Tj
+ET
+q
+0.74 G
+0.45 w
+39.68504 42.519688 m
+555.5906 42.519688 l
+S
+Q
+BT
+/F1 9 Tf
+527.0696 28.346458 Td
+(Page 1) Tj
 ET
 endstream
 endobj
@@ -179,12 +223,12 @@ xref
 0 8
 0000000000 65535 f
 0000000016 00000 n
-0000001875 00000 n
+0000002320 00000 n
 0000000070 00000 n
-0000000153 00000 n
-0000000259 00000 n
-0000000370 00000 n
-0000000550 00000 n
+0000000168 00000 n
+0000000274 00000 n
+0000000385 00000 n
+0000000565 00000 n
 trailer
 <<
   /Size 8
@@ -192,5 +236,5 @@ trailer
   /Info 3 0 R
 >>
 startxref
-1939
+2384
 %%EOF

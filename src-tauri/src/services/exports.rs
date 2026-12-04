@@ -9,9 +9,10 @@ use crate::models::{
 use crate::services::business::get_business_profile;
 use crate::services::customers::{build_customer_where_clause, create_customer_in_tx, get_customer_by_id};
 use crate::services::ledger::{build_transaction_where_clause, get_transaction_by_id};
-use crate::services::pdf::{PdfDoc, PdfFont, PdfLayer};
+use crate::services::pdf::{wrap_text, PdfFont, PdfLayer};
+use crate::services::report_layout::{display_date, period_label, Column, ReportPdf, ReportTable, LEFT};
 use crate::services::{
-    calc_line_amount_paise, calc_tax_paise, format_indian_integer, format_inr_plain,
+    calc_line_amount_paise, calc_tax_paise, format_inr_plain,
     number_to_words_indian, parse_tx_date,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -30,14 +31,6 @@ fn to_export_result(filename: String, mime_type: &str, bytes: Vec<u8>) -> Export
         size_bytes: bytes.len(),
         data_b64: BASE64.encode(&bytes),
     }
-}
-
-fn write_text(layer: &mut PdfLayer, font: PdfFont, size: f32, x: f32, y: f32, text: &str) {
-    layer.write_text(font, size, x, y, text);
-}
-
-fn draw_line(layer: &mut PdfLayer, x1: f32, y1: f32, x2: f32, y2: f32) {
-    layer.draw_line(x1, y1, x2, y2);
 }
 
 pub fn friendly_tx_label(category: &str, tx_type: &str, doc_kind: &str) -> &'static str {
@@ -142,33 +135,17 @@ pub fn export_customers_pdf(
     let biz = get_business_profile(conn)?;
     let (where_sql, bind_vals) = build_customer_where_clause(filter)?;
 
-    let mut doc = PdfDoc::new("Hisab Customers Report");
-    let mut cur_layer = PdfLayer::new();
-    let font_reg = PdfFont::Regular;
-    let font_bold = PdfFont::Bold;
-    write_text(&mut cur_layer, font_bold, 15.0, 14.0, 280.0, &biz.name);
-    write_text(
-        &mut cur_layer,
-        font_bold,
-        11.0,
-        14.0,
-        272.0,
-        "Customers Directory & Balance Summary",
-    );
-    draw_line(&mut cur_layer, 12.0, 267.0, 198.0, 267.0);
-
-    let draw_hdr = |layer: &mut PdfLayer, y: f32| {
-        write_text(layer, font_bold, 8.5, 14.0, y, "Customer");
-        write_text(layer, font_bold, 8.5, 68.0, y, "Phone");
-        write_text(layer, font_bold, 8.5, 100.0, y, "Billed");
-        write_text(layer, font_bold, 8.5, 134.0, y, "Settled");
-        write_text(layer, font_bold, 8.5, 168.0, y, "Net Balance");
-        draw_line(layer, 12.0, y - 2.0, 198.0, y - 2.0);
-    };
-
-    let mut y = 260.0f32;
-    draw_hdr(&mut cur_layer, y);
-    y -= 7.0;
+    let period = period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
+    let mut report = ReportPdf::new(&biz.name, "Customers Directory & Balance Summary", &period, false);
+    report.heading();
+    let columns = [
+        Column::text("Customer", 58.0).emphasized(),
+        Column::text("Phone", 30.0),
+        Column::number("Billed (Rs.)", 30.0),
+        Column::number("Settled (Rs.)", 30.0),
+        Column::number("Net Balance (Rs.)", 34.0).emphasized(),
+    ];
+    let mut table = ReportTable::new("", &columns);
 
     let sql = format!(
         "SELECT name, phone, total_purchase_paise, total_paid_paise, current_due_paise
@@ -180,12 +157,6 @@ pub fn export_customers_pdf(
     let mut count = 0usize;
 
     while let Some(r) = rows.next()? {
-        if y < 24.0 {
-            cur_layer = doc.finish_page_and_next(cur_layer);
-            y = 280.0;
-            draw_hdr(&mut cur_layer, y);
-            y -= 7.0;
-        }
         let name: String = r.get(0)?;
         let phone: String = r.get(1)?;
         let purch: i64 = r.get(2)?;
@@ -196,7 +167,6 @@ pub fn export_customers_pdf(
             .ok_or_else(|| AppError::Validation("Total due overflow".into()))?;
         count += 1;
 
-        let short_name: String = name.chars().take(28).collect();
         let bal_tag = if due > 0 {
             format!("{} (Recv)", format_inr_plain(due))
         } else if due < 0 {
@@ -204,26 +174,19 @@ pub fn export_customers_pdf(
         } else {
             "Settled".to_string()
         };
-        write_text(&mut cur_layer, font_reg, 8.0, 14.0, y, &short_name);
-        write_text(&mut cur_layer, font_reg, 8.0, 68.0, y, &phone);
-        write_text(&mut cur_layer, font_reg, 8.0, 100.0, y, &format_inr_plain(purch));
-        write_text(&mut cur_layer, font_reg, 8.0, 134.0, y, &format_inr_plain(paid));
-        write_text(&mut cur_layer, font_bold, 8.0, 168.0, y, &bal_tag);
-        y -= 5.5;
+        table.row(
+            &mut report,
+            &[name, phone, format_inr_plain(purch), format_inr_plain(paid), bal_tag],
+            false,
+        );
     }
-
-    if y < 24.0 {
-        cur_layer = doc.finish_page_and_next(cur_layer);
-        y = 275.0;
+    if count == 0 {
+        report.paragraph(PdfFont::Regular, 11.0, "No customers match the selected filters.");
     }
-    draw_line(&mut cur_layer, 12.0, y, 198.0, y);
-    y -= 6.0;
-    write_text(
-        &mut cur_layer,
-        font_bold,
-        9.0,
-        14.0,
-        y,
+    report.y -= 7.0;
+    report.paragraph(
+        PdfFont::Bold,
+        12.0,
         &format!(
             "Total Customers: {}  |  Net Balance: {}",
             count,
@@ -231,7 +194,7 @@ pub fn export_customers_pdf(
         ),
     );
 
-    let bytes = doc.finish(cur_layer);
+    let bytes = report.finish();
     Ok(to_export_result(
         format!("hisab_customers_{}.pdf", Utc::now().format("%Y%m%d")),
         "application/pdf",
@@ -380,39 +343,21 @@ pub fn export_transactions_pdf(
         _ => None,
     };
 
-    let mut doc = PdfDoc::new("Hisab Account Statement");
-    let mut cur_layer = PdfLayer::new();
-    let font_reg = PdfFont::Regular;
-    let font_bold = PdfFont::Bold;
-    write_text(&mut cur_layer, font_bold, 15.0, 14.0, 280.0, &biz.name);
-    write_text(
-        &mut cur_layer,
-        font_bold,
-        11.0,
-        14.0,
-        272.0,
-        &format!(
-            "Account Ledger Statement{}",
-            cust_title
-                .as_ref()
-                .map(|c| format!(" - {}", c))
-                .unwrap_or_default()
-        ),
-    );
-    draw_line(&mut cur_layer, 12.0, 267.0, 198.0, 267.0);
-
-    let draw_table_header = |layer: &mut PdfLayer, y: f32| {
-        write_text(layer, font_bold, 8.5, 14.0, y, "Date");
-        write_text(layer, font_bold, 8.5, 36.0, y, "Customer");
-        write_text(layer, font_bold, 8.5, 76.0, y, "Type");
-        write_text(layer, font_bold, 8.5, 108.0, y, "Particulars");
-        write_text(layer, font_bold, 8.5, 168.0, y, "Total (Rs.)");
-        draw_line(layer, 12.0, y - 2.0, 198.0, y - 2.0);
-    };
-
-    let mut y = 260.0f32;
-    draw_table_header(&mut cur_layer, y);
-    y -= 7.0;
+    let period = period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
+    let mut report = ReportPdf::new(&biz.name, "Account Ledger Statement", &period, false);
+    report.heading();
+    if let Some(customer) = &cust_title {
+        report.paragraph(PdfFont::Bold, 14.0, customer);
+        report.y -= 4.0;
+    }
+    let columns = [
+        Column::text("Date", 24.0),
+        Column::text("Customer", 42.0).emphasized(),
+        Column::text("Type", 32.0),
+        Column::text("Particulars", 54.0),
+        Column::number("Total (Rs.)", 30.0).emphasized(),
+    ];
+    let mut table = ReportTable::new("", &columns);
 
     let sql = format!(
         "SELECT t.id, t.tx_date, c.name, t.category, t.transaction_type, t.doc_kind,
@@ -427,13 +372,9 @@ pub fn export_transactions_pdf(
         "SELECT name, qty_milli, unit, price_paise FROM transaction_items WHERE transaction_id = ?1 ORDER BY line_order ASC",
     )?;
     let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals.iter()))?;
+    let mut has_rows = false;
     while let Some(r) = rows.next()? {
-        if y < 22.0 {
-            cur_layer = doc.finish_page_and_next(cur_layer);
-            y = 280.0;
-            draw_table_header(&mut cur_layer, y);
-            y -= 7.0;
-        }
+        has_rows = true;
         let tx_id: String = r.get(0)?;
         let date: String = r.get(1)?;
         let cname: String = r.get(2)?;
@@ -460,29 +401,17 @@ pub fn export_transactions_pdf(
             method.unwrap_or_else(|| "-".into()).to_ascii_uppercase()
         };
 
-        write_text(&mut cur_layer, font_reg, 8.0, 14.0, y, &date);
-        write_text(
-            &mut cur_layer,
-            font_reg,
-            8.0,
-            36.0,
-            y,
-            &cname.chars().take(20).collect::<String>(),
+        table.row(
+            &mut report,
+            &[display_date(&date), cname, label.to_string(), part, format_inr_plain(amt)],
+            false,
         );
-        write_text(&mut cur_layer, font_reg, 8.0, 76.0, y, label);
-        write_text(
-            &mut cur_layer,
-            font_reg,
-            8.0,
-            108.0,
-            y,
-            &part.chars().take(32).collect::<String>(),
-        );
-        write_text(&mut cur_layer, font_reg, 8.0, 168.0, y, &format_inr_plain(amt));
-        y -= 5.5;
+    }
+    if !has_rows {
+        report.paragraph(PdfFont::Regular, 11.0, "No transactions match the selected filters.");
     }
 
-    let bytes = doc.finish(cur_layer);
+    let bytes = report.finish();
     Ok(to_export_result(
         format!("hisab_statement_{}.pdf", Utc::now().format("%Y%m%d")),
         "application/pdf",
@@ -936,6 +865,34 @@ fn generate_invoice_pdf_internal(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn invoice_text(
+    layer: &mut PdfLayer,
+    x: f32,
+    mut y: f32,
+    width: f32,
+    right: bool,
+    lines: &[(PdfFont, f32, String)],
+) -> f32 {
+    for (font, size, text) in lines {
+        for line in wrap_text(*font, *size, width, text) {
+            if right {
+                layer.write_right(*font, *size, x + width, y, &line);
+            } else {
+                layer.write_text(*font, *size, x, y, &line);
+            }
+            y -= *size / 2.85 + 1.1;
+        }
+    }
+    y
+}
+
+fn invoice_lines_height(lines: &[(PdfFont, f32, String)], width: f32) -> f32 {
+    lines
+        .iter()
+        .map(|(font, size, text)| wrap_text(*font, *size, width, text).len() as f32 * (size / 2.85 + 1.1))
+        .sum()
+}
+
 fn render_invoice_pdf_bytes(
     biz: &BusinessProfile,
     input: &GenerateInvoiceInput,
@@ -950,308 +907,236 @@ fn render_invoice_pdf_bytes(
     igst_paise: i64,
     grand_total_paise: i64,
 ) -> Vec<u8> {
+    let bold = PdfFont::Bold;
+    let regular = PdfFont::Regular;
+    let date = display_date(inv_date);
     let title_label = if input.is_gst_invoice {
         "TAX INVOICE"
     } else {
         "BILL OF SUPPLY / INVOICE"
     };
-    let mut doc = PdfDoc::new(format!("{} {}", title_label, input.invoice_number));
-    let mut layer = PdfLayer::new();
-    let font_reg = PdfFont::Regular;
-    let font_bold = PdfFont::Bold;
+    let doc_title = if input.is_gst_invoice {
+        "Tax Invoice"
+    } else {
+        "Bill of Supply"
+    };
+    let reference = format!("{} | {date}", input.invoice_number);
+    let mut report = ReportPdf::new(&biz.name, doc_title, &reference, false);
+    let right = report.right;
+    let top = report.y - 6.0;
+    let description = if input.bdesc.trim().is_empty() {
+        &biz.invoice_description
+    } else {
+        &input.bdesc
+    };
+    let optional = |label: &str, value: &str| {
+        (!value.trim().is_empty()).then(|| (regular, 11.0, format!("{label}{value}")))
+    };
 
-    // Header
-    write_text(&mut layer, font_bold, 16.0, 14.0, 280.0, &biz.name);
-    if !input.bdesc.trim().is_empty() {
-        write_text(&mut layer, font_reg, 9.0, 14.0, 274.0, &input.bdesc);
-    } else if !biz.invoice_description.is_empty() {
-        write_text(
-            &mut layer,
-            font_reg,
-            9.0,
-            14.0,
-            274.0,
-            &biz.invoice_description,
-        );
-    }
-    write_text(&mut layer, font_reg, 8.5, 14.0, 269.0, &biz.address);
-    let mut meta_parts = Vec::new();
-    if !biz.phone.trim().is_empty() {
-        meta_parts.push(format!("Ph: {}", biz.phone));
-    }
-    if input.is_gst_invoice && !biz.gst_number.trim().is_empty() {
-        meta_parts.push(format!("GSTIN: {}", biz.gst_number));
-    }
-    if !meta_parts.is_empty() {
-        write_text(&mut layer, font_reg, 8.5, 14.0, 264.0, &meta_parts.join("  |  "));
-    }
-
-    write_text(&mut layer, font_bold, 13.0, 136.0, 280.0, title_label);
-    write_text(
-        &mut layer,
-        font_reg,
-        9.0,
-        136.0,
-        273.0,
-        &format!("Invoice No: {}", input.invoice_number),
+    let mut sender = vec![(bold, 23.0, biz.name.clone())];
+    sender.extend(
+        [
+            optional("", description),
+            optional("", &biz.address),
+            optional("Phone: ", &biz.phone),
+            if input.is_gst_invoice {
+                optional("GSTIN: ", &biz.gst_number)
+            } else {
+                None
+            },
+        ]
+        .into_iter()
+        .flatten(),
     );
-    write_text(
-        &mut layer,
-        font_reg,
-        9.0,
-        136.0,
-        268.0,
-        &format!("Date: {}", inv_date),
-    );
-    write_text(
-        &mut layer,
-        font_reg,
-        8.0,
-        136.0,
-        263.0,
-        if input.is_gst_invoice { "Type: GST Invoice" } else { "Type: Non-GST Invoice" },
-    );
+    let metadata = vec![
+        (bold, if input.is_gst_invoice { 25.0 } else { 19.0 }, title_label.to_owned()),
+        (bold, 11.0, format!("Invoice No: {}", input.invoice_number)),
+        (regular, 11.0, format!("Date: {date}")),
+        (
+            regular,
+            10.5,
+            if input.is_gst_invoice {
+                "Type: GST Invoice".to_owned()
+            } else {
+                "Type: Non-GST Invoice".to_owned()
+            },
+        ),
+    ];
 
-    draw_line(&mut layer, 12.0, 255.0, 198.0, 255.0);
+    let sender_y = invoice_text(&mut report.layer, LEFT, top, 106.0, false, &sender);
+    let meta_y = invoice_text(&mut report.layer, right - 68.0, top, 68.0, true, &metadata);
+    report.y = sender_y.min(meta_y) - 3.0;
+    report.rule();
 
-    // Bill To
-    write_text(&mut layer, font_bold, 9.5, 14.0, 249.0, "Bill To:");
+    report.y -= 4.0;
+    report.paragraph(bold, 10.0, "BILLED TO");
     let bill_title = if input.customer_business_name.trim().is_empty() {
         input.customer_name.clone()
     } else {
         format!("{} ({})", input.customer_business_name, input.customer_name)
     };
-    write_text(&mut layer, font_bold, 9.5, 14.0, 244.0, &bill_title);
-    write_text(&mut layer, font_reg, 8.5, 14.0, 239.0, &input.customer_addr1);
-    write_text(&mut layer, font_reg, 8.5, 14.0, 234.0, &input.customer_addr2);
-    if !input.customer_gst.trim().is_empty() {
-        write_text(
-            &mut layer,
-            font_reg,
-            8.5,
-            14.0,
-            229.0,
-            &format!("Customer GSTIN: {}", input.customer_gst),
-        );
-    }
-
-    let is_gst = input.is_gst_invoice;
-    let draw_table_hdr = |l: &mut PdfLayer, hdr_top: f32| {
-        draw_line(l, 12.0, hdr_top, 198.0, hdr_top);
-        write_text(l, font_bold, 8.5, 14.0, hdr_top - 5.0, "#");
-        write_text(l, font_bold, 8.5, 22.0, hdr_top - 5.0, "Product / Description");
-        if is_gst {
-            write_text(l, font_bold, 8.5, 98.0, hdr_top - 5.0, "HSN");
-        }
-        write_text(l, font_bold, 8.5, 118.0, hdr_top - 5.0, "Qty");
-        write_text(l, font_bold, 8.5, 142.0, hdr_top - 5.0, "Unit Price");
-        write_text(l, font_bold, 8.5, 170.0, hdr_top - 5.0, "Amount");
-        draw_line(l, 12.0, hdr_top - 7.5, 198.0, hdr_top - 7.5);
-    };
-
-    let top = 221.0f32;
-    draw_table_hdr(&mut layer, top);
-
-    let mut y = top - 13.0;
-    for (idx, (line, amt)) in input.products.iter().zip(line_subtotals.iter()).enumerate() {
-        if y < 56.0 {
-            layer = doc.finish_page_and_next(layer);
-            draw_table_hdr(&mut layer, 280.0);
-            y = 267.0;
-        }
-        write_text(&mut layer, font_reg, 8.5, 14.0, y, &format!("{}", idx + 1));
-        write_text(
-            &mut layer,
-            font_reg,
-            8.5,
-            22.0,
-            y,
-            &line.desc.chars().take(40).collect::<String>(),
-        );
-        if is_gst {
-            write_text(&mut layer, font_reg, 8.5, 98.0, y, &line.hsn);
-        }
-        let qty_label = if line.unit.trim().is_empty() {
-            format!("{:.2}", line.qty_milli as f64 / 1000.0)
+    report.paragraph(bold, 15.0, &bill_title);
+    for (_, size, text) in [
+        optional("", &input.customer_addr1),
+        optional("", &input.customer_addr2),
+        if input.is_gst_invoice {
+            optional("Customer GSTIN: ", &input.customer_gst)
         } else {
-            format!("{:.2} {}", line.qty_milli as f64 / 1000.0, line.unit.trim())
-        };
-        write_text(&mut layer, font_reg, 8.5, 118.0, y, &qty_label);
-        write_text(
-            &mut layer,
-            font_reg,
-            8.5,
-            142.0,
-            y,
-            &format!("{:.2}", line.rate_paise as f64 / 100.0),
-        );
-        write_text(
-            &mut layer,
-            font_reg,
-            8.5,
-            170.0,
-            y,
-            &format!(
-                "{}.{:02}",
-                format_indian_integer((*amt / 100) as u64),
-                *amt % 100
-            ),
-        );
-        y -= 6.0;
+            None
+        },
+    ]
+    .into_iter()
+    .flatten()
+    {
+        report.paragraph(regular, size, &text);
     }
+    report.y -= 7.0;
 
-    if y < 84.0 {
-        layer = doc.finish_page_and_next(layer);
-        y = 270.0;
+    let mut bank: Vec<_> = [
+        optional("Bank: ", &input.bank_name),
+        optional("Branch: ", &input.bank_branch),
+        optional("Account No: ", &input.bank_account),
+        optional("IFSC: ", &input.bank_ifsc),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !bank.is_empty() {
+        bank.insert(0, (bold, 12.0, "Bank Details".to_owned()));
     }
-
-    draw_line(&mut layer, 12.0, y, 198.0, y);
-    y -= 7.0;
-
-    write_text(&mut layer, font_bold, 9.0, 130.0, y, "Subtotal:");
-    write_text(&mut layer, font_reg, 9.0, 165.0, y, &format_inr_plain(subtotal_paise));
-    y -= 5.2;
-
-    if input.discount_paise > 0 {
-        write_text(&mut layer, font_reg, 8.5, 130.0, y, "Discount:");
-        write_text(
-            &mut layer,
-            font_reg,
-            8.5,
-            165.0,
-            y,
-            &format!("-{}", format_inr_plain(input.discount_paise)),
-        );
-        y -= 5.0;
-    }
-    if input.transportation_cost_paise > 0 {
-        write_text(&mut layer, font_reg, 8.5, 130.0, y, "Transport:");
-        write_text(
-            &mut layer,
-            font_reg,
-            8.5,
-            165.0,
-            y,
-            &format_inr_plain(input.transportation_cost_paise),
-        );
-        y -= 5.0;
-    }
-    if cgst_paise > 0 {
-        write_text(
-            &mut layer,
-            font_reg,
-            8.5,
-            130.0,
-            y,
-            &format!("CGST ({:.2}%):", cgst_bps as f64 / 100.0),
-        );
-        write_text(&mut layer, font_reg, 8.5, 165.0, y, &format_inr_plain(cgst_paise));
-        y -= 5.0;
-    }
-    if sgst_paise > 0 {
-        write_text(
-            &mut layer,
-            font_reg,
-            8.5,
-            130.0,
-            y,
-            &format!("SGST ({:.2}%):", sgst_bps as f64 / 100.0),
-        );
-        write_text(&mut layer, font_reg, 8.5, 165.0, y, &format_inr_plain(sgst_paise));
-        y -= 5.0;
-    }
-    if igst_paise > 0 {
-        write_text(
-            &mut layer,
-            font_reg,
-            8.5,
-            130.0,
-            y,
-            &format!("IGST ({:.2}%):", igst_bps as f64 / 100.0),
-        );
-        write_text(&mut layer, font_reg, 8.5, 165.0, y, &format_inr_plain(igst_paise));
-        y -= 5.0;
-    }
-
-    draw_line(&mut layer, 128.0, y + 1.0, 198.0, y + 1.0);
-    y -= 4.5;
-    write_text(&mut layer, font_bold, 10.5, 130.0, y, "Grand Total:");
-    write_text(
-        &mut layer,
-        font_bold,
-        10.5,
-        165.0,
-        y,
-        &format_inr_plain(grand_total_paise),
-    );
-    y -= 7.0;
-
-    if input.paid_amount_paise > 0 {
-        write_text(&mut layer, font_reg, 8.5, 130.0, y, "Paid:");
-        write_text(
-            &mut layer,
-            font_reg,
-            8.5,
-            165.0,
-            y,
-            &format_inr_plain(input.paid_amount_paise),
-        );
-        y -= 6.0;
-    }
-
-    let words = number_to_words_indian(grand_total_paise);
-    write_text(
-        &mut layer,
-        font_bold,
-        8.5,
-        14.0,
-        y,
-        &format!("Amount in Words: {}", words),
-    );
-
     if let Some(ref terms) = input.terms {
         if !terms.trim().is_empty() {
-            write_text(&mut layer, font_bold, 8.0, 14.0, 50.0, "Terms:");
-            write_text(
-                &mut layer,
-                font_reg,
-                7.8,
-                26.0,
-                50.0,
-                &terms.chars().take(90).collect::<String>(),
+            bank.push((bold, 10.0, "Terms".to_owned()));
+            bank.push((regular, 9.5, terms.trim().to_owned()));
+        }
+    }
+    let sign = [
+        (bold, 11.0, format!("For {}", biz.name)),
+        (regular, 10.0, "Authorised Signatory".to_owned()),
+    ];
+    let footer_height =
+        invoice_lines_height(&bank, 101.0).max(8.0 + invoice_lines_height(&sign, 65.0));
+
+    let words = number_to_words_indian(grand_total_paise);
+    let words_lines = wrap_text(regular, 11.0, 94.0, &words);
+    let mut amounts: Vec<(String, i64)> = vec![("Subtotal:".to_owned(), subtotal_paise)];
+    if input.discount_paise > 0 {
+        amounts.push(("Discount:".to_owned(), -input.discount_paise));
+    }
+    if input.transportation_cost_paise > 0 {
+        amounts.push(("Transport:".to_owned(), input.transportation_cost_paise));
+    }
+    if cgst_paise > 0 {
+        amounts.push((format!("CGST ({:.2}%):", cgst_bps as f64 / 100.0), cgst_paise));
+    }
+    if sgst_paise > 0 {
+        amounts.push((format!("SGST ({:.2}%):", sgst_bps as f64 / 100.0), sgst_paise));
+    }
+    if igst_paise > 0 {
+        amounts.push((format!("IGST ({:.2}%):", igst_bps as f64 / 100.0), igst_paise));
+    }
+    let paid_extra = if input.paid_amount_paise > 0 { 6.0 } else { 0.0 };
+    let summary_height =
+        (9.0 + paid_extra + 5.3 * amounts.len() as f32).max(words_lines.len() as f32 * 5.0);
+
+    if input.is_gst_invoice {
+        let columns = [
+            Column::number("#", 9.0),
+            Column::text("Description of goods / services", 73.0),
+            Column::text("HSN", 21.0),
+            Column::number("Qty", 21.0),
+            Column::number("Unit rate (Rs.)", 28.0),
+            Column::number("Amount (Rs.)", 30.0).emphasized(),
+        ];
+        let mut table = ReportTable::new("", &columns);
+        for (index, (item, amount)) in input.products.iter().zip(line_subtotals).enumerate() {
+            if index + 1 == input.products.len() {
+                report.reserve(34.0 + summary_height + footer_height);
+            }
+            let qty_label = if item.unit.trim().is_empty() {
+                format!("{:.2}", item.qty_milli as f64 / 1000.0)
+            } else {
+                format!("{:.2} {}", item.qty_milli as f64 / 1000.0, item.unit.trim())
+            };
+            table.row(
+                &mut report,
+                &[
+                    (index + 1).to_string(),
+                    item.desc.clone(),
+                    item.hsn.clone(),
+                    qty_label,
+                    format_inr_plain(item.rate_paise).replace("Rs. ", ""),
+                    format_inr_plain(*amount).replace("Rs. ", ""),
+                ],
+                false,
+            );
+        }
+    } else {
+        let columns = [
+            Column::number("#", 9.0),
+            Column::text("Description of goods / services", 92.0),
+            Column::number("Qty", 23.0),
+            Column::number("Unit rate (Rs.)", 28.0),
+            Column::number("Amount (Rs.)", 30.0).emphasized(),
+        ];
+        let mut table = ReportTable::new("", &columns);
+        for (index, (item, amount)) in input.products.iter().zip(line_subtotals).enumerate() {
+            if index + 1 == input.products.len() {
+                report.reserve(34.0 + summary_height + footer_height);
+            }
+            let qty_label = if item.unit.trim().is_empty() {
+                format!("{:.2}", item.qty_milli as f64 / 1000.0)
+            } else {
+                format!("{:.2} {}", item.qty_milli as f64 / 1000.0, item.unit.trim())
+            };
+            table.row(
+                &mut report,
+                &[
+                    (index + 1).to_string(),
+                    item.desc.clone(),
+                    qty_label,
+                    format_inr_plain(item.rate_paise).replace("Rs. ", ""),
+                    format_inr_plain(*amount).replace("Rs. ", ""),
+                ],
+                false,
             );
         }
     }
+    report.y -= 8.0;
 
-    // Bank & Signatory footer
-    write_text(&mut layer, font_bold, 8.5, 14.0, 38.0, "Bank Details:");
-    write_text(
-        &mut layer,
-        font_reg,
-        8.0,
-        14.0,
-        33.0,
-        &format!("Bank: {} ({})", input.bank_name, input.bank_branch),
-    );
-    write_text(
-        &mut layer,
-        font_reg,
-        8.0,
-        14.0,
-        28.0,
-        &format!("A/C: {}  |  IFSC: {}", input.bank_account, input.bank_ifsc),
-    );
-    write_text(
-        &mut layer,
-        font_bold,
-        9.0,
-        142.0,
-        33.0,
-        &format!("For {}", biz.name),
-    );
-    write_text(&mut layer, font_reg, 8.5, 142.0, 22.0, "Authorised Signatory");
+    report.reserve(summary_height + footer_height + 16.0);
+    let start = report.y;
+    let mut words_y = start;
+    report.layer.write_text(bold, 11.0, LEFT, words_y, "Amount in Words:");
+    for line in words_lines {
+        words_y -= 5.0;
+        report.layer.write_text(regular, 11.0, LEFT, words_y, &line);
+    }
 
-    doc.finish(layer)
+    let mut totals_y = start;
+    let totals_left = right - 81.0;
+    for (label, amount) in amounts {
+        report.layer.write_text(regular, 11.0, totals_left + 3.0, totals_y, &label);
+        report.layer.write_right(regular, 11.0, right - 3.0, totals_y, &format_inr_plain(amount));
+        totals_y -= 5.3;
+    }
+    report.layer.fill_gray(totals_left, totals_y - 6.0, 81.0, 9.0, 0.91);
+    report.layer.draw_line(totals_left, totals_y + 3.0, right, totals_y + 3.0);
+    report.layer.write_text(bold, 12.0, totals_left + 3.0, totals_y - 1.0, "Grand Total:");
+    report.layer.write_right(bold, 12.0, right - 3.0, totals_y - 1.0, &format_inr_plain(grand_total_paise));
+    if input.paid_amount_paise > 0 {
+        totals_y -= 10.0;
+        report.layer.write_text(regular, 10.5, totals_left + 3.0, totals_y, "Paid:");
+        report.layer.write_right(regular, 10.5, right - 3.0, totals_y, &format_inr_plain(input.paid_amount_paise));
+    }
+
+    report.y = (totals_y - 7.0).min(words_y) - 9.0;
+    report.reserve(footer_height + 6.0);
+    report.rule();
+    invoice_text(&mut report.layer, LEFT, report.y, 101.0, false, &bank);
+    report.layer.draw_line(right - 62.0, report.y - 3.0, right, report.y - 3.0);
+    invoice_text(&mut report.layer, right - 65.0, report.y - 8.0, 65.0, true, &sign);
+    report.finish()
 }
 
 pub fn list_invoices(conn: &Connection, limit: i64) -> AppResult<Vec<InvoiceRecord>> {

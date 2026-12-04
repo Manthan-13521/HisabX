@@ -2,13 +2,11 @@
 //!
 //! Avoids any PDF parser / `lopdf` dependency while preserving exact A4
 //! millimeter geometry, built-in `Helvetica` / `Helvetica-Bold` (`WinAnsiEncoding`)
-//! typography, and deterministic multi-page output.
+//! typography, and deterministic multi-page output matching AquaSync.
 
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 
 const MM_TO_PT: f32 = 72.0 / 25.4;
-const A4_WIDTH_PT: f32 = 210.0 * MM_TO_PT;
-const A4_HEIGHT_PT: f32 = 297.0 * MM_TO_PT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PdfFont {
@@ -23,6 +21,91 @@ impl PdfFont {
             PdfFont::Bold => Name(b"F2"),
         }
     }
+}
+
+// Base-14 Helvetica glyph advances in 1/1000 em, in WinAnsi order from byte 32.
+const HELVETICA_WIDTHS: [u16; 224] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
+    611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
+    222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+    350, 556, 350, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 350, 611, 350, 350,
+    222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 350, 500, 667, 278, 333, 556,
+    556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333, 400, 584, 333, 333, 333, 556,
+    537, 278, 333, 333, 365, 556, 834, 834, 834, 611, 667, 667, 667, 667, 667, 667, 1000, 722, 667,
+    667, 667, 667, 278, 278, 278, 278, 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722,
+    722, 667, 667, 611, 556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278,
+    278, 556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
+];
+
+const BOLD_WIDTHS: [u16; 224] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667,
+    611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556,
+    278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+    350, 556, 350, 278, 556, 500, 1000, 556, 556, 333, 1000, 667, 333, 1000, 350, 611, 350, 350,
+    278, 278, 500, 500, 350, 556, 1000, 333, 1000, 556, 333, 944, 350, 500, 667, 278, 333, 556,
+    556, 556, 556, 280, 556, 333, 737, 370, 556, 584, 333, 737, 333, 400, 584, 333, 333, 333, 611,
+    556, 278, 333, 333, 365, 556, 834, 834, 834, 611, 722, 722, 722, 722, 722, 722, 1000, 722, 667,
+    667, 667, 667, 278, 278, 278, 278, 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722,
+    722, 667, 667, 611, 556, 556, 556, 556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278,
+    278, 611, 611, 611, 611, 611, 611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556,
+];
+
+pub(crate) fn text_width(font: PdfFont, size: f32, text: &str) -> f32 {
+    let safe = sanitize_pdf_text(text);
+    let widths = match font {
+        PdfFont::Regular => &HELVETICA_WIDTHS,
+        PdfFont::Bold => &BOLD_WIDTHS,
+    };
+    safe.chars()
+        .map(|ch| {
+            let idx = (ch as usize).saturating_sub(32).min(widths.len() - 1);
+            u32::from(widths[idx])
+        })
+        .sum::<u32>() as f32
+        * size
+        / (1000.0 * MM_TO_PT)
+}
+
+pub(crate) fn wrap_text(font: PdfFont, size: f32, width: f32, text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        let mut used = 0.0;
+        let space = text_width(font, size, " ");
+        for word in paragraph.split_whitespace() {
+            let word_width = text_width(font, size, word);
+            if !line.is_empty() && used + space + word_width > width {
+                lines.push(std::mem::take(&mut line));
+                used = 0.0;
+            }
+            if !line.is_empty() {
+                line.push(' ');
+                used += space;
+            }
+            if word_width <= width {
+                line.push_str(word);
+                used += word_width;
+                continue;
+            }
+            for ch in word.chars() {
+                let advance = text_width(font, size, ch.encode_utf8(&mut [0; 4]));
+                if !line.is_empty() && used + advance > width {
+                    lines.push(std::mem::take(&mut line));
+                    used = 0.0;
+                }
+                line.push(ch);
+                used += advance;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 pub struct PdfLayer {
@@ -50,25 +133,71 @@ impl PdfLayer {
     pub fn draw_line(&mut self, x1_mm: f32, y1_mm: f32, x2_mm: f32, y2_mm: f32) {
         self.content
             .save_state()
-            .set_stroke_rgb(0.2, 0.2, 0.2)
-            .set_line_width(1.0)
+            .set_stroke_gray(0.74)
+            .set_line_width(0.45)
             .move_to(x1_mm * MM_TO_PT, y1_mm * MM_TO_PT)
             .line_to(x2_mm * MM_TO_PT, y2_mm * MM_TO_PT)
             .stroke()
             .restore_state();
+    }
+
+    pub(crate) fn fill_gray(&mut self, x: f32, y: f32, width: f32, height: f32, gray: f32) {
+        self.content
+            .save_state()
+            .set_fill_gray(gray)
+            .rect(
+                x * MM_TO_PT,
+                y * MM_TO_PT,
+                width * MM_TO_PT,
+                height * MM_TO_PT,
+            )
+            .fill_nonzero()
+            .restore_state();
+    }
+
+    pub(crate) fn outline_rect(&mut self, x: f32, y: f32, width: f32, height: f32) {
+        self.content
+            .save_state()
+            .set_stroke_gray(0.74)
+            .set_line_width(0.45)
+            .rect(
+                x * MM_TO_PT,
+                y * MM_TO_PT,
+                width * MM_TO_PT,
+                height * MM_TO_PT,
+            )
+            .stroke()
+            .restore_state();
+    }
+
+    pub(crate) fn write_right(&mut self, font: PdfFont, size: f32, right: f32, y: f32, text: &str) {
+        self.write_text(font, size, right - text_width(font, size, text), y, text);
     }
 }
 
 pub struct PdfDoc {
     title: String,
     pages: Vec<Vec<u8>>,
+    width: f32,
+    height: f32,
 }
 
 impl PdfDoc {
     pub fn new(title: impl Into<String>) -> Self {
+        Self::a4(title, false)
+    }
+
+    pub(crate) fn a4(title: impl Into<String>, landscape: bool) -> Self {
+        let (width, height) = if landscape {
+            (297.0, 210.0)
+        } else {
+            (210.0, 297.0)
+        };
         Self {
             title: sanitize_pdf_text(&title.into()),
             pages: Vec::new(),
+            width,
+            height,
         }
     }
 
@@ -108,7 +237,12 @@ impl PdfDoc {
 
             let mut page = pdf.page(page_id);
             page.parent(page_tree_id);
-            page.media_box(Rect::new(0.0, 0.0, A4_WIDTH_PT, A4_HEIGHT_PT));
+            page.media_box(Rect::new(
+                0.0,
+                0.0,
+                self.width * MM_TO_PT,
+                self.height * MM_TO_PT,
+            ));
             page.contents(content_id);
             page.resources()
                 .fonts()
@@ -154,9 +288,15 @@ mod tests {
     fn generates_valid_multipage_winansi_pdf_with_escaping() {
         let mut doc = PdfDoc::new("Invoice (Test) — ₹100");
         let mut layer = PdfLayer::new();
-        layer.write_text(PdfFont::Bold, 14.0, 14.0, 280.0, "AquaSync (East)\\West");
+        layer.write_text(PdfFont::Bold, 14.0, 14.0, 280.0, "Hisab (East)\\West");
         layer.write_text(PdfFont::Regular, 10.0, 14.0, 275.0, "Unbalanced)Paren");
-        layer.write_text(PdfFont::Regular, 10.0, 14.0, 270.0, "Total: ₹1,250.00 ‘OK’ — £10");
+        layer.write_text(
+            PdfFont::Regular,
+            10.0,
+            14.0,
+            270.0,
+            "Total: ₹1,250.00 ‘OK’ — £10",
+        );
         layer.draw_line(12.0, 265.0, 198.0, 265.0);
 
         layer = doc.finish_page_and_next(layer);
@@ -170,7 +310,7 @@ mod tests {
         assert!(text.contains("/BaseFont /Helvetica-Bold"));
         assert!(text.contains("/Encoding /WinAnsiEncoding"));
         assert!(text.contains("/Count 2"));
-        assert!(text.contains("AquaSync (East)\\\\West"));
+        assert!(text.contains("Hisab (East)\\\\West"));
         assert!(text.contains("Unbalanced\\)Paren"));
         // Non-ASCII WinAnsi string is emitted cleanly as PDF hex literal with byte 0xA3 ('£') + "10"
         assert!(text.contains("A33130>") || text.contains("a33130>"));

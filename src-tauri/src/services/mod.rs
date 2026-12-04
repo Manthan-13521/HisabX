@@ -12,6 +12,7 @@ pub mod ledger;
 pub mod pdf;
 pub mod product_catalog;
 pub mod report_exports;
+pub mod report_layout;
 
 use crate::error::{AppError, AppResult};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
