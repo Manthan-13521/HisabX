@@ -12,9 +12,9 @@ use std::sync::Mutex;
 
 fn has_recovery_artifacts(paths: &DbPaths, initialized_marker: &Path) -> AppResult<bool> {
     if initialized_marker.try_exists()?
-        || paths.db_dir.join("aquasync.db-wal").try_exists()?
-        || paths.db_dir.join("aquasync.db-shm").try_exists()?
-        || paths.db_dir.join(".aquasync.db.restoring").try_exists()?
+        || paths.db_dir.join("hisab.db-wal").try_exists()?
+        || paths.db_dir.join("hisab.db-shm").try_exists()?
+        || paths.db_dir.join(".hisab.db.restoring").try_exists()?
         || fs::read_dir(&paths.objects_dir)?.next().transpose()?.is_some()
     {
         return Ok(true);
@@ -23,7 +23,7 @@ fn has_recovery_artifacts(paths: &DbPaths, initialized_marker: &Path) -> AppResu
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("backup_") || name.starts_with("pre_migration_") || name.starts_with("pre_restore_") {
+        if name.starts_with("hisab_backup_") || name.starts_with("backup_") || name.starts_with("pre_migration_") || name.starts_with("pre_restore_") {
             return Ok(true);
         }
     }
@@ -67,13 +67,13 @@ impl AppState {
         let mut startup_warnings = Vec::new();
         let mut active_conn = None;
 
-        let initialized_marker = paths.data_dir.join(".aquasync-initialized");
+        let initialized_marker = paths.data_dir.join(".hisab-initialized");
         let opened = if paths.db_path.try_exists()? {
             open_existing_connection(&paths.db_path)
         } else {
             if has_recovery_artifacts(&paths, &initialized_marker)? {
                 return Err(AppError::Storage(format!(
-                    "Existing AquaSync database is missing at {}. Restore the database file or choose the original data directory before restarting. No replacement database was created.",
+                    "Existing Hisab database is missing at {}. Restore the database file or choose the original data directory before restarting. No replacement database was created.",
                     paths.db_path.display()
                 )));
             }

@@ -5,24 +5,15 @@ import { Modal } from "./Modal";
 import { useShortcuts } from "../lib/shortcuts";
 
 const DESTINATIONS = [
-  { label: "Dashboard Command Center", to: "/dashboard", hint: "F11" },
-  { label: "Customers Directory", to: "/customers", hint: "F3 / F7" },
-  { label: "Sales Ledger", to: "/sales", hint: "F4" },
-  { label: "Orders & Delivery", to: "/orders", hint: "" },
-  { label: "Manufacturing (Make Products)", to: "/manufacturing", hint: "" },
-  { label: "Purchases & Stock Receipts", to: "/purchases", hint: "F6" },
-  { label: "Suppliers Directory", to: "/suppliers", hint: "" },
-  { label: "Payments Ledger", to: "/payments", hint: "F5" },
-  { label: "Stock & Verification", to: "/stock", hint: "F8" },
-  { label: "Sales & Purchase Returns", to: "/returns", hint: "" },
-  { label: "Business Expenses", to: "/expenses", hint: "" },
-  { label: "Workers & Vehicles", to: "/labour", hint: "F9" },
-  { label: "Accounts, P&L & Balance Sheet", to: "/accounts", hint: "" },
-  { label: "GST Tax Invoice", to: "/invoice", hint: "F10" },
-  { label: "Analytics & Profit", to: "/analytics", hint: "" },
-  { label: "Business Health Check", to: "/health", hint: "" },
-  { label: "AI Approvals & Audit History", to: "/approvals", hint: "" },
-  { label: "Settings, Backups & Shortcuts", to: "/settings", hint: "" },
+  { label: "Dashboard", to: "/dashboard", hint: "F11" },
+  { label: "Customers", to: "/customers", hint: "F3 / F7" },
+  { label: "Sales", to: "/sales", hint: "F4" },
+  { label: "Payments", to: "/payments", hint: "F5" },
+  { label: "Expenses", to: "/expenses", hint: "F6" },
+  { label: "Payroll", to: "/labour", hint: "F9" },
+  { label: "Invoices", to: "/invoice", hint: "F10" },
+  { label: "Analysis", to: "/analytics", hint: "F12" },
+  { label: "Business Settings", to: "/settings", hint: "" },
 ];
 
 export function QuickNavModal() {

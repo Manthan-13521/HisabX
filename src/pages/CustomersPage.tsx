@@ -1,333 +1,455 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useSearchParams } from "react-router-dom";
-import { Search, Plus, FileSpreadsheet, FileText, ChevronLeft, ChevronRight, Users, ExternalLink } from "lucide-react";
+import { Edit2, Loader2, Plus, Search, Users } from "lucide-react";
 import toast from "react-hot-toast";
-import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
+import { formatRupees, ipc, parseIpcError, rupeesToPaise, type CustomerRecord } from "../lib/ipc";
 import { Modal } from "../components/Modal";
-import { downloadExportResult, formatRupees, ipc, parseIpcError } from "../lib/ipc";
+import { ExportActionButtons } from "../components/ExportActionButtons";
 import { useShortcutListener } from "../lib/shortcuts";
 
 export function CustomersPage() {
-  const qc = useQueryClient();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const qc = useQueryClient();
+
   const [search, setSearch] = useState("");
-  const [debouncedSearch, setDebouncedSearch] = useState("");
-  const [hasDueOnly, setHasDueOnly] = useState(false);
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
+  const [balanceFilter, setBalanceFilter] = useState<"" | "RECEIVABLE" | "PAYABLE" | "SETTLED">("");
   const [page, setPage] = useState(1);
-  const [showAdd, setShowAdd] = useState(false);
-  const [exporting, setExporting] = useState<"xlsx" | "pdf" | null>(null);
 
-  useEffect(() => {
-    if (searchParams.get("shortcut") === "new") {
-      setShowAdd(true);
-      setSearchParams({}, { replace: true });
-    }
-  }, [searchParams, setSearchParams]);
-
-  useShortcutListener("new_record", () => setShowAdd(true));
-  useShortcutListener("new_customer", () => setShowAdd(true));
-
-  useEffect(() => {
-    const t = window.setTimeout(() => setDebouncedSearch(search), 250);
-    return () => window.clearTimeout(t);
-  }, [search]);
-
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState<CustomerRecord | null>(null);
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [businessName, setBusinessName] = useState("");
   const [gstNumber, setGstNumber] = useState("");
   const [address, setAddress] = useState("");
+  const [notes, setNotes] = useState("");
+  const [openingDirection, setOpeningDirection] = useState<"receivable" | "payable">("receivable");
+  const [openingAmount, setOpeningAmount] = useState("");
 
-  const filter = {
-    search: debouncedSearch.trim() || undefined,
-    hasDue: hasDueOnly,
-    startDate: startDate || undefined,
-    endDate: endDate || undefined,
-    page,
-    limit: 25,
-  };
+  useEffect(() => {
+    if (searchParams.get("shortcut") === "new") {
+      openCreate();
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
+  useShortcutListener("new_customer", () => openCreate());
+  useShortcutListener("new_record", () => openCreate());
 
   const { data, isLoading } = useQuery({
-    queryKey: ["customers", filter],
-    queryFn: () => ipc.listCustomers(filter),
-  });
-
-  const createMut = useMutation({
-    mutationFn: () =>
-      ipc.createCustomer({
-        name,
-        phone: phone || undefined,
-        businessName: businessName || undefined,
-        gstNumber: gstNumber || undefined,
-        address: address || undefined,
+    queryKey: ["customers", search, balanceFilter, page],
+    queryFn: () =>
+      ipc.listCustomers({
+        search: search.trim() || undefined,
+        balanceType: balanceFilter || undefined,
+        page,
+        limit: 50,
       }),
-    onSuccess: () => {
-      toast.success("Customer created");
-      setShowAdd(false);
-      setName("");
-      setPhone("");
-      setBusinessName("");
-      setGstNumber("");
-      setAddress("");
-      void qc.invalidateQueries({ queryKey: ["customers"] });
-    },
-    onError: (e) => toast.error(parseIpcError(e)),
   });
 
-  const handleExport = async (kind: "xlsx" | "pdf") => {
-    if (exporting) return;
-    setExporting(kind);
-    try {
-      const res =
-        kind === "xlsx"
-          ? await ipc.exportCustomersXlsx(filter)
-          : await ipc.exportCustomersPdf(filter);
-      downloadExportResult(res);
-      toast.success(`Exported ${res.filename}`);
-    } catch (e) {
-      toast.error(parseIpcError(e));
-    } finally {
-      setExporting(null);
+  function openCreate() {
+    setEditing(null);
+    setName("");
+    setPhone("");
+    setBusinessName("");
+    setGstNumber("");
+    setAddress("");
+    setNotes("");
+    setOpeningDirection("receivable");
+    setOpeningAmount("");
+    setModalOpen(true);
+  }
+
+  function openEdit(c: CustomerRecord) {
+    setEditing(c);
+    setName(c.name);
+    setPhone(c.phone);
+    setBusinessName(c.businessName);
+    setGstNumber(c.gstNumber);
+    setAddress(c.address);
+    setNotes(c.notes || "");
+    setOpeningAmount("");
+    setModalOpen(true);
+  }
+
+  const saveMutation = useMutation({
+    mutationFn: async () => {
+      if (editing) {
+        return ipc.updateCustomer({
+          id: editing.id,
+          name: name.trim(),
+          phone: phone.trim() || undefined,
+          businessName: businessName.trim() || undefined,
+          gstNumber: gstNumber.trim() || undefined,
+          address: address.trim() || undefined,
+          notes: notes.trim() || undefined,
+        });
+      }
+      const mag = openingAmount.trim() ? rupeesToPaise(openingAmount) : 0;
+      const signedOpening = openingDirection === "payable" ? -mag : mag;
+      return ipc.createCustomer({
+        name: name.trim(),
+        phone: phone.trim() || undefined,
+        businessName: businessName.trim() || undefined,
+        gstNumber: gstNumber.trim() || undefined,
+        address: address.trim() || undefined,
+        notes: notes.trim() || undefined,
+        openingBalancePaise: signedOpening !== 0 ? signedOpening : undefined,
+      });
+    },
+    onSuccess: () => {
+      toast.success(editing ? "Customer updated" : "Customer added");
+      setModalOpen(false);
+      void qc.invalidateQueries({ queryKey: ["customers"] });
+      void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+    },
+    onError: (err) => toast.error(parseIpcError(err)),
+  });
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      toast.error("Customer name is required");
+      return;
     }
+    saveMutation.mutate();
   };
 
-  const handleCreate = (e: FormEvent) => {
-    e.preventDefault();
-    createMut.mutate();
-  };
+  const rows = data?.data ?? [];
 
   return (
-    <div className="space-y-5 max-w-7xl mx-auto">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold flex items-center gap-2">
-            <Users className="w-6 h-6 text-brand" /> Customers
-          </h1>
-          <p className="text-sm text-muted">{data?.total ?? 0} profiles in local database</p>
+          <h1 className="text-2xl font-bold text-foreground">Customers</h1>
+          <p className="text-sm text-muted">
+            Unified customer directory tracking receivables, payables, products sent & received
+          </p>
         </div>
+
         <div className="flex flex-wrap items-center gap-2">
+          <ExportActionButtons
+            onExport={(kind) =>
+              kind === "xlsx"
+                ? ipc.exportCustomersXlsx({ search: search || undefined, balanceType: balanceFilter || undefined })
+                : ipc.exportCustomersPdf({ search: search || undefined, balanceType: balanceFilter || undefined })
+            }
+          />
           <button
-            disabled={exporting !== null}
-            onClick={() => void handleExport("xlsx")}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-sm disabled:opacity-50"
+            type="button"
+            onClick={openCreate}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold hover:opacity-90"
           >
-            <FileSpreadsheet className="w-4 h-4 text-emerald-400" /> {exporting === "xlsx" ? "Exporting..." : "Export Excel"}
-          </button>
-          <button
-            disabled={exporting !== null}
-            onClick={() => void handleExport("pdf")}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-sm disabled:opacity-50"
-          >
-            <FileText className="w-4 h-4 text-rose-400" /> {exporting === "pdf" ? "Exporting..." : "Export PDF"}
-          </button>
-          <button
-            onClick={() => setShowAdd(true)}
-            title="Add Customer (F7 / Ctrl+N)"
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
-          >
-            <Plus className="w-4 h-4" /> Add Customer
+            <Plus className="w-4 h-4" />
+            Add Customer
           </button>
         </div>
       </div>
 
       {/* Filters */}
-      <div className="flex flex-wrap items-center justify-between gap-3 bg-surface p-3.5 rounded-2xl border border-border">
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => { setHasDueOnly(false); setPage(1); }}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-medium ${!hasDueOnly ? "bg-brand text-white" : "bg-surface-hover text-muted"}`}
-          >
-            All Profiles
-          </button>
-          <button
-            onClick={() => { setHasDueOnly(true); setPage(1); }}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-medium ${hasDueOnly ? "bg-brand text-white" : "bg-surface-hover text-muted"}`}
-          >
-            Has Dues
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 flex-1 justify-end">
-          <div className="relative w-full sm:w-64">
-            <Search className="w-4 h-4 text-muted absolute left-3 top-2.5" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => { setSearch(e.target.value); setPage(1); }}
-              placeholder="Search name, phone, business..."
-              className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-input border border-input-border text-sm"
-            />
-          </div>
-          <DateRangePickerPopover
-            startDate={startDate}
-            endDate={endDate}
-            onChange={(s, e) => {
-              if (s && e && s > e) {
-                toast.error("Start date cannot be after end date");
-                return;
-              }
-              setStartDate(s);
-              setEndDate(e);
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-60">
+          <Search className="w-4 h-4 text-muted absolute left-3 top-2.5" />
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
               setPage(1);
             }}
+            placeholder="Search customer by name, business name or mobile..."
+            className="w-full pl-9 pr-3 py-2 rounded-xl bg-surface border border-border text-sm text-foreground"
           />
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {[
+            { k: "", lbl: "All" },
+            { k: "RECEIVABLE", lbl: "Receivable" },
+            { k: "PAYABLE", lbl: "Payable" },
+            { k: "SETTLED", lbl: "Settled" },
+          ].map((opt) => (
+            <button
+              key={opt.k}
+              type="button"
+              onClick={() => {
+                setBalanceFilter(opt.k as typeof balanceFilter);
+                setPage(1);
+              }}
+              className={`px-3 py-1.5 rounded-xl text-xs font-medium border ${
+                balanceFilter === opt.k
+                  ? "bg-brand text-white border-brand"
+                  : "bg-surface border-border text-muted hover:text-foreground"
+              }`}
+            >
+              {opt.lbl}
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* Table */}
-      <div className="rounded-2xl bg-surface border border-border overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-background/60 text-xs text-muted uppercase border-b border-border">
+      {/* Customer Table */}
+      <div className="bg-surface border border-border rounded-2xl overflow-hidden">
+        <div tabIndex={0} role="region" aria-label="Customers directory" className="table-wrapper">
+          <table className="w-full text-sm text-left">
+            <thead className="bg-surface-hover/80 text-xs text-muted uppercase">
               <tr>
-                <th className="text-left px-4 py-3">Customer / Business</th>
-                <th className="text-left px-4 py-3">Phone</th>
-                <th className="text-left px-4 py-3">Last Sale</th>
-                <th className="text-left px-4 py-3">Last Payment</th>
-                <th className="text-right px-4 py-3">Current Due</th>
-                <th className="text-right px-4 py-3">Action</th>
+                <th className="px-4 py-3 font-semibold">Customer</th>
+                <th className="px-4 py-3 font-semibold">Mobile / GSTIN</th>
+                <th className="px-4 py-3 font-semibold text-right">Product Sent / Billed</th>
+                <th className="px-4 py-3 font-semibold text-right">Settled / Paid</th>
+                <th className="px-4 py-3 font-semibold text-right">Current Balance</th>
+                <th className="px-4 py-3 font-semibold text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-border">
+            <tbody className="divide-y divide-border-subtle">
               {isLoading ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-muted">Loading customers...</td>
+                  <td colSpan={6} className="px-4 py-10 text-center text-muted">
+                    <Loader2 className="w-4 h-4 animate-spin inline mr-2 text-brand" />
+                    Loading customers...
+                  </td>
                 </tr>
-              ) : !data || data.data.length === 0 ? (
+              ) : rows.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-muted">No customers match your filters.</td>
+                  <td colSpan={6} className="px-4 py-12 text-center text-muted">
+                    <Users className="w-6 h-6 mx-auto mb-2 opacity-40" />
+                    No customers match your filters.
+                  </td>
                 </tr>
               ) : (
-                data.data.map((c) => (
-                  <tr key={c.id} className="hover:bg-surface-hover/50">
-                    <td className="px-4 py-3">
-                      <Link to={`/customers/${c.id}`} className="font-semibold text-foreground hover:text-brand">
-                        {c.name}
-                      </Link>
-                      {c.businessName && <div className="text-xs text-muted">{c.businessName}</div>}
-                    </td>
-                    <td className="px-4 py-3 text-muted font-mono text-xs">{c.phone || "—"}</td>
-                    <td className="px-4 py-3 text-xs">
-                      {c.lastSale ? (
-                        <div>
-                          <div className="font-mono">{formatRupees(c.lastSale.amountPaise)}</div>
-                          <div className="text-muted">{c.lastSale.date}</div>
+                rows.map((c) => {
+                  const statusLabel =
+                    c.currentDuePaise > 0
+                      ? "Receivable"
+                      : c.currentDuePaise < 0
+                      ? "Payable"
+                      : "Settled";
+                  return (
+                    <tr
+                      key={c.id}
+                      onClick={() => navigate(`/customers/${c.id}`)}
+                      className="hover:bg-surface-hover/60 cursor-pointer"
+                    >
+                      <td className="px-4 py-3">
+                        <div className="font-semibold text-foreground">{c.name}</div>
+                        {c.businessName && (
+                          <div className="text-xs text-muted">{c.businessName}</div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-muted">
+                        <div>{c.phone || "—"}</div>
+                        {c.gstNumber && <div className="font-mono">{c.gstNumber}</div>}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums">
+                        {formatRupees(c.totalPurchasePaise)}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums text-muted">
+                        {formatRupees(c.totalPaidPaise)}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums">
+                        <div
+                          className={`font-bold ${
+                            c.currentDuePaise > 0
+                              ? "text-emerald-500"
+                              : c.currentDuePaise < 0
+                              ? "text-rose-500"
+                              : "text-muted"
+                          }`}
+                        >
+                          {formatRupees(Math.abs(c.currentDuePaise))}
                         </div>
-                      ) : "—"}
-                    </td>
-                    <td className="px-4 py-3 text-xs">
-                      {c.lastPayment ? (
-                        <div>
-                          <div className="font-mono text-emerald-400">{formatRupees(c.lastPayment.amountPaise)}</div>
-                          <div className="text-muted">{c.lastPayment.date}</div>
-                        </div>
-                      ) : "—"}
-                    </td>
-                    <td className={`px-4 py-3 text-right font-mono font-semibold ${
-                      c.currentDuePaise > 0 ? "text-amber-400" : c.currentDuePaise < 0 ? "text-emerald-400" : "text-muted"
-                    }`}>
-                      {formatRupees(c.currentDuePaise)}
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <Link
-                        to={`/customers/${c.id}`}
-                        className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-brand/15 text-brand text-xs font-medium hover:bg-brand/25"
+                        <div className="text-[11px] text-muted">{statusLabel}</div>
+                      </td>
+                      <td
+                        className="px-4 py-3 text-right"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        Ledger <ExternalLink className="w-3 h-3" />
-                      </Link>
-                    </td>
-                  </tr>
-                ))
+                        <button
+                          type="button"
+                          onClick={() => openEdit(c)}
+                          aria-label={`Edit ${c.name}`}
+                          className="p-1.5 rounded-lg text-muted hover:text-foreground hover:bg-surface-hover"
+                        >
+                          <Edit2 className="w-4 h-4" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
 
-        {/* Pagination */}
         {data && data.totalPages > 1 && (
           <div className="px-4 py-3 border-t border-border flex items-center justify-between text-xs text-muted">
-            <span>Page {data.page} of {data.totalPages} ({data.total} total)</span>
-            <div className="flex gap-1.5">
+            <span>
+              Page {data.page} of {data.totalPages} ({data.total} customers)
+            </span>
+            <div className="flex gap-2">
               <button
+                type="button"
                 disabled={page <= 1}
                 onClick={() => setPage((p) => p - 1)}
-                className="p-1.5 rounded-lg border border-border disabled:opacity-40 hover:bg-surface-hover"
+                className="px-2.5 py-1 rounded-lg border border-border disabled:opacity-40"
               >
-                <ChevronLeft className="w-4 h-4" />
+                Prev
               </button>
               <button
+                type="button"
                 disabled={page >= data.totalPages}
                 onClick={() => setPage((p) => p + 1)}
-                className="p-1.5 rounded-lg border border-border disabled:opacity-40 hover:bg-surface-hover"
+                className="px-2.5 py-1 rounded-lg border border-border disabled:opacity-40"
               >
-                <ChevronRight className="w-4 h-4" />
+                Next
               </button>
             </div>
           </div>
         )}
       </div>
 
-      {/* Add Customer Modal */}
-      <Modal open={showAdd} onClose={() => setShowAdd(false)} title="Add Customer Profile">
-        <form onSubmit={handleCreate} className="space-y-3.5">
-          <div>
-            <label className="block text-xs text-muted mb-1">Full Name *</label>
-            <input
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-            />
-          </div>
-          <div className="grid grid-cols-2 gap-3">
+      {/* Add / Edit Customer Modal */}
+      <Modal
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        title={editing ? "Edit Customer" : "Add Customer"}
+        maxWidthClass="max-w-lg"
+      >
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs text-muted mb-1">Phone</label>
+              <label htmlFor="cust-name" className="block text-xs font-medium text-muted mb-1">
+                Customer Name *
+              </label>
               <input
+                id="cust-name"
+                type="text"
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
+              />
+            </div>
+            <div>
+              <label htmlFor="cust-phone" className="block text-xs font-medium text-muted mb-1">
+                Mobile Number
+              </label>
+              <input
+                id="cust-phone"
+                type="tel"
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
               />
             </div>
             <div>
-              <label className="block text-xs text-muted mb-1">GSTIN (optional)</label>
+              <label htmlFor="cust-biz" className="block text-xs font-medium text-muted mb-1">
+                Business Name
+              </label>
               <input
+                id="cust-biz"
+                type="text"
+                value={businessName}
+                onChange={(e) => setBusinessName(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
+              />
+            </div>
+            <div>
+              <label htmlFor="cust-gst" className="block text-xs font-medium text-muted mb-1">
+                GSTIN
+              </label>
+              <input
+                id="cust-gst"
+                type="text"
                 value={gstNumber}
-                onChange={(e) => setGstNumber(e.target.value)}
+                onChange={(e) => setGstNumber(e.target.value.toUpperCase())}
                 placeholder="22AAAAA0000A1Z5"
-                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm uppercase"
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground font-mono"
               />
             </div>
           </div>
+
           <div>
-            <label className="block text-xs text-muted mb-1">Business Name</label>
+            <label htmlFor="cust-addr" className="block text-xs font-medium text-muted mb-1">
+              Address
+            </label>
             <input
-              value={businessName}
-              onChange={(e) => setBusinessName(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-muted mb-1">Address</label>
-            <textarea
-              rows={2}
+              id="cust-addr"
+              type="text"
               value={address}
               onChange={(e) => setAddress(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
             />
           </div>
+
+          {!editing && (
+            <fieldset className="p-3 rounded-xl bg-background border border-border space-y-2">
+              <legend className="text-xs font-semibold text-muted px-1">
+                Optional Opening Balance
+              </legend>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="cust-open-dir" className="block text-xs text-muted mb-1">
+                    Balance Direction
+                  </label>
+                  <select
+                    id="cust-open-dir"
+                    value={openingDirection}
+                    onChange={(e) => setOpeningDirection(e.target.value as "receivable" | "payable")}
+                    className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
+                  >
+                    <option value="receivable">Receivable (They owe us)</option>
+                    <option value="payable">Payable (We owe them)</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="cust-open-amt" className="block text-xs text-muted mb-1">
+                    Amount (₹)
+                  </label>
+                  <input
+                    id="cust-open-amt"
+                    type="text"
+                    inputMode="decimal"
+                    value={openingAmount}
+                    onChange={(e) => setOpeningAmount(e.target.value)}
+                    placeholder="0.00"
+                    className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
+                  />
+                </div>
+              </div>
+            </fieldset>
+          )}
+
+          <div>
+            <label htmlFor="cust-notes" className="block text-xs font-medium text-muted mb-1">
+              Notes
+            </label>
+            <textarea
+              id="cust-notes"
+              rows={2}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
+            />
+          </div>
+
           <div className="flex justify-end gap-2 pt-2">
-            <button type="button" onClick={() => setShowAdd(false)} className="px-4 py-2 rounded-xl bg-surface-hover text-sm">
+            <button
+              type="button"
+              onClick={() => setModalOpen(false)}
+              className="px-4 py-2 rounded-xl border border-border text-sm text-foreground"
+            >
               Cancel
             </button>
             <button
               type="submit"
-              disabled={createMut.isPending}
-              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium"
+              disabled={saveMutation.isPending}
+              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold disabled:opacity-50"
             >
-              {createMut.isPending ? "Saving..." : "Save Customer"}
+              {saveMutation.isPending ? "Saving..." : editing ? "Save Changes" : "Create Customer"}
             </button>
           </div>
         </form>

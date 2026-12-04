@@ -1,484 +1,138 @@
+//! Hisab Ledger, Sales Register, and Payments Register service.
+
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CreatePaymentInput, CreateSaleInput, PaginatedResponse, PaymentSummaryStats,
-    PaymentsPageResponse, TransactionFilter, TransactionItemDto, TransactionItemLinkInfo,
-    TransactionRecord,
+    CreatePaymentInput, PaginatedResponse, PaymentSummaryStats, PaymentsPageResponse,
+    SalesRegisterResponse, TransactionFilter, TransactionItemDto, TransactionRecord,
 };
-use crate::services::{
-    calc_line_amount_paise, ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms, parse_tx_date,
+use crate::services::accounting::{
+    cash_or_bank_account, post_journal_entry_in_tx, JournalLineInput, PostJournalInput, ACC_AR,
 };
+use crate::services::engine::normalize_payment_method;
+use crate::services::{ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms, parse_tx_date};
 use chrono::Utc;
-use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
+use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension, TransactionBehavior};
+use uuid::Uuid;
 
-fn load_transaction_items(
-    conn: &Connection,
-    tx_id: &str,
-) -> AppResult<(Vec<TransactionItemDto>, Vec<TransactionItemLinkInfo>)> {
-    let mut stmt = conn.prepare(
-        "SELECT name, qty_milli, price_paise, item_id, hsn_code, discount_paise,
-                unit_cost_paise, cogs_paise, returned_qty_milli, id
+pub fn load_transaction_items(conn: &Connection, tx_id: &str) -> AppResult<Vec<TransactionItemDto>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT product_id, name, unit, qty_milli, price_paise, discount_paise, tax_bps, hsn_code, direct_cost_paise
          FROM transaction_items
-         WHERE transaction_id = ?1 ORDER BY line_order ASC",
+         WHERE transaction_id = ?1
+         ORDER BY line_order ASC, id ASC",
     )?;
-    let mut items = Vec::new();
-    let mut links = Vec::new();
     let rows = stmt
         .query_map([tx_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Option<i64>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
-                r.get::<_, i64>(8)?,
-                r.get::<_, i64>(9)?,
-            ))
+            Ok(TransactionItemDto {
+                product_id: r.get(0)?,
+                name: r.get(1)?,
+                unit: r.get(2)?,
+                qty_milli: r.get(3)?,
+                price_paise: r.get(4)?,
+                discount_paise: r.get(5)?,
+                tax_bps: r.get(6)?,
+                hsn_code: r.get(7)?,
+                direct_cost_paise: r.get(8)?,
+            })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-
-    for (name, qty_milli, price_paise, item_id, hsn_code, discount_paise, unit_cost_paise, cogs_paise, returned_qty_milli, line_id) in rows {
-        items.push(TransactionItemDto {
-            name: name.clone(),
-            qty_milli,
-            price_paise,
-        });
-        links.push(TransactionItemLinkInfo {
-            line_id,
-            item_id,
-            name,
-            qty_milli,
-            price_paise,
-            hsn_code,
-            discount_paise,
-            unit_cost_paise,
-            cogs_paise,
-            returned_qty_milli,
-        });
-    }
-    Ok((items, links))
-}
-
-pub fn get_transaction_by_id(conn: &Connection, tx_id: &str) -> AppResult<TransactionRecord> {
-    let row = conn
-        .query_row(
-            "SELECT t.id, t.customer_id, c.name, t.tx_date, t.category, t.transaction_type,
-                    t.amount_paise, t.paid_amount_paise, t.transportation_cost_paise,
-                    t.payment_method, t.notes, t.receipt_attachment_id, t.created_at,
-                    t.doc_kind, t.is_reversed, t.reversal_of_tx_id, t.linked_sale_tx_id,
-                    t.subtotal_paise, t.discount_paise, t.outward_freight_paise,
-                    t.inward_freight_paise, t.total_cogs_paise, t.gross_profit_paise, t.cost_status
-             FROM transactions t
-             JOIN customers c ON c.id = t.customer_id
-             WHERE t.id = ?1",
-            [tx_id],
-            |r| {
-                Ok(TransactionRecord {
-                    id: r.get(0)?,
-                    customer_id: r.get(1)?,
-                    customer_name: r.get(2)?,
-                    tx_date: r.get(3)?,
-                    category: r.get(4)?,
-                    transaction_type: r.get(5)?,
-                    amount_paise: r.get(6)?,
-                    paid_amount_paise: r.get(7)?,
-                    transportation_cost_paise: r.get(8)?,
-                    payment_method: r.get(9)?,
-                    notes: r.get(10)?,
-                    receipt_attachment_id: r.get(11)?,
-                    items: Vec::new(),
-                    created_at: r.get(12)?,
-                    doc_kind: r.get(13)?,
-                    is_reversed: r.get::<_, i64>(14)? != 0,
-                    reversal_of_tx_id: r.get(15)?,
-                    linked_sale_tx_id: r.get(16)?,
-                    subtotal_paise: r.get(17)?,
-                    discount_paise: r.get(18)?,
-                    outward_freight_paise: r.get(19)?,
-                    inward_freight_paise: r.get(20)?,
-                    total_cogs_paise: r.get(21)?,
-                    gross_profit_paise: r.get(22)?,
-                    cost_status: r.get(23)?,
-                    item_links: Vec::new(),
-                })
-            },
-        )
-        .optional()?;
-
-    let Some(mut tx) = row else {
-        return Err(AppError::NotFound("Transaction not found".into()));
-    };
-    if tx.category != "PAYMENT" {
-        let (items, links) = load_transaction_items(conn, &tx.id)?;
-        tx.items = items;
-        tx.item_links = links;
-    }
-    Ok(tx)
-}
-
-pub fn create_sale(conn: &mut Connection, input: CreateSaleInput) -> AppResult<(TransactionRecord, bool)> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (created, is_new) = create_sale_in_tx(&tx, input)?;
-    tx.commit()?;
-    Ok((created, is_new))
-}
-
-pub fn create_sale_in_tx(
-    conn: &Connection,
-    input: CreateSaleInput,
-) -> AppResult<(TransactionRecord, bool)> {
-    if input.idempotency_key.trim().len() < 8 || input.idempotency_key.len() > 128 {
-        return Err(AppError::Validation(
-            "Valid idempotency key is required for financial writes".into(),
-        ));
-    }
-    if !matches!(input.sale_type.as_str(), "sent" | "received") {
-        return Err(AppError::Validation(
-            "saleType must be 'sent' or 'received'".into(),
-        ));
-    }
-    if input.items.is_empty() || input.items.len() > 100 {
-        return Err(AppError::Validation(
-            "Between 1 and 100 line items are required".into(),
-        ));
-    }
-    if input.transportation_cost_paise < 0 || input.paid_amount_paise < 0 {
-        return Err(AppError::Validation(
-            "Transportation cost and paid amount cannot be negative".into(),
-        ));
-    }
-
-    let mut subtotal_paise: i64 = 0;
-    let mut cleaned_items = Vec::with_capacity(input.items.len());
-    for item in &input.items {
-        let name = item.name.trim().to_string();
-        if name.is_empty() || name.len() > 200 {
-            return Err(AppError::Validation(
-                "Each item must have a valid name (1-200 chars)".into(),
-            ));
-        }
-        if item.qty_milli <= 0 || item.price_paise <= 0 {
-            return Err(AppError::Validation(
-                "Each item must have positive quantity and price".into(),
-            ));
-        }
-        let line_paise = calc_line_amount_paise(item.qty_milli, item.price_paise)?;
-        subtotal_paise = subtotal_paise
-            .checked_add(line_paise)
-            .ok_or_else(|| AppError::Validation("Sale total overflow".into()))?;
-        cleaned_items.push(TransactionItemDto {
-            name,
-            qty_milli: item.qty_milli,
-            price_paise: item.price_paise,
-        });
-    }
-
-    let total_paise = subtotal_paise
-        .checked_add(input.transportation_cost_paise)
-        .ok_or_else(|| AppError::Validation("Sale total overflow".into()))?;
-    if input.paid_amount_paise > total_paise {
-        return Err(AppError::Validation(
-            "Paid amount cannot exceed sale amount".into(),
-        ));
-    }
-
-    let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref())?;
-    let idem_key = input.idempotency_key.trim().to_string();
-
-    if let Some(existing_id) = conn
-        .query_row(
-            "SELECT id FROM transactions WHERE idempotency_key = ?1",
-            [&idem_key],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-    {
-        let existing = get_transaction_by_id(conn, &existing_id)?;
-        return Ok((existing, false));
-    }
-
-    let party_role: Option<String> = conn
-        .query_row(
-            "SELECT party_role FROM customers WHERE id = ?1",
-            [&input.customer_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match party_role.as_deref() {
-        None => return Err(AppError::NotFound("Customer not found".into())),
-        Some("SUPPLIER") => {
-            return Err(AppError::Validation(
-                "Selected party is marked as Supplier only. Use Supplier Payment instead.".into(),
-            ));
-        }
-        _ => {}
-    }
-
-    if let Some(ref att_id) = input.receipt_attachment_id {
-        let att_exists: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM attachments WHERE id = ?1",
-            [att_id],
-            |r| r.get(0),
-        )?;
-        if !att_exists {
-            return Err(AppError::NotFound("Receipt attachment not found".into()));
-        }
-    }
-
-    let tx_id = uuid::Uuid::new_v4().to_string();
-    let now_str = Utc::now().to_rfc3339();
-    let payment_method = if input.paid_amount_paise > 0 {
-        Some("cash")
-    } else {
-        None
-    };
-
-    conn.execute(
-        "INSERT INTO transactions (
-            id, customer_id, tx_date, tx_date_epoch_ms, category, transaction_type,
-            amount_paise, paid_amount_paise, transportation_cost_paise, outward_freight_paise,
-            subtotal_paise, payment_method, notes, receipt_attachment_id, idempotency_key,
-            doc_kind, cost_status, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, 'SALE', ?5, ?6, ?7, ?8, ?8, ?9, ?10, '', ?11, ?12, 'SALE', 'MISSING_COST', ?13, ?13)",
-        params![
-            tx_id,
-            input.customer_id,
-            tx_date,
-            tx_date_epoch_ms,
-            input.sale_type,
-            total_paise,
-            input.paid_amount_paise,
-            input.transportation_cost_paise,
-            subtotal_paise,
-            payment_method,
-            input.receipt_attachment_id,
-            idem_key,
-            now_str
-        ],
-    )?;
-
-    for (idx, item) in cleaned_items.iter().enumerate() {
-        conn.execute(
-            "INSERT INTO transaction_items (transaction_id, line_order, name, qty_milli, price_paise)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![tx_id, idx as i64, item.name, item.qty_milli, item.price_paise],
-        )?;
-    }
-
-    let delta = total_paise - input.paid_amount_paise;
-    let (inc_purchase, inc_paid, inc_due) = if input.sale_type == "received" {
-        (0i64, 0i64, -delta)
-    } else {
-        (total_paise, input.paid_amount_paise, delta)
-    };
-
-    conn.execute(
-        "UPDATE customers SET
-            total_purchase_paise = total_purchase_paise + ?1,
-            total_paid_paise = total_paid_paise + ?2,
-            current_due_paise = current_due_paise + ?3,
-            updated_at = ?4
-         WHERE id = ?5",
-        params![inc_purchase, inc_paid, inc_due, now_str, input.customer_id],
-    )?;
-
-    conn.execute(
-        "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
-         VALUES ('SALE_CREATED', 'transactions', ?1, ?2, ?3)",
-        params![
-            tx_id,
-            serde_json::json!({
-                "customerId": input.customer_id,
-                "amountPaise": total_paise,
-                "paidAmountPaise": input.paid_amount_paise,
-                "saleType": input.sale_type
-            })
-            .to_string(),
-            now_str
-        ],
-    )?;
-
-    // Post balanced Double-Entry GL journal entry (legacy create_sale path)
-    let cash_acc = crate::services::accounting::cash_or_bank_account(payment_method.as_deref());
-    let mut gl_lines = Vec::new();
-    if input.sale_type == "sent" {
-        let ar_delta = (total_paise - input.paid_amount_paise).max(0);
-        if input.paid_amount_paise > 0 {
-            gl_lines.push(crate::services::accounting::JournalLineInput::debit(
-                cash_acc,
-                Some(input.customer_id.clone()),
-                input.paid_amount_paise,
-            ));
-        }
-        if ar_delta > 0 {
-            gl_lines.push(crate::services::accounting::JournalLineInput::debit(
-                crate::services::accounting::ACC_AR,
-                Some(input.customer_id.clone()),
-                ar_delta,
-            ));
-        }
-        if subtotal_paise > 0 {
-            gl_lines.push(crate::services::accounting::JournalLineInput::credit(
-                crate::services::accounting::ACC_SALES,
-                None,
-                subtotal_paise,
-            ));
-        }
-        if input.transportation_cost_paise > 0 {
-            gl_lines.push(crate::services::accounting::JournalLineInput::credit(
-                crate::services::accounting::ACC_FREIGHT_RECOVERED,
-                None,
-                input.transportation_cost_paise,
-            ));
-        }
-    } else {
-        let ar_delta = (total_paise - input.paid_amount_paise).max(0);
-        gl_lines.push(crate::services::accounting::JournalLineInput::debit(
-            crate::services::accounting::ACC_INVENTORY,
-            None,
-            total_paise,
-        ));
-        if input.paid_amount_paise > 0 {
-            gl_lines.push(crate::services::accounting::JournalLineInput::credit(
-                cash_acc,
-                Some(input.customer_id.clone()),
-                input.paid_amount_paise,
-            ));
-        }
-        if ar_delta > 0 {
-            gl_lines.push(crate::services::accounting::JournalLineInput::credit(
-                crate::services::accounting::ACC_AR,
-                Some(input.customer_id.clone()),
-                ar_delta,
-            ));
-        }
-    }
-    if total_paise > 0 && gl_lines.len() >= 2 {
-        crate::services::accounting::post_journal_entry_in_tx(
-            conn,
-            crate::services::accounting::PostJournalInput {
-                entry_date: tx_date,
-                entry_date_epoch_ms: tx_date_epoch_ms,
-                source_type: if input.sale_type == "sent" {
-                    "SALE".into()
-                } else {
-                    "PURCHASE".into()
-                },
-                source_id: Some(tx_id.clone()),
-                narration: format!("Sale ({})", input.sale_type),
-                is_complete_cost: input.sale_type != "sent",
-                idempotency_key: Some(format!("gl_sale_leg_{}", tx_id)),
-                lines: gl_lines,
-            },
-        )?;
-    }
-
-    let created = get_transaction_by_id(conn, &tx_id)?;
-    Ok((created, true))
+    Ok(rows)
 }
 
 pub fn create_payment(
     conn: &mut Connection,
     input: CreatePaymentInput,
 ) -> AppResult<(TransactionRecord, bool)> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (created, is_new) = create_payment_in_tx(&tx, input)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (rec, is_new) = create_payment_in_tx(&tx, input)?;
     tx.commit()?;
-    Ok((created, is_new))
+    Ok((rec, is_new))
 }
 
 pub fn create_payment_in_tx(
     conn: &Connection,
     input: CreatePaymentInput,
 ) -> AppResult<(TransactionRecord, bool)> {
-    if input.idempotency_key.trim().len() < 8 || input.idempotency_key.len() > 128 {
+    let idem = input.idempotency_key.trim();
+    if idem.len() < 8 || idem.len() > 128 {
         return Err(AppError::Validation(
-            "Valid idempotency key is required for financial writes".into(),
+            "Valid idempotency key (8-128 chars) is required".into(),
         ));
     }
-    if input.amount_paise <= 0 {
-        return Err(AppError::Validation(
-            "Payment amount must be positive".into(),
-        ));
-    }
-    if !matches!(input.payment_method.as_str(), "cash" | "upi" | "bank") {
-        return Err(AppError::Validation(
-            "Payment method must be 'cash', 'upi', or 'bank'".into(),
-        ));
-    }
-    if !matches!(input.payment_type.as_str(), "received" | "paid" | "sent") {
-        return Err(AppError::Validation(
-            "Payment type must be 'received', 'paid', or 'sent'".into(),
-        ));
-    }
-
-    let notes = input
-        .notes
-        .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(500)
-        .collect::<String>();
-    let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref())?;
-    let idem_key = input.idempotency_key.trim().to_string();
-
     if let Some(existing_id) = conn
         .query_row(
             "SELECT id FROM transactions WHERE idempotency_key = ?1",
-            [&idem_key],
+            [idem],
             |r| r.get::<_, String>(0),
         )
         .optional()?
     {
-        let existing = get_transaction_by_id(conn, &existing_id)?;
-        return Ok((existing, false));
+        return Ok((get_transaction_by_id(conn, &existing_id)?, false));
     }
 
-    let party_role: Option<String> = conn
+    if input.amount_paise <= 0 {
+        return Err(AppError::Validation("Payment amount must be positive".into()));
+    }
+    if !matches!(input.payment_type.as_str(), "received" | "paid") {
+        return Err(AppError::Validation(
+            "paymentType must be 'received' or 'paid'".into(),
+        ));
+    }
+    let method = normalize_payment_method(input.amount_paise, Some(&input.payment_method))?
+        .unwrap_or_else(|| "cash".to_string());
+
+    let customer_name: Option<String> = conn
         .query_row(
-            "SELECT party_role FROM customers WHERE id = ?1",
+            "SELECT name FROM customers WHERE id = ?1",
             [&input.customer_id],
             |r| r.get(0),
         )
         .optional()?;
-    match party_role.as_deref() {
-        None => return Err(AppError::NotFound("Customer not found".into())),
-        Some("SUPPLIER") => {
-            return Err(AppError::Validation(
-                "Selected party is marked as Supplier only. Use Supplier Payment instead.".into(),
-            ));
-        }
-        _ => {}
-    }
+    let Some(cust_name) = customer_name else {
+        return Err(AppError::NotFound("Customer not found".into()));
+    };
 
     if let Some(ref att_id) = input.receipt_attachment_id {
-        let att_exists: bool = conn.query_row(
+        let exists: bool = conn.query_row(
             "SELECT COUNT(*) > 0 FROM attachments WHERE id = ?1",
             [att_id],
             |r| r.get(0),
         )?;
-        if !att_exists {
+        if !exists {
             return Err(AppError::NotFound("Receipt attachment not found".into()));
         }
+        conn.execute(
+            "UPDATE attachments SET status = 'COMMITTED' WHERE id = ?1",
+            [att_id],
+        )?;
     }
 
-    let tx_id = uuid::Uuid::new_v4().to_string();
-    let now_str = Utc::now().to_rfc3339();
-    let doc_kind = if input.payment_type == "received" {
-        "PAYMENT_RECEIVED"
-    } else {
-        "PAYMENT_MADE"
-    };
+    let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref())?;
+    let tx_id = Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    let notes = input.notes.unwrap_or_default().trim().to_string();
+    let ref_no = input.reference_no.trim().chars().take(80).collect::<String>();
 
     conn.execute(
         "INSERT INTO transactions (
-            id, customer_id, tx_date, tx_date_epoch_ms, category, transaction_type,
-            amount_paise, paid_amount_paise, transportation_cost_paise, payment_method,
-            notes, receipt_attachment_id, idempotency_key,
-            doc_kind, cost_status, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, 'PAYMENT', ?5, ?6, 0, 0, ?7, ?8, ?9, ?10, ?11, 'NOT_APPLICABLE', ?12, ?12)",
+            id, customer_id, tx_date, tx_date_epoch_ms,
+            category, transaction_type, amount_paise, paid_amount_paise,
+            transportation_cost_paise, outward_freight_paise, discount_paise,
+            cgst_paise, sgst_paise, igst_paise, subtotal_paise,
+            payment_method, reference_no, notes, receipt_attachment_id,
+            idempotency_key, doc_kind, is_reversed, reversal_of_tx_id,
+            total_direct_cost_paise, gross_profit_paise, cost_status,
+            created_at, updated_at
+        ) VALUES (
+            ?1,?2,?3,?4,
+            'PAYMENT',?5,?6,?6,
+            0,0,0,
+            0,0,0,0,
+            ?7,?8,?9,?10,
+            ?11,'PAYMENT',0,NULL,
+            0,0,'NOT_APPLICABLE',
+            ?12,?12
+        )",
         params![
             tx_id,
             input.customer_id,
@@ -486,153 +140,162 @@ pub fn create_payment_in_tx(
             tx_date_epoch_ms,
             input.payment_type,
             input.amount_paise,
-            input.payment_method,
+            method,
+            ref_no,
             notes,
             input.receipt_attachment_id,
-            idem_key,
-            doc_kind,
-            now_str
+            idem,
+            now
         ],
     )?;
 
-    let (inc_paid, inc_due) = if input.payment_type == "received" {
+    let (paid_inc, due_delta) = if input.payment_type == "received" {
         (input.amount_paise, -input.amount_paise)
     } else {
-        (-input.amount_paise, input.amount_paise)
+        (0, input.amount_paise)
     };
-
     conn.execute(
-        "UPDATE customers SET
-            total_paid_paise = total_paid_paise + ?1,
-            current_due_paise = current_due_paise + ?2,
-            updated_at = ?3
+        "UPDATE customers
+         SET total_paid_paise = total_paid_paise + ?1,
+             current_due_paise = current_due_paise + ?2,
+             updated_at = ?3
          WHERE id = ?4",
-        params![inc_paid, inc_due, now_str, input.customer_id],
+        params![paid_inc, due_delta, now, input.customer_id],
     )?;
 
-    conn.execute(
-        "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
-         VALUES ('PAYMENT_CREATED', 'transactions', ?1, ?2, ?3)",
-        params![
-            tx_id,
-            serde_json::json!({
-                "customerId": input.customer_id,
-                "amountPaise": input.amount_paise,
-                "paymentType": input.payment_type,
-                "method": input.payment_method
-            })
-            .to_string(),
-            now_str
-        ],
-    )?;
-
-    // Post balanced Double-Entry GL journal entry
-    let cash_acc = crate::services::accounting::cash_or_bank_account(Some(&input.payment_method));
+    let cash_acc = cash_or_bank_account(Some(&method));
     let gl_lines = if input.payment_type == "received" {
         vec![
-            crate::services::accounting::JournalLineInput::debit(cash_acc, Some(input.customer_id.clone()), input.amount_paise),
-            crate::services::accounting::JournalLineInput::credit(crate::services::accounting::ACC_AR, Some(input.customer_id.clone()), input.amount_paise),
+            JournalLineInput::debit(cash_acc, Some(input.customer_id.clone()), input.amount_paise),
+            JournalLineInput::credit(ACC_AR, Some(input.customer_id.clone()), input.amount_paise),
         ]
     } else {
         vec![
-            crate::services::accounting::JournalLineInput::debit(crate::services::accounting::ACC_AR, Some(input.customer_id.clone()), input.amount_paise),
-            crate::services::accounting::JournalLineInput::credit(cash_acc, Some(input.customer_id.clone()), input.amount_paise),
+            JournalLineInput::debit(ACC_AR, Some(input.customer_id.clone()), input.amount_paise),
+            JournalLineInput::credit(cash_acc, Some(input.customer_id.clone()), input.amount_paise),
         ]
     };
-    crate::services::accounting::post_journal_entry_in_tx(
+    post_journal_entry_in_tx(
         conn,
-        crate::services::accounting::PostJournalInput {
+        PostJournalInput {
             entry_date: tx_date,
             entry_date_epoch_ms: tx_date_epoch_ms,
-            source_type: "PAYMENT".into(),
+            source_type: "PAYMENT".to_string(),
             source_id: Some(tx_id.clone()),
-            narration: if input.payment_type == "received" {
-                "Customer payment received".into()
-            } else {
-                "Customer payment / refund paid".into()
-            },
+            narration: format!("Payment {} — {}", input.payment_type, cust_name),
             is_complete_cost: true,
             idempotency_key: Some(format!("gl_pay_{}", tx_id)),
             lines: gl_lines,
         },
     )?;
 
-    let created = get_transaction_by_id(conn, &tx_id)?;
-    Ok((created, true))
+    Ok((get_transaction_by_id(conn, &tx_id)?, true))
 }
 
-pub fn attach_receipt_to_transaction(
-    conn: &Connection,
-    tx_id: &str,
-    attachment_id: &str,
-) -> AppResult<TransactionRecord> {
-    let att_exists: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM attachments WHERE id = ?1",
-        [attachment_id],
-        |r| r.get(0),
-    )?;
-    if !att_exists {
-        return Err(AppError::NotFound("Attachment not found".into()));
-    }
-
-    let now_str = Utc::now().to_rfc3339();
-    let changed = conn.execute(
-        "UPDATE transactions SET receipt_attachment_id = ?1, updated_at = ?2 WHERE id = ?3",
-        params![attachment_id, now_str, tx_id],
-    )?;
-    if changed == 0 {
-        return Err(AppError::NotFound("Transaction not found".into()));
-    }
-    get_transaction_by_id(conn, tx_id)
-}
-
-pub fn build_transaction_where_clause(filter: &TransactionFilter) -> AppResult<(String, Vec<SqlValue>)> {
+pub fn build_transaction_where_clause(
+    filter: &TransactionFilter,
+) -> AppResult<(String, Vec<SqlValue>)> {
     let mut clauses = Vec::new();
     let mut bind_vals: Vec<SqlValue> = Vec::new();
 
+    if !filter.include_reversed.unwrap_or(true) {
+        clauses.push("t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'".to_string());
+    }
+
     if let Some(ref cid) = filter.customer_id {
-        if !cid.trim().is_empty() {
+        let trimmed = cid.trim();
+        if !trimmed.is_empty() {
             let idx = bind_vals.len() + 1;
             clauses.push(format!("t.customer_id = ?{idx}"));
-            bind_vals.push(SqlValue::Text(cid.trim().to_string()));
+            bind_vals.push(SqlValue::Text(trimmed.to_string()));
+        }
+    }
+
+    if let Some(ref pid) = filter.product_id {
+        let trimmed = pid.trim();
+        if !trimmed.is_empty() {
+            let idx = bind_vals.len() + 1;
+            clauses.push(format!(
+                "EXISTS (SELECT 1 FROM transaction_items ti WHERE ti.transaction_id = t.id AND ti.product_id = ?{idx})"
+            ));
+            bind_vals.push(SqlValue::Text(trimmed.to_string()));
+        }
+    } else if let Some(ref pname) = filter.product_name {
+        let trimmed = pname.trim();
+        if !trimmed.is_empty() {
+            let idx = bind_vals.len() + 1;
+            clauses.push(format!(
+                "EXISTS (SELECT 1 FROM transaction_items ti WHERE ti.transaction_id = t.id AND LOWER(ti.name) = LOWER(?{idx}))"
+            ));
+            bind_vals.push(SqlValue::Text(trimmed.to_string()));
         }
     }
 
     if filter.only_payments.unwrap_or(false) {
         clauses.push("t.category = 'PAYMENT'".to_string());
     } else if let Some(ref cat) = filter.category {
-        match cat.as_str() {
+        match cat.trim().to_uppercase().as_str() {
             "SALE" => clauses.push("t.category = 'SALE'".to_string()),
-            "PURCHASE" => clauses.push("t.category = 'PURCHASE'".to_string()),
-            "SALES_RETURN" => clauses.push("t.category = 'SALES_RETURN'".to_string()),
-            "PURCHASE_RETURN" => clauses.push("t.category = 'PURCHASE_RETURN'".to_string()),
             "PAYMENT" => clauses.push("t.category = 'PAYMENT'".to_string()),
-            "PAYMENT_OR_SPLIT" => {
+            "PAYMENT_OR_INLINE" => {
                 clauses.push(
-                    "(t.category = 'PAYMENT' OR (t.category IN ('SALE','PURCHASE') AND t.paid_amount_paise > 0))"
+                    "(t.category = 'PAYMENT' OR (t.category = 'SALE' AND t.paid_amount_paise > 0))"
                         .to_string(),
                 );
             }
+            "OPENING" => clauses.push("t.category = 'OPENING'".to_string()),
+            "ADJUSTMENT" => clauses.push("t.category = 'ADJUSTMENT'".to_string()),
             _ => {}
         }
     }
 
-    let start_str = filter
-        .start_date
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let end_str = filter
-        .end_date
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    if let Some(ref tt) = filter.transaction_type {
+        match tt.trim().to_lowercase().as_str() {
+            "sent" | "product_sent" => {
+                clauses.push("t.category = 'SALE' AND t.transaction_type = 'sent'".to_string());
+            }
+            "received" | "product_received" => {
+                clauses.push("t.category = 'SALE' AND t.transaction_type = 'received'".to_string());
+            }
+            "payment_received" => {
+                clauses.push("t.category = 'PAYMENT' AND t.transaction_type = 'received'".to_string());
+            }
+            "payment_given" | "paid" => {
+                clauses.push("t.category = 'PAYMENT' AND t.transaction_type IN ('paid', 'sent')".to_string());
+            }
+            "opening" => clauses.push("t.category = 'OPENING'".to_string()),
+            "adjustment" => clauses.push("t.category = 'ADJUSTMENT'".to_string()),
+            _ => {}
+        }
+    }
 
+    if let Some(ref pm) = filter.payment_method {
+        let trimmed = pm.trim().to_lowercase();
+        if !trimmed.is_empty() && trimmed != "all" {
+            let idx = bind_vals.len() + 1;
+            clauses.push(format!("LOWER(COALESCE(t.payment_method, '')) = ?{idx}"));
+            bind_vals.push(SqlValue::Text(trimmed));
+        }
+    }
+
+    if let Some(ref s) = filter.search {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let pat = format!("%{}%", trimmed.to_lowercase());
+            let idx = bind_vals.len() + 1;
+            clauses.push(format!(
+                "(LOWER(c.name) LIKE ?{idx} OR LOWER(t.notes) LIKE ?{idx} OR LOWER(t.reference_no) LIKE ?{idx}
+                  OR EXISTS (SELECT 1 FROM transaction_items ti WHERE ti.transaction_id = t.id AND LOWER(ti.name) LIKE ?{idx}))"
+            ));
+            bind_vals.push(SqlValue::Text(pat));
+        }
+    }
+
+    let start_str = filter.start_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let end_str = filter.end_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if let (Some(s), Some(e)) = (start_str, end_str) {
         if s > e {
-            return Err(AppError::Validation(
-                "Start date cannot be after end date".into(),
-            ));
+            return Err(AppError::Validation("Start date cannot be after end date".into()));
         }
     }
     if let Some(s) = start_str {
@@ -656,6 +319,48 @@ pub fn build_transaction_where_clause(filter: &TransactionFilter) -> AppResult<(
     Ok((where_sql, bind_vals))
 }
 
+fn map_tx_row(r: &rusqlite::Row) -> rusqlite::Result<TransactionRecord> {
+    Ok(TransactionRecord {
+        id: r.get(0)?,
+        customer_id: r.get(1)?,
+        customer_name: r.get(2)?,
+        tx_date: r.get(3)?,
+        category: r.get(4)?,
+        transaction_type: r.get(5)?,
+        doc_kind: r.get(6)?,
+        amount_paise: r.get(7)?,
+        paid_amount_paise: r.get(8)?,
+        transportation_cost_paise: r.get(9)?,
+        discount_paise: r.get(10)?,
+        cgst_paise: r.get(11)?,
+        sgst_paise: r.get(12)?,
+        igst_paise: r.get(13)?,
+        subtotal_paise: r.get(14)?,
+        payment_method: r.get(15)?,
+        reference_no: r.get(16)?,
+        notes: r.get(17)?,
+        receipt_attachment_id: r.get(18)?,
+        is_reversed: r.get::<_, i64>(19)? != 0,
+        reversal_of_tx_id: r.get(20)?,
+        total_direct_cost_paise: r.get(21)?,
+        gross_profit_paise: r.get(22)?,
+        cost_status: r.get(23)?,
+        linked_invoice_number: r.get(24)?,
+        items: Vec::new(),
+        created_at: r.get(25)?,
+    })
+}
+
+const TX_SELECT_COLS: &str = "
+    t.id, t.customer_id, c.name, t.tx_date, t.category, t.transaction_type, t.doc_kind,
+    t.amount_paise, t.paid_amount_paise, t.transportation_cost_paise, t.discount_paise,
+    t.cgst_paise, t.sgst_paise, t.igst_paise, t.subtotal_paise,
+    t.payment_method, t.reference_no, t.notes, t.receipt_attachment_id,
+    t.is_reversed, t.reversal_of_tx_id, t.total_direct_cost_paise, t.gross_profit_paise,
+    t.cost_status,
+    (SELECT i.invoice_number FROM invoices i WHERE i.linked_sale_tx_id = t.id ORDER BY i.created_at DESC LIMIT 1),
+    t.created_at";
+
 pub fn list_transactions(
     conn: &Connection,
     filter: &TransactionFilter,
@@ -665,12 +370,25 @@ pub fn list_transactions(
     let offset = crate::services::calc_page_offset(page, limit)?;
 
     let (where_sql, bind_vals) = build_transaction_where_clause(filter)?;
-    let count_sql = format!("SELECT COUNT(*) FROM transactions t {where_sql}");
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM transactions t JOIN customers c ON c.id = t.customer_id {where_sql}"
+    );
     let total: i64 = conn.query_row(
         &count_sql,
         rusqlite::params_from_iter(bind_vals.iter()),
         |r| r.get(0),
     )?;
+
+    let dir = if filter.sort_dir.as_deref() == Some("asc") {
+        "ASC"
+    } else {
+        "DESC"
+    };
+    let order_sql = match filter.sort_by.as_deref() {
+        Some("amount") => format!("t.amount_paise {dir}, t.tx_date_epoch_ms DESC, t.id DESC"),
+        Some("type") => format!("t.category {dir}, t.transaction_type {dir}, t.tx_date_epoch_ms DESC"),
+        _ => format!("t.tx_date_epoch_ms {dir}, t.created_at {dir}, t.id {dir}"),
+    };
 
     let mut page_params = bind_vals;
     let lim_idx = page_params.len() + 1;
@@ -679,67 +397,25 @@ pub fn list_transactions(
     page_params.push(SqlValue::Integer(offset));
 
     let query_sql = format!(
-        "SELECT t.id, t.customer_id, c.name, t.tx_date, t.category, t.transaction_type,
-                t.amount_paise, t.paid_amount_paise, t.transportation_cost_paise,
-                t.payment_method, t.notes, t.receipt_attachment_id, t.created_at,
-                t.doc_kind, t.is_reversed, t.reversal_of_tx_id, t.linked_sale_tx_id,
-                t.subtotal_paise, t.discount_paise, t.outward_freight_paise,
-                t.inward_freight_paise, t.total_cogs_paise, t.gross_profit_paise, t.cost_status
+        "SELECT {TX_SELECT_COLS}
          FROM transactions t
          JOIN customers c ON c.id = t.customer_id
          {where_sql}
-         ORDER BY t.tx_date_epoch_ms DESC, t.created_at DESC, t.id DESC
+         ORDER BY {order_sql}
          LIMIT ?{lim_idx} OFFSET ?{off_idx}"
     );
-
     let mut stmt = conn.prepare(&query_sql)?;
     let mut records = stmt
-        .query_map(rusqlite::params_from_iter(page_params.iter()), |r| {
-            Ok(TransactionRecord {
-                id: r.get(0)?,
-                customer_id: r.get(1)?,
-                customer_name: r.get(2)?,
-                tx_date: r.get(3)?,
-                category: r.get(4)?,
-                transaction_type: r.get(5)?,
-                amount_paise: r.get(6)?,
-                paid_amount_paise: r.get(7)?,
-                transportation_cost_paise: r.get(8)?,
-                payment_method: r.get(9)?,
-                notes: r.get(10)?,
-                receipt_attachment_id: r.get(11)?,
-                items: Vec::new(),
-                created_at: r.get(12)?,
-                doc_kind: r.get(13)?,
-                is_reversed: r.get::<_, i64>(14)? != 0,
-                reversal_of_tx_id: r.get(15)?,
-                linked_sale_tx_id: r.get(16)?,
-                subtotal_paise: r.get(17)?,
-                discount_paise: r.get(18)?,
-                outward_freight_paise: r.get(19)?,
-                inward_freight_paise: r.get(20)?,
-                total_cogs_paise: r.get(21)?,
-                gross_profit_paise: r.get(22)?,
-                cost_status: r.get(23)?,
-                item_links: Vec::new(),
-            })
-        })?
+        .query_map(rusqlite::params_from_iter(page_params.iter()), map_tx_row)?
         .collect::<Result<Vec<_>, _>>()?;
 
     for rec in &mut records {
-        if rec.category != "PAYMENT" {
-            let (items, links) = load_transaction_items(conn, &rec.id)?;
-            rec.items = items;
-            rec.item_links = links;
+        if rec.category == "SALE" {
+            rec.items = load_transaction_items(conn, &rec.id)?;
         }
     }
 
-    let total_pages = if total == 0 {
-        1
-    } else {
-        (total + limit - 1) / limit
-    };
-
+    let total_pages = if total == 0 { 1 } else { (total + limit - 1) / limit };
     Ok(PaginatedResponse {
         data: records,
         total,
@@ -749,61 +425,141 @@ pub fn list_transactions(
     })
 }
 
+pub fn list_sales_register(
+    conn: &Connection,
+    filter: &TransactionFilter,
+) -> AppResult<SalesRegisterResponse> {
+    let mut sale_filter = filter.clone();
+    sale_filter.category = Some("SALE".to_string());
+    let paged = list_transactions(conn, &sale_filter)?;
+
+    let mut sum_filter = sale_filter;
+    sum_filter.include_reversed = Some(false);
+    let (where_sql, bind_vals) = build_transaction_where_clause(&sum_filter)?;
+    let (sent_total_paise, received_total_paise, sent_count, received_count): (i64, i64, i64, i64) =
+        conn.query_row(
+            &format!(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN t.transaction_type = 'sent' THEN t.amount_paise ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN t.transaction_type = 'received' THEN t.amount_paise ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN t.transaction_type = 'sent' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN t.transaction_type = 'received' THEN 1 ELSE 0 END), 0)
+                 FROM transactions t
+                 JOIN customers c ON c.id = t.customer_id
+                 {where_sql}"
+            ),
+            rusqlite::params_from_iter(bind_vals.iter()),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+
+    Ok(SalesRegisterResponse {
+        data: paged.data,
+        sent_total_paise,
+        received_total_paise,
+        sent_count,
+        received_count,
+        total: paged.total,
+        page: paged.page,
+        limit: paged.limit,
+        total_pages: paged.total_pages,
+    })
+}
+
 pub fn list_payments_with_summary(
     conn: &Connection,
-    customer_id: Option<&str>,
-    page: i64,
-    limit: i64,
+    filter: &TransactionFilter,
 ) -> AppResult<PaymentsPageResponse> {
-    let filter = TransactionFilter {
-        customer_id: customer_id.map(str::to_string),
-        start_date: None,
-        end_date: None,
-        only_payments: Some(false),
-        category: Some("PAYMENT_OR_SPLIT".to_string()),
-        page: Some(page),
-        limit: Some(limit),
-    };
-    let paginated = list_transactions(conn, &filter)?;
+    let mut pay_filter = filter.clone();
+    pay_filter.only_payments = Some(false);
+    pay_filter.category = Some("PAYMENT_OR_INLINE".to_string());
+    let paged = list_transactions(conn, &pay_filter)?;
 
-    let (receipts_paise, disbursements_paise): (i64, i64) =
-        match customer_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(cid) => conn.query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type='received' THEN amount_paise
-                                      WHEN category='SALE' AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise
-                                      WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise
-                                      WHEN category='PURCHASE' AND transaction_type='purchase_in' THEN paid_amount_paise
-                                      WHEN category='PURCHASE' AND transaction_type='purchase_out' THEN amount_paise ELSE 0 END), 0)
-                 FROM transactions WHERE customer_id = ?1 AND is_reversed = 0 AND doc_kind NOT IN ('REVERSAL', 'CLEARING_SETTLEMENT')",
-                [cid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?,
-            None => conn.query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type='received' THEN amount_paise
-                                      WHEN category='SALE' AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise
-                                      WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise
-                                      WHEN category='PURCHASE' AND transaction_type='purchase_in' THEN paid_amount_paise
-                                      WHEN category='PURCHASE' AND transaction_type='purchase_out' THEN amount_paise ELSE 0 END), 0)
-                 FROM transactions WHERE is_reversed = 0 AND doc_kind NOT IN ('REVERSAL', 'CLEARING_SETTLEMENT')",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?,
-        };
+    let mut sum_filter = pay_filter;
+    sum_filter.include_reversed = Some(false);
+    let (where_sql, bind_vals) = build_transaction_where_clause(&sum_filter)?;
+    let (total_receipts_paise, total_disbursements_paise): (i64, i64) = conn.query_row(
+        &format!(
+            "SELECT
+                COALESCE(SUM(CASE
+                    WHEN t.category = 'PAYMENT' AND t.transaction_type = 'received' THEN t.amount_paise
+                    WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.paid_amount_paise
+                    ELSE 0 END), 0),
+                COALESCE(SUM(CASE
+                    WHEN t.category = 'PAYMENT' AND t.transaction_type IN ('paid', 'sent') THEN t.amount_paise
+                    WHEN t.category = 'SALE' AND t.transaction_type = 'received' THEN t.paid_amount_paise
+                    ELSE 0 END), 0)
+             FROM transactions t
+             JOIN customers c ON c.id = t.customer_id
+             {where_sql}"
+        ),
+        rusqlite::params_from_iter(bind_vals.iter()),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
 
     Ok(PaymentsPageResponse {
-        data: paginated.data,
+        data: paged.data,
         summary: PaymentSummaryStats {
-            total_receipts_paise: receipts_paise,
-            total_disbursements_paise: disbursements_paise,
-            net_cashflow_paise: receipts_paise - disbursements_paise,
+            total_receipts_paise,
+            total_disbursements_paise,
+            net_cashflow_paise: total_receipts_paise - total_disbursements_paise,
         },
-        total: paginated.total,
-        page: paginated.page,
-        limit: paginated.limit,
-        total_pages: paginated.total_pages,
+        total: paged.total,
+        page: paged.page,
+        limit: paged.limit,
+        total_pages: paged.total_pages,
     })
+}
+
+pub fn attach_receipt_to_transaction(
+    conn: &mut Connection,
+    tx_id: &str,
+    attachment_id: &str,
+) -> AppResult<()> {
+    let exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM transactions WHERE id = ?1",
+        [tx_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(AppError::NotFound("Transaction not found".into()));
+    }
+    let att_exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM attachments WHERE id = ?1",
+        [attachment_id],
+        |r| r.get(0),
+    )?;
+    if !att_exists {
+        return Err(AppError::NotFound("Attachment not found".into()));
+    }
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE attachments SET status = 'COMMITTED' WHERE id = ?1",
+        [attachment_id],
+    )?;
+    tx.execute(
+        "UPDATE transactions SET receipt_attachment_id = ?1, updated_at = ?2 WHERE id = ?3",
+        params![attachment_id, Utc::now().to_rfc3339(), tx_id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn get_transaction_by_id(conn: &Connection, id: &str) -> AppResult<TransactionRecord> {
+    let mut rec = conn
+        .query_row(
+            &format!(
+                "SELECT {TX_SELECT_COLS}
+                 FROM transactions t
+                 JOIN customers c ON c.id = t.customer_id
+                 WHERE t.id = ?1"
+            ),
+            [id],
+            map_tx_row,
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Transaction not found".into()))?;
+    if rec.category == "SALE" {
+        rec.items = load_transaction_items(conn, &rec.id)?;
+    }
+    Ok(rec)
 }

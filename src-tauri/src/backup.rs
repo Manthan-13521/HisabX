@@ -43,6 +43,8 @@ pub struct BackupAttachmentEntry {
 #[serde(rename_all = "camelCase")]
 pub struct BackupManifest {
     pub format_version: u32,
+    #[serde(default)]
+    pub app_id: String,
     pub backup_id: String,
     pub label: String,
     pub created_at: String,
@@ -110,7 +112,7 @@ pub fn create_backup(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    let backup_id = format!("backup_{}_{}", ts.format("%Y%m%dT%H%M%SZ"), safe_label);
+    let backup_id = format!("hisab_backup_{}_{}", ts.format("%Y%m%dT%H%M%SZ"), safe_label);
     let temp_dir = base_dir.join(format!(".staging_{}_{}", backup_id, uuid::Uuid::new_v4()));
     let final_dir = base_dir.join(&backup_id);
 
@@ -120,7 +122,7 @@ pub fn create_backup(
     };
 
     let result = (|| -> AppResult<BackupEntry> {
-        let db_dst_path = temp_dir.join("aquasync.db");
+        let db_dst_path = temp_dir.join("hisab.db");
         let attachments = {
             let mut dst_conn = Connection::open(&db_dst_path)?;
             {
@@ -164,6 +166,7 @@ pub fn create_backup(
 
         let manifest = BackupManifest {
             format_version: 1,
+            app_id: "hisab".to_string(),
             backup_id: backup_id.clone(),
             label: safe_label.clone(),
             created_at: ts.to_rfc3339(),
@@ -212,13 +215,16 @@ pub fn list_backups(paths: &DbPaths, custom_dir: Option<&Path>) -> AppResult<Vec
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with("backup_") {
+            if !name.starts_with("hisab_backup_") {
                 continue;
             }
             let manifest_path = path.join("manifest.json");
             if let Ok(raw) = fs::read_to_string(&manifest_path) {
                 if let Ok(manifest) = serde_json::from_str::<BackupManifest>(&raw) {
-                    let db_ok = sha256_file(&path.join("aquasync.db"))
+                    if manifest.app_id != "hisab" {
+                        continue;
+                    }
+                    let db_ok = sha256_file(&path.join("hisab.db"))
                         .map(|h| h == manifest.db_sha256)
                         .unwrap_or(false);
                     out.push(BackupEntry {
@@ -246,11 +252,13 @@ pub fn apply_retention(backup_dir: &Path, retention_days: i64) -> AppResult<usiz
     for entry in fs::read_dir(backup_dir)? {
         let entry = entry?;
         let p = entry.path();
-        if p.is_dir() && entry.file_name().to_string_lossy().starts_with("backup_") {
+        if p.is_dir() && entry.file_name().to_string_lossy().starts_with("hisab_backup_") {
             if let Ok(raw) = fs::read_to_string(p.join("manifest.json")) {
                 if let Ok(m) = serde_json::from_str::<BackupManifest>(&raw) {
-                    if let Ok(dt) = DateTime::parse_from_rfc3339(&m.created_at) {
-                        candidates.push((dt.with_timezone(&Utc), p));
+                    if m.app_id == "hisab" {
+                        if let Ok(dt) = DateTime::parse_from_rfc3339(&m.created_at) {
+                            candidates.push((dt.with_timezone(&Utc), p));
+                        }
                     }
                 }
             }
@@ -269,8 +277,8 @@ pub fn apply_retention(backup_dir: &Path, retention_days: i64) -> AppResult<usiz
     Ok(removed)
 }
 
-const PENDING: &str = ".aquasync-restore-pending";
-const INSTALL: &str = ".aquasync-restore-install";
+const PENDING: &str = ".hisab-restore-pending";
+const INSTALL: &str = ".hisab-restore-install";
 const MANIFEST_LIMIT: u64 = 5 * 1024 * 1024;
 
 pub(crate) fn restore_pending(root: &Path) -> AppResult<bool> {
@@ -284,7 +292,7 @@ pub(crate) fn restore_pending(root: &Path) -> AppResult<bool> {
 pub(crate) fn require_no_pending_restore(root: &Path) -> AppResult<()> {
     if restore_pending(root)? {
         return Err(AppError::PreconditionFailed(
-            "AquaSync restore recovery is pending. Start the matching desktop to recover the dataset.".into(),
+            "Hisab restore recovery is pending. Start Hisab desktop to recover the dataset.".into(),
         ));
     }
     Ok(())
@@ -296,7 +304,7 @@ pub(crate) fn cleanup_finished_restores(root: &Path) -> AppResult<()> {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let scratch = [".aquasync-restore-preparing-", ".aquasync-restore-complete-"]
+        let scratch = [".hisab-restore-preparing-", ".hisab-restore-complete-"]
             .into_iter()
             .find_map(|prefix| name.strip_prefix(prefix))
             .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
@@ -332,6 +340,11 @@ fn read_manifest(root: &Path) -> AppResult<BackupManifest> {
         .map_err(|err| AppError::Validation(format!("Invalid backup manifest.json: {err}")))?;
     if data.format_version != 1 {
         return Err(AppError::Validation("Unsupported backup manifest format".into()));
+    }
+    if data.app_id != "hisab" {
+        return Err(AppError::Validation(
+            "Selected backup does not belong to Hisab (cross-application backups are rejected)".into(),
+        ));
     }
     data.attachments.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     Ok(data)
@@ -423,7 +436,7 @@ fn verify_snapshot(db: &Path, manifest: &BackupManifest) -> AppResult<()> {
     }
     // The published snapshot has no SQLite sidecars. Refuse an unexpected sidecar instead
     // of allowing SQLite to apply it to the verified main file.
-    for sidecar in ["aquasync.db-wal", "aquasync.db-shm", "aquasync.db-journal"] {
+    for sidecar in ["hisab.db-wal", "hisab.db-shm", "hisab.db-journal"] {
         if db.with_file_name(sidecar).try_exists()? {
             return Err(AppError::Validation("Unexpected sidecar in the restore snapshot".into()));
         }
@@ -452,7 +465,7 @@ fn preserve_original(paths: &DbPaths) -> AppResult<PathBuf> {
     }
     let pre = paths.backups_dir.join(format!("pre_restore_{}_{}", Utc::now().format("%Y%m%dT%H%M%SZ"), uuid::Uuid::new_v4()));
     fs::create_dir(&pre)?;
-    for name in ["aquasync.db", "aquasync.db-wal", "aquasync.db-shm", "aquasync.db-journal"] {
+    for name in ["hisab.db", "hisab.db-wal", "hisab.db-shm", "hisab.db-journal"] {
         let file = paths.db_dir.join(name);
         if file.try_exists()? {
             copy_flushed(&file, &pre.join(name))?;
@@ -477,11 +490,11 @@ pub fn validate_and_restore_backup(paths: &DbPaths, folder: &Path) -> AppResult<
         ));
     }
     let mut manifest = read_manifest(folder)?;
-    let preparing = paths.data_dir.join(format!(".aquasync-restore-preparing-{}", uuid::Uuid::new_v4()));
+    let preparing = paths.data_dir.join(format!(".hisab-restore-preparing-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&preparing)?;
     let result = (|| {
-        let db = preparing.join("aquasync.db");
-        copy_flushed(&folder.join("aquasync.db"), &db)?;
+        let db = preparing.join("hisab.db");
+        copy_flushed(&folder.join("hisab.db"), &db)?;
         if regular_file(&db)?.len() != manifest.db_size_bytes || sha256_file(&db)? != manifest.db_sha256 {
             return Err(AppError::Validation("Backup database checksum verification failed".into()));
         }
@@ -491,7 +504,7 @@ pub fn validate_and_restore_backup(paths: &DbPaths, folder: &Path) -> AppResult<
             verify_snapshot_rows(&conn, &manifest)?;
             let version = crate::db::run_migrations(&mut conn, &db, &paths.backups_dir)?;
             if version != crate::db::SCHEMA_VERSION {
-                return Err(AppError::Validation("Backup schema is newer than this AquaSync release".into()));
+                return Err(AppError::Validation("Backup schema is newer than this Hisab release".into()));
             }
         }
         File::options().write(true).open(&db)?.sync_all()?;
@@ -537,7 +550,7 @@ pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
     let pending = paths.data_dir.join(PENDING);
     let recovery = (|| {
         let manifest = read_manifest(&pending)?;
-        let db = pending.join("aquasync.db");
+        let db = pending.join("hisab.db");
         verify_snapshot(&db, &manifest)?;
         let attachments = pending.join("attachments");
         for att in &manifest.attachments {
@@ -551,7 +564,7 @@ pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
             fs::remove_dir_all(&install)?;
         }
         fs::create_dir(&install)?;
-        let new_db = install.join("aquasync.db");
+        let new_db = install.join("hisab.db");
         copy_flushed(&db, &new_db)?;
         restore_transition("after-staging-database");
         for (index, att) in manifest.attachments.iter().enumerate() {
@@ -568,7 +581,7 @@ pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
             flushed_rename(&scratch, &destination)?;
             restore_transition("after-receipt-replacement");
         }
-        for sidecar in ["aquasync.db-wal", "aquasync.db-shm", "aquasync.db-journal"] {
+        for sidecar in ["hisab.db-wal", "hisab.db-shm", "hisab.db-journal"] {
             let active = paths.db_dir.join(sidecar);
             if active.try_exists()? {
                 restore_transition("before-sidecar-parking");
@@ -584,7 +597,7 @@ pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
             check_receipt(&receipt_path(&paths.attachments_dir, &att.relative_path, false)?, att)?;
         }
         restore_transition("before-commit");
-        let completed = paths.data_dir.join(format!(".aquasync-restore-complete-{}", uuid::Uuid::new_v4()));
+        let completed = paths.data_dir.join(format!(".hisab-restore-complete-{}", uuid::Uuid::new_v4()));
         flushed_rename(&pending, &completed)?;
         restore_transition("after-commit");
         let _ = fs::remove_dir_all(&install);
@@ -599,7 +612,7 @@ pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
 
 #[cfg(test)]
 fn restore_transition(named: &str) {
-    if std::env::var("AQUASYNC_TEST_RESTORE_STOP").as_deref() == Ok(named) {
+    if std::env::var("HISAB_TEST_RESTORE_STOP").as_deref() == Ok(named) {
         std::process::exit(95);
     }
 }

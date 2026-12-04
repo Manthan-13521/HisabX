@@ -1,330 +1,604 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Receipt, Plus, RotateCcw } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  CheckCircle2,
+  FileCheck,
+  Loader2,
+  Paperclip,
+  Plus,
+  RotateCcw,
+  Search,
+} from "lucide-react";
 import toast from "react-hot-toast";
+import {
+  fileToBase64,
+  formatRupees,
+  generateIdempotencyKey,
+  ipc,
+  parseIpcError,
+  rupeesToPaise,
+  todayIST,
+  type PaymentMethod,
+} from "../lib/ipc";
+import { resolveDatePreset, type DatePresetKey } from "../lib/ledgerDisplay";
+import { useAuth } from "../lib/auth";
 import { Modal } from "../components/Modal";
-import { formatRupees, ipc, parseIpcError, rupeesToPaise, todayIST } from "../lib/ipc";
-import { useShortcutListener } from "../lib/shortcuts";
-
-const EXPENSE_CATEGORIES = [
-  { value: "RENT", label: "Factory / Shop Rent" },
-  { value: "ELECTRICITY", label: "Electricity & Power" },
-  { value: "TRANSPORT", label: "Delivery / Transport" },
-  { value: "MAINTENANCE", label: "Machine Repair & Maintenance" },
-  { value: "WAGES", label: "Misc. Casual Wages" },
-  { value: "MARKETING", label: "Marketing & Printing" },
-  { value: "BANK_CHARGES", label: "Bank / UPI Charges" },
-  { value: "OTHER", label: "Other Expenses" },
-];
+import { ExportActionButtons } from "../components/ExportActionButtons";
+import { AttachmentViewer } from "../components/AttachmentViewer";
 
 export function ExpensesPage() {
-  const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
+  const qc = useQueryClient();
+  const { profile } = useAuth();
+  const fyStart = profile?.financialYearStartMonth || 4;
+
+  const [datePreset, setDatePreset] = useState<DatePresetKey>("this_month");
+  const [customStart, setCustomStart] = useState("");
+  const [customEnd, setCustomEnd] = useState("");
   const [catFilter, setCatFilter] = useState("");
-  const [showAdd, setShowAdd] = useState(false);
-  const [confirmReverseId, setConfirmReverseId] = useState<string | null>(null);
+  const [methodFilter, setMethodFilter] = useState("");
+  const [paidFilter, setPaidFilter] = useState<"" | "paid" | "unpaid">("");
+  const [search, setSearch] = useState("");
+
+  const [viewerAttachmentId, setViewerAttachmentId] = useState<string | null>(null);
+
+  // Add Expense Modal
+  const [open, setOpen] = useState(false);
+  const [expenseDate, setExpenseDate] = useState(todayIST());
+  const [category, setCategory] = useState("Transport");
+  const [customCatName, setCustomCatName] = useState("");
+  const [description, setDescription] = useState("");
+  const [amount, setAmount] = useState("");
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("cash");
+  const [isPaid, setIsPaid] = useState(true);
+  const [vendorName, setVendorName] = useState("");
+  const [notes, setNotes] = useState("");
+  const [receiptId, setReceiptId] = useState<string | undefined>(undefined);
+  const [receiptName, setReceiptName] = useState("");
 
   useEffect(() => {
     if (searchParams.get("shortcut") === "new") {
-      setShowAdd(true);
+      setOpen(true);
       setSearchParams({}, { replace: true });
     }
   }, [searchParams, setSearchParams]);
 
-  useShortcutListener("new_record", () => setShowAdd(true));
+  const dateRange = useMemo(() => {
+    if (datePreset === "custom") {
+      return {
+        startDate: customStart || undefined,
+        endDate: customEnd || undefined,
+      };
+    }
+    const r = resolveDatePreset(datePreset, fyStart);
+    return {
+      startDate: r.startDate || undefined,
+      endDate: r.endDate || undefined,
+    };
+  }, [datePreset, customStart, customEnd, fyStart]);
 
-  const [expDate, setExpDate] = useState(todayIST());
-  const [category, setCategory] = useState("ELECTRICITY");
-  const [description, setDescription] = useState("");
-  const [amount, setAmount] = useState("");
-  const [paymentMethod, setPaymentMethod] = useState("cash");
-  const [vendorName, setVendorName] = useState("");
-  const [notes, setNotes] = useState("");
+  const filter = useMemo(
+    () => ({
+      startDate: dateRange.startDate,
+      endDate: dateRange.endDate,
+      category: catFilter || undefined,
+      paymentMethod: methodFilter || undefined,
+      isPaid: paidFilter === "" ? undefined : paidFilter === "paid",
+      search: search.trim() || undefined,
+      page: 1,
+      limit: 200,
+    }),
+    [dateRange, catFilter, methodFilter, paidFilter, search]
+  );
 
-  const expQuery = useQuery({
-    queryKey: ["expenses-list", catFilter],
-    queryFn: () => ipc.listExpenses({ category: catFilter || undefined, page: 1, limit: 100 }),
+  const { data: categories = [] } = useQuery({
+    queryKey: ["expense-categories"],
+    queryFn: () => ipc.listExpenseCategories(),
   });
 
-  const invalidateAll = () => {
-    void qc.invalidateQueries({ queryKey: ["expenses-list"] });
-    void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
-    void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
-  };
+  const { data: resp, isLoading } = useQuery({
+    queryKey: ["expenses-list", filter],
+    queryFn: () => ipc.listExpenses(filter),
+  });
 
-  const createMut = useMutation({
+  const createCatMutation = useMutation({
+    mutationFn: (name: string) => ipc.createExpenseCategory(name),
+    onSuccess: (created) => {
+      toast.success(`Category "${created.name}" added`);
+      setCategory(created.name);
+      setCustomCatName("");
+      void qc.invalidateQueries({ queryKey: ["expense-categories"] });
+    },
+    onError: (err) => toast.error(parseIpcError(err)),
+  });
+
+  const createMutation = useMutation({
     mutationFn: () =>
       ipc.createExpense({
-        expenseDate: expDate,
+        expenseDate,
         category,
-        description,
+        description: description.trim(),
         amountPaise: rupeesToPaise(amount),
         paymentMethod,
-        vendorName,
-        notes,
+        isPaid,
+        vendorName: vendorName.trim() || undefined,
+        receiptAttachmentId: receiptId,
+        notes: notes.trim() || undefined,
+        idempotencyKey: generateIdempotencyKey(),
       }),
     onSuccess: () => {
       toast.success("Expense recorded");
-      setShowAdd(false);
+      setOpen(false);
       setDescription("");
       setAmount("");
       setVendorName("");
       setNotes("");
-      invalidateAll();
+      setIsPaid(true);
+      setReceiptId(undefined);
+      setReceiptName("");
+      void qc.invalidateQueries({ queryKey: ["expenses-list"] });
+      void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
     },
-    onError: (e) => toast.error(parseIpcError(e)),
+    onError: (err) => toast.error(parseIpcError(err)),
   });
 
-  const deleteMut = useMutation({
-    mutationFn: (id: string) => ipc.deleteExpense(id),
+  const markPaidMutation = useMutation({
+    mutationFn: (expenseId: string) => ipc.markExpensePaid(expenseId, undefined, todayIST()),
     onSuccess: () => {
-      toast.success("Expense reversed cleanly");
-      setConfirmReverseId(null);
-      invalidateAll();
+      toast.success("Expense marked Paid");
+      void qc.invalidateQueries({ queryKey: ["expenses-list"] });
+      void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
     },
-    onError: (e) => toast.error(parseIpcError(e)),
+    onError: (err) => toast.error(parseIpcError(err)),
   });
+
+  const reverseMutation = useMutation({
+    mutationFn: (expenseId: string) => ipc.reverseExpense(expenseId, "Removed by user"),
+    onSuccess: () => {
+      toast.success("Expense reversed");
+      void qc.invalidateQueries({ queryKey: ["expenses-list"] });
+      void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+    },
+    onError: (err) => toast.error(parseIpcError(err)),
+  });
+
+  const handleUploadReceipt = async (file: File) => {
+    try {
+      const b64 = await fileToBase64(file);
+      const att = await ipc.storeAttachmentBase64(file.name, b64);
+      setReceiptId(att.id);
+      setReceiptName(att.originalFilename);
+      toast.success(`Attached ${att.originalFilename}`);
+    } catch (err) {
+      toast.error(parseIpcError(err));
+    }
+  };
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!description.trim() || rupeesToPaise(amount) <= 0) {
+      toast.error("Description and positive amount are required");
+      return;
+    }
+    createMutation.mutate();
+  };
+
+  const paymentMethods = (profile?.paymentMethods?.length
+    ? profile.paymentMethods
+    : ["cash", "bank", "upi", "cheque", "other"]) as PaymentMethod[];
+
+  const rows = resp?.expenses ?? [];
 
   return (
-    <div className="space-y-5 max-w-7xl mx-auto">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold flex items-center gap-2">
-            <Receipt className="w-6 h-6 text-brand" /> Business Expenses
-          </h1>
+          <h1 className="text-2xl font-bold text-foreground">Business Expenses</h1>
           <p className="text-sm text-muted">
-            Track rent, electricity, repairs, transport & overhead bills — automatically deducted in Net Profit
+            Track daily operating expenses with customizable categories, paid/unpaid status & receipts
           </p>
         </div>
-        <button
-          onClick={() => setShowAdd(true)}
-          className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
-        >
-          <Plus className="w-4 h-4" /> Add Expense
-        </button>
-      </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <ExportActionButtons
+            onExport={(kind) =>
+              kind === "xlsx"
+                ? ipc.exportExpensesRegisterXlsx(filter)
+                : ipc.exportExpensesRegisterPdf(filter)
+            }
+          />
           <button
-            onClick={() => setCatFilter("")}
-            className={`px-3 py-1.5 rounded-xl text-xs font-medium border ${
-              catFilter === "" ? "bg-brand text-white border-brand" : "bg-surface border-border text-muted"
-            }`}
+            type="button"
+            onClick={() => setOpen(true)}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold hover:opacity-90"
           >
-            All Categories
+            <Plus className="w-4 h-4" />
+            Add Expense
           </button>
-          {EXPENSE_CATEGORIES.map((c) => (
-            <button
-              key={c.value}
-              onClick={() => setCatFilter(c.value)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-medium border ${
-                catFilter === c.value
-                  ? "bg-brand text-white border-brand"
-                  : "bg-surface border-border text-muted hover:text-foreground"
-              }`}
-            >
-              {c.label}
-            </button>
-          ))}
-        </div>
-        <div className="px-4 py-2 rounded-xl bg-surface border border-border text-xs">
-          Total Shown:{" "}
-          <strong className="font-mono text-rose-400">
-            {formatRupees(expQuery.data?.totalAmountPaise ?? 0)}
-          </strong>
         </div>
       </div>
 
-      <div className="rounded-2xl bg-surface border border-border overflow-hidden">
-        <table className="w-full text-sm text-left">
-          <thead className="bg-surface-hover/60 text-xs text-muted uppercase">
-            <tr>
-              <th className="px-4 py-3">Date</th>
-              <th className="px-4 py-3">Category</th>
-              <th className="px-4 py-3">Description & Paid To</th>
-              <th className="px-4 py-3">Method</th>
-              <th className="px-4 py-3 text-right">Amount</th>
-              <th className="px-4 py-3 text-right">Action</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-border">
-            {(expQuery.data?.expenses ?? []).length === 0 ? (
+      {/* Summary Cards */}
+      {resp && (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="p-4 rounded-2xl bg-surface border border-border">
+            <div className="text-xs text-muted">Total Expenses ({resp.totalCount})</div>
+            <div className="text-xl font-bold tabular-nums text-foreground mt-0.5">
+              {formatRupees(resp.totalAmountPaise)}
+            </div>
+          </div>
+          <div className="p-4 rounded-2xl bg-surface border border-border">
+            <div className="text-xs text-muted">Paid Out</div>
+            <div className="text-xl font-bold tabular-nums text-emerald-500 mt-0.5">
+              {formatRupees(resp.paidAmountPaise)}
+            </div>
+          </div>
+          <div className="p-4 rounded-2xl bg-surface border border-border">
+            <div className="text-xs text-muted">Unpaid / Pending</div>
+            <div className="text-xl font-bold tabular-nums text-amber-500 mt-0.5">
+              {formatRupees(resp.unpaidAmountPaise)}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Filters */}
+      <div className="p-4 rounded-2xl bg-surface border border-border space-y-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-muted absolute left-3 top-2.5" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search description, vendor..."
+              className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+            />
+          </div>
+
+          <select
+            aria-label="Filter by category"
+            value={catFilter}
+            onChange={(e) => setCatFilter(e.target.value)}
+            className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+          >
+            <option value="">All Categories</option>
+            {categories.map((c) => (
+              <option key={c.id} value={c.name}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filter by payment method"
+            value={methodFilter}
+            onChange={(e) => setMethodFilter(e.target.value)}
+            className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+          >
+            <option value="">All Methods</option>
+            {paymentMethods.map((m) => (
+              <option key={m} value={m}>
+                {m.toUpperCase()}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filter by paid status"
+            value={paidFilter}
+            onChange={(e) => setPaidFilter(e.target.value as "" | "paid" | "unpaid")}
+            className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+          >
+            <option value="">Paid & Unpaid</option>
+            <option value="paid">Paid Only</option>
+            <option value="unpaid">Unpaid Only</option>
+          </select>
+
+          <select
+            aria-label="Filter by date range"
+            value={datePreset}
+            onChange={(e) => setDatePreset(e.target.value as DatePresetKey)}
+            className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+          >
+            <option value="all">All Time</option>
+            <option value="today">Today</option>
+            <option value="this_week">This Week</option>
+            <option value="this_month">This Month</option>
+            <option value="this_fy">This Financial Year</option>
+            <option value="custom">Custom Range</option>
+          </select>
+        </div>
+
+        {datePreset === "custom" && (
+          <div className="flex flex-wrap gap-3 pt-1">
+            <input
+              type="date"
+              value={customStart}
+              onChange={(e) => setCustomStart(e.target.value)}
+              className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-xs"
+            />
+            <input
+              type="date"
+              value={customEnd}
+              onChange={(e) => setCustomEnd(e.target.value)}
+              className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-xs"
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Expenses Table */}
+      <div className="bg-surface border border-border rounded-2xl overflow-hidden">
+        <div tabIndex={0} role="region" aria-label="Expenses list" className="table-wrapper">
+          <table className="w-full text-sm text-left">
+            <thead className="bg-surface-hover/80 text-xs text-muted uppercase">
               <tr>
-                <td colSpan={6} className="px-4 py-10 text-center text-muted">
-                  No expenses logged yet. Click "+ Add Expense" to record rent, electricity, transport, or repairs.
-                </td>
+                <th className="px-4 py-3 font-semibold">Date</th>
+                <th className="px-4 py-3 font-semibold">Category</th>
+                <th className="px-4 py-3 font-semibold">Description / Vendor</th>
+                <th className="px-4 py-3 font-semibold">Method</th>
+                <th className="px-4 py-3 font-semibold">Status</th>
+                <th className="px-4 py-3 font-semibold text-right">Amount</th>
+                <th className="px-4 py-3 font-semibold text-right">Actions</th>
               </tr>
-            ) : (
-              (expQuery.data?.expenses ?? []).map((ex) => (
-                <tr key={ex.id} className="hover:bg-surface-hover/40">
-                  <td className="px-4 py-3 font-mono text-xs">{ex.expenseDate}</td>
-                  <td className="px-4 py-3">
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-surface-hover text-foreground font-medium">
-                      {EXPENSE_CATEGORIES.find((c) => c.value === ex.category)?.label || ex.category}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3">
-                    <div className="font-medium">{ex.description}</div>
-                    {ex.vendorName && <div className="text-xs text-muted">Paid to: {ex.vendorName}</div>}
-                    {ex.notes && <div className="text-xs text-muted">{ex.notes}</div>}
-                  </td>
-                  <td className="px-4 py-3 uppercase text-xs text-muted">{ex.paymentMethod}</td>
-                  <td className="px-4 py-3 text-right font-mono font-semibold text-rose-400">
-                    {formatRupees(ex.amountPaise)}
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    <button
-                      onClick={() => setConfirmReverseId(ex.id)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-rose-400 hover:bg-rose-500/10"
-                      title="Reverse expense"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      Reverse
-                    </button>
+            </thead>
+            <tbody className="divide-y divide-border-subtle">
+              {isLoading ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-10 text-center text-muted">
+                    <Loader2 className="w-4 h-4 animate-spin inline mr-2 text-brand" />
+                    Loading expenses...
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+              ) : rows.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-10 text-center text-muted">
+                    No business expenses recorded for these filters.
+                  </td>
+                </tr>
+              ) : (
+                rows.map((e) => (
+                  <tr key={e.id} className="hover:bg-surface-hover/50">
+                    <td className="px-4 py-2.5 text-muted whitespace-nowrap">{e.expenseDate}</td>
+                    <td className="px-4 py-2.5">
+                      <span className="text-xs px-2 py-0.5 rounded-full bg-background border border-border">
+                        {e.category}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <div className="font-medium text-foreground">{e.description}</div>
+                      {(e.vendorName || e.notes) && (
+                        <div className="text-xs text-muted">
+                          {[e.vendorName, e.notes].filter(Boolean).join(" • ")}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-xs uppercase text-muted">{e.paymentMethod}</td>
+                    <td className="px-4 py-2.5 text-xs">
+                      {e.isPaid ? (
+                        <span className="text-emerald-500 font-medium">Paid</span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => markPaidMutation.mutate(e.id)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/15 text-amber-500 hover:bg-amber-500/25 font-medium"
+                        >
+                          <CheckCircle2 className="w-3 h-3" /> Unpaid (Mark Paid)
+                        </button>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-semibold tabular-nums">
+                      {formatRupees(e.amountPaise)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        {e.receiptAttachmentId && (
+                          <button
+                            type="button"
+                            onClick={() => setViewerAttachmentId(e.receiptAttachmentId!)}
+                            className="p-1.5 rounded-lg bg-emerald-500/10 text-emerald-500"
+                            title="View Receipt"
+                          >
+                            <FileCheck className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => reverseMutation.mutate(e.id)}
+                          title="Reverse expense"
+                          className="p-1.5 rounded-lg text-muted hover:text-rose-500 hover:bg-rose-500/10"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
 
-      <Modal open={showAdd} title="Record Business Expense" onClose={() => setShowAdd(false)}>
-          <form
-            onSubmit={(e: FormEvent) => {
-              e.preventDefault();
-              createMut.mutate();
-            }}
-            className="space-y-3"
-          >
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-muted mb-1">Date</label>
-                <input
-                  type="date"
-                  value={expDate}
-                  onChange={(e) => setExpDate(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-muted mb-1">Category *</label>
-                <select
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-                >
-                  {EXPENSE_CATEGORIES.map((c) => (
-                    <option key={c.value} value={c.value}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
+      {/* Add Expense Modal */}
+      <Modal open={open} onClose={() => setOpen(false)} title="Add Business Expense">
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs text-muted mb-1">What was this expense for? *</label>
+              <label htmlFor="exp-date" className="block text-xs text-muted mb-1">
+                Date *
+              </label>
               <input
+                id="exp-date"
+                type="date"
                 required
-                placeholder="e.g. Monthly factory electricity bill"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                value={expenseDate}
+                onChange={(e) => setExpenseDate(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
               />
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-muted mb-1">Amount (₹) *</label>
-                <input
-                  required
-                  type="number"
-                  step="0.01"
-                  value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-muted mb-1">Paid via</label>
-                <select
-                  value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-                >
-                  <option value="cash">Cash</option>
-                  <option value="upi">UPI</option>
-                  <option value="bank">Bank Transfer</option>
-                </select>
-              </div>
+            <div>
+              <label htmlFor="exp-cat" className="block text-xs text-muted mb-1">
+                Category *
+              </label>
+              <select
+                id="exp-cat"
+                value={category}
+                onChange={(e) => setCategory(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
+                {categories.map((c) => (
+                  <option key={c.id} value={c.name}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={customCatName}
+              onChange={(e) => setCustomCatName(e.target.value)}
+              placeholder="Or add new custom category..."
+              className="flex-1 px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+            />
+            <button
+              type="button"
+              disabled={!customCatName.trim() || createCatMutation.isPending}
+              onClick={() => createCatMutation.mutate(customCatName.trim())}
+              className="px-3 py-1.5 rounded-xl border border-border bg-surface hover:bg-surface-hover text-xs font-medium"
+            >
+              Add Category
+            </button>
+          </div>
+
+          <div>
+            <label htmlFor="exp-desc" className="block text-xs text-muted mb-1">
+              Description *
+            </label>
+            <input
+              id="exp-desc"
+              type="text"
+              required
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Office rent, courier charge, diesel..."
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="exp-amt" className="block text-xs text-muted mb-1">
+                Amount (₹) *
+              </label>
+              <input
+                id="exp-amt"
+                type="text"
+                inputMode="decimal"
+                required
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                placeholder="0.00"
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
             </div>
             <div>
-              <label className="block text-xs text-muted mb-1">Paid To (Optional)</label>
+              <label htmlFor="exp-method" className="block text-xs text-muted mb-1">
+                Payment Method *
+              </label>
+              <select
+                id="exp-method"
+                value={paymentMethod}
+                onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
+                {paymentMethods.map((m) => (
+                  <option key={m} value={m}>
+                    {m.toUpperCase()}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 items-center">
+            <div>
+              <label htmlFor="exp-vendor" className="block text-xs text-muted mb-1">
+                Payee / Vendor Name
+              </label>
               <input
-                placeholder="Vendor or biller name"
+                id="exp-vendor"
+                type="text"
                 value={vendorName}
                 onChange={(e) => setVendorName(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
               />
             </div>
-            <div>
-              <label className="block text-xs text-muted mb-1">Notes (Optional)</label>
+            <label className="flex items-center gap-2 text-sm text-foreground pt-4 cursor-pointer">
               <input
-                placeholder="Bill reference or remarks"
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+                type="checkbox"
+                checked={isPaid}
+                onChange={(e) => setIsPaid(e.target.checked)}
+                className="rounded border-input-border accent-brand"
               />
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowAdd(false)}
-                className="px-4 py-2 rounded-xl border border-border text-sm"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={createMut.isPending}
-                className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium"
-              >
-                {createMut.isPending ? "Saving..." : "Save Expense"}
-              </button>
-            </div>
-          </form>
-        </Modal>
+              Already Paid (Cash Out Now)
+            </label>
+          </div>
 
-      <Modal
-        open={Boolean(confirmReverseId)}
-        onClose={() => setConfirmReverseId(null)}
-        title="Reverse Expense Entry"
-        maxWidthClass="max-w-md"
-      >
-        <div className="space-y-4">
-          <p className="text-xs text-muted">
-            Reversing this expense posts an audit-safe reversal in your accounts and excludes it from operating expenses and P&L.
-          </p>
-          <div className="flex justify-end gap-2">
+          <div className="grid grid-cols-2 gap-3 items-center">
+            <input
+              type="text"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Optional notes"
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
+            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-background text-xs cursor-pointer">
+              <Paperclip className="w-3.5 h-3.5 text-brand" />
+              <span className="truncate">{receiptName || "Attach receipt"}</span>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void handleUploadReceipt(f);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
-              onClick={() => setConfirmReverseId(null)}
+              onClick={() => setOpen(false)}
               className="px-4 py-2 rounded-xl border border-border text-sm"
             >
-              Keep Expense
+              Cancel
             </button>
             <button
-              type="button"
-              disabled={deleteMut.isPending}
-              onClick={() => confirmReverseId && deleteMut.mutate(confirmReverseId)}
-              className="px-4 py-2 rounded-xl bg-rose-600 text-white text-sm font-semibold"
+              type="submit"
+              disabled={createMutation.isPending}
+              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold disabled:opacity-50"
             >
-              {deleteMut.isPending ? "Reversing..." : "Confirm Reverse"}
+              Save Expense
             </button>
           </div>
-        </div>
+        </form>
       </Modal>
+
+      {viewerAttachmentId && (
+        <AttachmentViewer
+          attachmentId={viewerAttachmentId}
+          onClose={() => setViewerAttachmentId(null)}
+        />
+      )}
     </div>
   );
 }

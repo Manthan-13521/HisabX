@@ -1,7 +1,0 @@
-# Error Recovery Guide
-
-- **`BLOCKED_VERIFICATION` / `VALIDATION_ERROR`:** One or more rows have `uncertainFields` or arithmetic discrepancy (`AI_TOTAL_MISMATCH`). Never force approval. Ask the owner to inspect/edit the exact row inside **AquaSync → Approvals → Verify / Edit**.
-- **`PRECONDITION_FAILED` (Stale Customer Balance or Stock Version):** A customer's ledger balance or stock count changed between proposal creation/approval and execution. Do **not** alter preconditions manually. Reject the stale batch, run fresh `customers get` / `products search`, and create a clean new proposal batch.
-- **`EXPIRED` or `CONFLICT` (Revoked / Already Consumed):** Approvals expire in 1 hour and are single-use. If expired or revoked after an edit, request fresh approval in UI. If already consumed (`consumed_at != NULL`), inspect `proposals receipt --id <ID>` to confirm the completed records — never double-submit without checking `idempotencyKey`.
-- **`INSUFFICIENT_STOCK` or Mid-Batch Failure:** `proposals apply` wraps the entire batch in SQLite `BEGIN IMMEDIATE`. If row `N` fails, rows `1..N-1` roll back atomically — zero partial financial mutations remain. Diagnose the failing row, edit or split the batch, obtain fresh approval, and retry.
-- **Correcting a Mistake After Execution:** Never attempt SQL deletion or backup overwrite. Create a `compensating_reversal` proposal citing `originalTransactionId` and a clear reason, plus any replacement entry, and submit for separate owner approval.

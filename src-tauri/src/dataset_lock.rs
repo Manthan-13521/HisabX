@@ -1,4 +1,4 @@
-//! Cross-process guard for the desktop and companion CLI. The lock file is never removed.
+//! Cross-process guard for Hisab desktop. The lock file is never removed.
 use crate::error::{AppError, AppResult};
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
@@ -15,13 +15,13 @@ impl DatasetLock {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(root.join(".aquasync-dataset.lock"))?)
+            .open(root.join(".hisab-dataset.lock"))?)
     }
 
     pub(crate) fn shared(root: &Path) -> AppResult<Self> {
         let file = Self::open(root)?;
         file.try_lock_shared().map_err(|err| {
-            AppError::Conflict(format!("AquaSync data is in use or being restored: {err}"))
+            AppError::Conflict(format!("Hisab data is in use or being restored: {err}"))
         })?;
         Ok(Self { file })
     }
@@ -30,7 +30,7 @@ impl DatasetLock {
         let file = Self::open(root)?;
         file.try_lock().map_err(|err| {
             AppError::Conflict(format!(
-                "Close other AquaSync desktop or CLI sessions before restoring: {err}"
+                "Close other Hisab desktop sessions before restoring: {err}"
             ))
         })?;
         Ok(Self { file })
@@ -42,7 +42,6 @@ impl DatasetLock {
         Ok(lock)
     }
 
-    // Explicitly unlock before reacquiring in another mode, after closed SQLite handles.
     pub(crate) fn release(self) -> AppResult<()> {
         Ok(self.file.unlock()?)
     }

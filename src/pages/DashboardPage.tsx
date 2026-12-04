@@ -1,339 +1,321 @@
+import { useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
 import {
-  TrendingUp,
-  Calendar,
-  Wallet,
-  Award,
-  AlertTriangle,
-  ArrowRight,
-  ShoppingCart,
-  CreditCard,
+  ArrowDownLeft,
+  ArrowUpRight,
+  FileText,
+  IndianRupee,
   Loader2,
-  ShieldCheck,
-  Package,
-  Truck,
+  Plus,
   Receipt,
-  PieChart,
+  TrendingUp,
+  UserPlus,
+  Wallet,
 } from "lucide-react";
 import { formatRupees, ipc } from "../lib/ipc";
+import {
+  friendlyTxTypeLabel,
+  resolveDatePreset,
+  type DatePresetKey,
+} from "../lib/ledgerDisplay";
+import { useAuth } from "../lib/auth";
 
 export function DashboardPage() {
-  const { data, isLoading, error } = useQuery({
-    queryKey: ["dashboard-stats"],
-    queryFn: () => ipc.getDashboardStats(),
+  const navigate = useNavigate();
+  const { profile } = useAuth();
+  const fyStart = profile?.financialYearStartMonth || 4;
+
+  const [preset, setPreset] = useState<DatePresetKey>("this_month");
+  const [customStart, setCustomStart] = useState("");
+  const [customEnd, setCustomEnd] = useState("");
+
+  const effectiveRange = useMemo(() => {
+    if (preset === "custom") {
+      return {
+        startDate: customStart || undefined,
+        endDate: customEnd || undefined,
+      };
+    }
+    const r = resolveDatePreset(preset, fyStart);
+    return {
+      startDate: r.startDate || undefined,
+      endDate: r.endDate || undefined,
+    };
+  }, [preset, customStart, customEnd, fyStart]);
+
+  const { data: stats, isLoading } = useQuery({
+    queryKey: ["dashboard-stats", effectiveRange],
+    queryFn: () => ipc.getDashboardStats(effectiveRange),
   });
-  const pendingQuery = useQuery({
-    queryKey: ["pending-proposals-count"],
-    queryFn: async () => {
-      try {
-        return (await ipc.listProposalBatches({ status: "PENDING_APPROVAL", page: 1, limit: 1 })).total;
-      } catch {
-        return 0;
-      }
-    },
-  });
-  const pendingCount = pendingQuery.data ?? 0;
 
-  if (isLoading) {
-    return (
-      <div className="py-16 flex items-center justify-center gap-2 text-muted">
-        <Loader2 className="w-5 h-5 animate-spin" /> Loading Command Center...
-      </div>
-    );
-  }
-
-  if (error || !data) {
-    return (
-      <div className="p-6 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-400">
-        Failed to load dashboard metrics.
-      </div>
-    );
-  }
-
-  const kpis = [
-    {
-      label: "Today's Gross Sales",
-      value: formatRupees(data.dailySalesPaise),
-      icon: TrendingUp,
-      accent: "text-emerald-400 bg-emerald-500/10",
-    },
-    {
-      label: "Monthly Revenue",
-      value: formatRupees(data.monthlySalesPaise),
-      icon: Calendar,
-      accent: "text-brand bg-brand/10",
-    },
-    {
-      label: "Money to Receive (Receivables)",
-      value: formatRupees(data.totalReceivablesPaise),
-      icon: Wallet,
-      accent: "text-amber-400 bg-amber-500/10",
-    },
-    {
-      label: "Yearly Performance",
-      value: formatRupees(data.yearlySalesPaise),
-      icon: Award,
-      accent: "text-sky-400 bg-sky-500/10",
-    },
+  const presets: { key: DatePresetKey; label: string }[] = [
+    { key: "today", label: "Today" },
+    { key: "yesterday", label: "Yesterday" },
+    { key: "this_week", label: "This Week" },
+    { key: "this_month", label: "This Month" },
+    { key: "this_fy", label: "This FY" },
+    { key: "all", label: "All Time" },
+    { key: "custom", label: "Custom" },
   ];
 
   return (
-    <div className="space-y-6 max-w-7xl mx-auto">
-      <div className="flex items-center justify-between">
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-foreground">Business Command Center</h1>
-          <p className="text-sm text-muted">Real-time IST financial overview & ledger activity</p>
+          <h1 className="text-2xl font-bold text-foreground">Dashboard</h1>
+          <p className="text-sm text-muted">
+            Daily business snapshot across sales, payments, customer balances, expenses and payroll
+          </p>
         </div>
-        <div className="flex flex-wrap gap-2">
-          <Link
-            to="/sales?shortcut=new&type=sent"
-            title="New Sale (F4)"
-            className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
-          >
-            + New Sale
-          </Link>
-          <Link
-            to="/orders"
-            className="px-4 py-2 rounded-xl bg-surface border border-border text-sm font-medium hover:bg-surface-hover"
-          >
-            + Order
-          </Link>
-          <Link
-            to="/manufacturing"
-            className="px-4 py-2 rounded-xl bg-surface border border-border text-sm font-medium hover:bg-surface-hover"
-          >
-            Make Products
-          </Link>
-          <Link
-            to="/purchases?shortcut=new"
-            className="px-4 py-2 rounded-xl bg-surface border border-border text-sm font-medium hover:bg-surface-hover"
-          >
-            + Purchase
-          </Link>
-          <Link
-            to="/expenses?shortcut=new"
-            className="px-4 py-2 rounded-xl bg-surface border border-border text-sm font-medium hover:bg-surface-hover"
-          >
-            + Expense
-          </Link>
-          <Link
-            to="/payments?shortcut=new"
-            title="Record Payment (F5)"
-            className="px-4 py-2 rounded-xl bg-surface border border-border text-sm font-medium hover:bg-surface-hover"
-          >
-            Record Payment
-          </Link>
+
+        {/* Date Filter Bar */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {presets.map((p) => (
+            <button
+              key={p.key}
+              type="button"
+              onClick={() => setPreset(p.key)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
+                preset === p.key
+                  ? "bg-brand text-white border-brand"
+                  : "bg-surface border-border text-muted hover:text-foreground hover:bg-surface-hover"
+              }`}
+            >
+              {p.label}
+            </button>
+          ))}
         </div>
       </div>
 
-      {pendingCount > 0 && (
-        <Link
-          to="/approvals"
-          className="p-4 rounded-2xl bg-brand/10 border border-brand/30 flex items-center justify-between hover:bg-brand/15 transition-colors"
-        >
-          <div className="flex items-center gap-3">
-            <ShieldCheck className="w-5 h-5 text-brand shrink-0" />
-            <div>
-              <div className="font-semibold text-sm text-foreground">
-                {pendingCount} AI Proposal Batch{pendingCount === 1 ? "" : "es"} Waiting for Owner Approval
-              </div>
-              <div className="text-xs text-muted">
-                Review interpreted handwritten/document entries and before/after balances before saving
-              </div>
-            </div>
+      {preset === "custom" && (
+        <div className="flex flex-wrap items-center gap-3 p-3.5 rounded-2xl bg-surface border border-border">
+          <div className="flex items-center gap-2 text-xs">
+            <label htmlFor="dash-from" className="text-muted">
+              From
+            </label>
+            <input
+              id="dash-from"
+              type="date"
+              value={customStart}
+              onChange={(e) => setCustomStart(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg bg-input border border-input-border text-foreground"
+            />
           </div>
-          <span className="text-xs font-medium text-brand flex items-center gap-1">
-            Review Now <ArrowRight className="w-3.5 h-3.5" />
-          </span>
-        </Link>
+          <div className="flex items-center gap-2 text-xs">
+            <label htmlFor="dash-to" className="text-muted">
+              To
+            </label>
+            <input
+              id="dash-to"
+              type="date"
+              value={customEnd}
+              onChange={(e) => setCustomEnd(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg bg-input border border-input-border text-foreground"
+            />
+          </div>
+        </div>
       )}
 
-      {/* 4 KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {kpis.map(({ label, value, icon: Icon, accent }) => (
-          <div key={label} className="p-5 rounded-2xl bg-surface border border-border space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-muted">{label}</span>
-              <div className={`p-2 rounded-xl ${accent}`}>
-                <Icon className="w-4 h-4" />
-              </div>
-            </div>
-            <div className="text-2xl font-bold text-foreground font-mono">{value}</div>
-          </div>
-        ))}
-      </div>
-
-      {/* V1.2 Profit, Stock Value, Payables & Expenses */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="p-4 rounded-2xl bg-surface border border-border space-y-1.5">
-          <div className="flex items-center justify-between text-xs text-muted">
-            <span>Monthly Gross Profit</span>
-            <PieChart className="w-4 h-4 text-emerald-400" />
-          </div>
-          <div className="text-xl font-bold font-mono text-emerald-400">
-            {formatRupees(data.grossProfitPaise ?? 0)}
-          </div>
-          <div className="text-[11px] text-muted">
-            Product Cost (COGS): {formatRupees(data.totalCogsPaise ?? 0)}
-          </div>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface border border-border space-y-1.5">
-          <div className="flex items-center justify-between text-xs text-muted">
-            <span>Stock Value (At Cost)</span>
-            <Package className="w-4 h-4 text-brand" />
-          </div>
-          <div className="text-xl font-bold font-mono text-foreground">
-            {formatRupees(data.totalStockValuePaise ?? 0)}
-          </div>
-          <div className="text-[11px] text-muted">Active valuation basis</div>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface border border-border space-y-1.5">
-          <div className="flex items-center justify-between text-xs text-muted">
-            <span>Money to Pay Suppliers</span>
-            <Truck className="w-4 h-4 text-rose-400" />
-          </div>
-          <div className="text-xl font-bold font-mono text-rose-400">
-            {formatRupees(data.totalSupplierPayablesPaise ?? 0)}
-          </div>
-          <Link to="/suppliers" className="text-[11px] text-brand hover:underline inline-block">
-            View Suppliers →
-          </Link>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface border border-border space-y-1.5">
-          <div className="flex items-center justify-between text-xs text-muted">
-            <span>Monthly Expenses</span>
-            <Receipt className="w-4 h-4 text-amber-400" />
-          </div>
-          <div className="text-xl font-bold font-mono text-amber-400">
-            {formatRupees(data.monthlyExpensesPaise ?? 0)}
-          </div>
-          <Link to="/expenses" className="text-[11px] text-brand hover:underline inline-block">
-            Open Expenses →
-          </Link>
-        </div>
-      </div>
-
-      {(data.uncostedSalesCount ?? 0) > 0 && (
-        <Link
-          to="/stock"
-          className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between text-xs text-amber-300 hover:bg-amber-500/15"
+      {/* Quick Actions */}
+      <div className="flex flex-wrap gap-2.5">
+        <button
+          type="button"
+          onClick={() => navigate("/customers?shortcut=new")}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-surface border border-border hover:border-brand text-sm font-medium text-foreground"
         >
-          <span>
-            {data.uncostedSalesCount} sale(s) lack full item cost data — set product opening costs in Stock for
-            complete profit reporting.
-          </span>
-          <span className="font-medium shrink-0 ml-2">Set Costs →</span>
-        </Link>
+          <UserPlus className="w-4 h-4 text-brand" />
+          Add Customer
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate("/sales?shortcut=new")}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-brand text-white text-sm font-semibold hover:opacity-90"
+        >
+          <Plus className="w-4 h-4" />
+          Add Sale
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate("/payments?shortcut=new")}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-surface border border-border hover:border-brand text-sm font-medium text-foreground"
+        >
+          <IndianRupee className="w-4 h-4 text-emerald-500" />
+          Add Payment
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate("/expenses?shortcut=new")}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-surface border border-border hover:border-brand text-sm font-medium text-foreground"
+        >
+          <Receipt className="w-4 h-4 text-amber-500" />
+          Add Expense
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate("/invoice")}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-surface border border-border hover:border-brand text-sm font-medium text-foreground"
+        >
+          <FileText className="w-4 h-4 text-sky-500" />
+          Generate Invoice
+        </button>
+      </div>
+
+      {/* 9 Required Metrics */}
+      {isLoading || !stats ? (
+        <div className="p-12 flex items-center justify-center gap-2 text-muted text-sm">
+          <Loader2 className="w-4 h-4 animate-spin text-brand" />
+          Calculating figures...
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
+            <div className="flex items-center justify-between text-xs text-muted">
+              <span>Total Sales Sent</span>
+              <TrendingUp className="w-4 h-4 text-brand" />
+            </div>
+            <div className="text-xl font-bold text-foreground tabular-nums">
+              {formatRupees(stats.totalSalesSentPaise)}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
+            <div className="flex items-center justify-between text-xs text-muted">
+              <span>Total Products Received</span>
+              <ArrowDownLeft className="w-4 h-4 text-sky-400" />
+            </div>
+            <div className="text-xl font-bold text-foreground tabular-nums">
+              {formatRupees(stats.totalProductsReceivedPaise)}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
+            <div className="flex items-center justify-between text-xs text-muted">
+              <span>Payments Received</span>
+              <ArrowDownLeft className="w-4 h-4 text-emerald-500" />
+            </div>
+            <div className="text-xl font-bold text-emerald-500 tabular-nums">
+              {formatRupees(stats.paymentsReceivedPaise)}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
+            <div className="flex items-center justify-between text-xs text-muted">
+              <span>Payments Given</span>
+              <ArrowUpRight className="w-4 h-4 text-amber-500" />
+            </div>
+            <div className="text-xl font-bold text-amber-500 tabular-nums">
+              {formatRupees(stats.paymentsGivenPaise)}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
+            <div className="flex items-center justify-between text-xs text-muted">
+              <span>Total Customer Receivables (Live)</span>
+              <Wallet className="w-4 h-4 text-emerald-500" />
+            </div>
+            <div className="text-xl font-bold text-emerald-500 tabular-nums">
+              {formatRupees(stats.totalReceivablesPaise)}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
+            <div className="flex items-center justify-between text-xs text-muted">
+              <span>Total Customer Payables (Live)</span>
+              <Wallet className="w-4 h-4 text-rose-500" />
+            </div>
+            <div className="text-xl font-bold text-rose-500 tabular-nums">
+              {formatRupees(stats.totalPayablesPaise)}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
+            <div className="text-xs text-muted">Business Expenses (Period)</div>
+            <div className="text-xl font-bold text-foreground tabular-nums">
+              {formatRupees(stats.businessExpensesPaise)}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
+            <div className="text-xs text-muted">Payroll Expenses (Period)</div>
+            <div className="text-xl font-bold text-foreground tabular-nums">
+              {formatRupees(stats.payrollExpensesPaise)}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
+            <div className="text-xs text-muted">Net Cash Movement (Period)</div>
+            <div
+              className={`text-xl font-bold tabular-nums ${
+                stats.netCashMovementPaise >= 0 ? "text-emerald-500" : "text-rose-500"
+              }`}
+            >
+              {formatRupees(stats.netCashMovementPaise)}
+            </div>
+          </div>
+        </div>
       )}
 
-      {/* Live Low-Stock Alert */}
-      <div
-        className={`p-4 rounded-2xl border flex items-center justify-between ${
-          data.lowStockAlertCount > 0
-            ? "bg-amber-500/10 border-amber-500/30 text-amber-300"
-            : "bg-emerald-500/10 border-emerald-500/20 text-emerald-400"
-        }`}
-      >
-        <div className="flex items-center gap-3">
-          <AlertTriangle className="w-5 h-5 shrink-0" />
-          <div>
-            <div className="font-semibold text-sm">
-              {data.lowStockAlertCount > 0
-                ? `${data.lowStockAlertCount} inventory item${data.lowStockAlertCount === 1 ? "" : "s"} at or below minimum stock threshold`
-                : "All inventory stock levels are healthy"}
-            </div>
-            <div className="text-xs opacity-80">Live count from SQLite inventory ledger</div>
-          </div>
-        </div>
-        <Link
-          to="/stock"
-          className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-surface text-foreground border border-border text-xs font-medium hover:bg-surface-hover"
-        >
-          Review Stock <ArrowRight className="w-3.5 h-3.5" />
-        </Link>
-      </div>
-
-      {/* Recent Sales & Payments */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="rounded-2xl bg-surface border border-border overflow-hidden">
-          <div className="px-5 py-4 border-b border-border flex items-center justify-between">
-            <div className="flex items-center gap-2 font-semibold text-sm">
-              <ShoppingCart className="w-4 h-4 text-brand" /> Recent Sales
-            </div>
-            <Link to="/sales" className="text-xs text-brand hover:underline">
-              View All Sales →
-            </Link>
-          </div>
-          <div className="divide-y divide-border">
-            {data.recentSales.length === 0 ? (
-              <div className="p-8 text-center text-sm text-muted">No sales recorded yet.</div>
-            ) : (
-              data.recentSales.map((tx) => (
-                <div key={tx.id} className="px-5 py-3 flex items-center justify-between gap-4 hover:bg-surface-hover/50">
-                  <div className="min-w-0">
-                    <Link
-                      to={`/customers/${tx.customerId}`}
-                      className="font-medium text-sm text-foreground hover:text-brand truncate block"
-                    >
-                      {tx.customerName}
-                    </Link>
-                    <div className="text-xs text-muted">
-                      {tx.txDate} • {tx.items.length} item{tx.items.length === 1 ? "" : "s"} ({tx.transactionType})
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <div className="font-semibold text-sm font-mono">{formatRupees(tx.amountPaise)}</div>
-                    <Link to={`/customers/${tx.customerId}`} className="text-[11px] text-brand hover:underline">
-                      View Ledger
-                    </Link>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+      {/* Recent Transactions */}
+      <div className="bg-surface border border-border rounded-2xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-border flex items-center justify-between">
+          <h2 className="font-semibold text-sm text-foreground">Recent Transactions</h2>
+          <button
+            type="button"
+            onClick={() => navigate("/sales")}
+            className="text-xs text-brand hover:underline"
+          >
+            View All Sales →
+          </button>
         </div>
 
-        <div className="rounded-2xl bg-surface border border-border overflow-hidden">
-          <div className="px-5 py-4 border-b border-border flex items-center justify-between">
-            <div className="flex items-center gap-2 font-semibold text-sm">
-              <CreditCard className="w-4 h-4 text-emerald-400" /> Recent Payments
-            </div>
-            <Link to="/payments" className="text-xs text-brand hover:underline">
-              View Cashflow →
-            </Link>
-          </div>
-          <div className="divide-y divide-border">
-            {data.recentPayments.length === 0 ? (
-              <div className="p-8 text-center text-sm text-muted">No payments recorded yet.</div>
-            ) : (
-              data.recentPayments.map((tx) => {
-                const amt = tx.category === "SALE" ? tx.paidAmountPaise : tx.amountPaise;
-                const isReceipt =
-                  (tx.category === "PAYMENT" && tx.transactionType === "received") ||
-                  (tx.category === "SALE" && tx.transactionType === "sent");
-                return (
-                  <div key={tx.id} className="px-5 py-3 flex items-center justify-between gap-4 hover:bg-surface-hover/50">
-                    <div className="min-w-0">
-                      <Link
-                        to={`/customers/${tx.customerId}`}
-                        className="font-medium text-sm text-foreground hover:text-brand truncate block"
-                      >
-                        {tx.customerName}
-                      </Link>
-                      <div className="text-xs text-muted">
-                        {tx.txDate} • {tx.paymentMethod?.toUpperCase() || "SALE SPLIT"}
-                      </div>
-                    </div>
-                    <div className={`font-semibold text-sm font-mono ${isReceipt ? "text-emerald-400" : "text-rose-400"}`}>
-                      {isReceipt ? "+" : "-"}
-                      {formatRupees(amt)}
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
+        <div tabIndex={0} role="region" aria-label="Recent transactions" className="table-wrapper">
+          <table className="w-full text-sm text-left">
+            <thead className="bg-surface-hover/80 text-xs text-muted uppercase">
+              <tr>
+                <th className="px-4 py-3 font-semibold">Date</th>
+                <th className="px-4 py-3 font-semibold">Customer</th>
+                <th className="px-4 py-3 font-semibold">Type</th>
+                <th className="px-4 py-3 font-semibold">Particulars / Product</th>
+                <th className="px-4 py-3 font-semibold text-right">Amount</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border-subtle">
+              {(stats?.recentTransactions ?? []).length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-sm text-muted">
+                    No transactions recorded yet for the selected period.
+                  </td>
+                </tr>
+              ) : (
+                stats?.recentTransactions.map((tx) => (
+                  <tr
+                    key={tx.id}
+                    onClick={() => navigate(`/customers/${tx.customerId}`)}
+                    className="hover:bg-surface-hover/60 cursor-pointer"
+                  >
+                    <td className="px-4 py-2.5 text-muted whitespace-nowrap">{tx.txDate}</td>
+                    <td className="px-4 py-2.5 font-medium text-foreground">{tx.customerName}</td>
+                    <td className="px-4 py-2.5 text-xs">
+                      <span className="px-2 py-0.5 rounded-full bg-background border border-border text-foreground">
+                        {friendlyTxTypeLabel(tx)}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 text-muted truncate max-w-xs">
+                      {tx.items.length > 0
+                        ? tx.items.map((i) => i.name).join(", ")
+                        : tx.paymentMethod
+                        ? tx.paymentMethod.toUpperCase()
+                        : tx.notes || "—"}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-semibold tabular-nums text-foreground">
+                      {formatRupees(tx.amountPaise)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
         </div>
       </div>
     </div>

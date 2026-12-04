@@ -91,7 +91,7 @@ impl PdfDoc {
         pdf.catalog(catalog_id).pages(page_tree_id);
         pdf.document_info(info_id)
             .title(TextStr(&self.title))
-            .creator(TextStr("AquaSync Business Desktop"));
+            .creator(TextStr("Hisab Desktop"));
 
         pdf.type1_font(font_reg_id)
             .base_font(Name(b"Helvetica"))

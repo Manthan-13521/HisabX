@@ -1,0 +1,196 @@
+%PDF-1.7
+%€€€€
+
+1 0 obj
+<<
+  /Type /Catalog
+  /Pages 2 0 R
+>>
+endobj
+
+3 0 obj
+<<
+  /Title (Hisab Customers Report)
+  /Creator (Hisab Desktop)
+>>
+endobj
+
+4 0 obj
+<<
+  /Type /Font
+  /Subtype /Type1
+  /BaseFont /Helvetica
+  /Encoding /WinAnsiEncoding
+>>
+endobj
+
+5 0 obj
+<<
+  /Type /Font
+  /Subtype /Type1
+  /BaseFont /Helvetica-Bold
+  /Encoding /WinAnsiEncoding
+>>
+endobj
+
+6 0 obj
+<<
+  /Type /Page
+  /Parent 2 0 R
+  /MediaBox [0 0 595.27563 841.8898]
+  /Contents 7 0 R
+  /Resources <<
+    /Font <<
+      /F1 4 0 R
+      /F2 5 0 R
+    >>
+  >>
+>>
+endobj
+
+7 0 obj
+<<
+  /Length 1270
+>>
+stream
+BT
+/F2 15 Tf
+39.68504 793.7008 Td
+(Sharma Electricals & Hardware) Tj
+ET
+BT
+/F2 11 Tf
+39.68504 771.0236 Td
+(Customers Directory & Balance Summary) Tj
+ET
+q
+0.2 0.2 0.2 RG
+1 w
+34.015747 756.8504 m
+561.2599 756.8504 l
+S
+Q
+BT
+/F2 8.5 Tf
+39.68504 737.0079 Td
+(Customer) Tj
+ET
+BT
+/F2 8.5 Tf
+192.7559 737.0079 Td
+(Phone) Tj
+ET
+BT
+/F2 8.5 Tf
+283.46457 737.0079 Td
+(Billed) Tj
+ET
+BT
+/F2 8.5 Tf
+379.84253 737.0079 Td
+(Settled) Tj
+ET
+BT
+/F2 8.5 Tf
+476.2205 737.0079 Td
+(Net Balance) Tj
+ET
+q
+0.2 0.2 0.2 RG
+1 w
+34.015747 731.3386 m
+561.2599 731.3386 l
+S
+Q
+BT
+/F1 8 Tf
+39.68504 717.16534 Td
+(Kaveri Packaging Works) Tj
+ET
+BT
+/F1 8 Tf
+192.7559 717.16534 Td
+(99001 44556) Tj
+ET
+BT
+/F1 8 Tf
+283.46457 717.16534 Td
+(Rs. 0.00) Tj
+ET
+BT
+/F1 8 Tf
+379.84253 717.16534 Td
+(Rs. 0.00) Tj
+ET
+BT
+/F2 8 Tf
+476.2205 717.16534 Td
+(Rs. 850.00 (Pay)) Tj
+ET
+BT
+/F1 8 Tf
+39.68504 701.5748 Td
+(Rajeshwari Electricals) Tj
+ET
+BT
+/F1 8 Tf
+192.7559 701.5748 Td
+(98800 11223) Tj
+ET
+BT
+/F1 8 Tf
+283.46457 701.5748 Td
+(Rs. 9,500.00) Tj
+ET
+BT
+/F1 8 Tf
+379.84253 701.5748 Td
+(Rs. 5,000.00) Tj
+ET
+BT
+/F2 8 Tf
+476.2205 701.5748 Td
+(Rs. 7,000.00 (Recv)) Tj
+ET
+q
+0.2 0.2 0.2 RG
+1 w
+34.015747 685.98425 m
+561.2599 685.98425 l
+S
+Q
+BT
+/F2 9 Tf
+39.68504 668.9764 Td
+(Total Customers: 2  |  Net Balance: Rs. 6,150.00) Tj
+ET
+endstream
+endobj
+
+2 0 obj
+<<
+  /Type /Pages
+  /Kids [6 0 R]
+  /Count 1
+>>
+endobj
+
+xref
+0 8
+0000000000 65535 f
+0000000016 00000 n
+0000001875 00000 n
+0000000070 00000 n
+0000000153 00000 n
+0000000259 00000 n
+0000000370 00000 n
+0000000550 00000 n
+trailer
+<<
+  /Size 8
+  /Root 1 0 R
+  /Info 3 0 R
+>>
+startxref
+1939
+%%EOF

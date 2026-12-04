@@ -1,24 +1,17 @@
 pub mod accounting;
 pub mod analytics;
 pub mod business;
-pub mod cost_analysis;
-pub mod costing;
 pub mod customer_export;
 pub mod customers;
 pub mod engine;
 pub mod expenses;
 pub mod exports;
 pub mod health;
-pub mod inventory;
 pub mod labour;
 pub mod ledger;
-pub mod manufacturing;
-pub mod orders;
 pub mod pdf;
-pub mod planning;
-pub mod pricing;
+pub mod product_catalog;
 pub mod report_exports;
-pub mod stock_verify;
 
 use crate::error::{AppError, AppResult};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};

@@ -1,10 +1,8 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
-import { AlertTriangle, FileText, Plus, Trash2, Printer, Download, Eye, Edit3 } from "lucide-react";
+import { Download, FileText, Link2, Plus, Printer, Trash2 } from "lucide-react";
 import toast from "react-hot-toast";
-import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
-import { useAuth } from "../lib/auth";
 import {
   calcLineAmountPaise,
   calcTaxPaise,
@@ -16,850 +14,686 @@ import {
   parseQtyMilli,
   rupeesToPaise,
   todayIST,
+  type CustomerRecord,
+  type ProductCatalogItem,
 } from "../lib/ipc";
+import { useAuth } from "../lib/auth";
+import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
+import { ProductSearchSelect } from "../components/ProductSearchSelect";
 
-interface DraftLine {
+interface InvLineDraft {
+  key: string;
+  productId?: string | null;
   desc: string;
+  unit: string;
   hsn: string;
   qty: string;
   rate: string;
 }
 
+function emptyInvLine(): InvLineDraft {
+  return {
+    key: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    productId: null,
+    desc: "",
+    unit: "Pcs",
+    hsn: "",
+    qty: "1",
+    rate: "",
+  };
+}
+
 export function InvoicePage() {
-  const { profile } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
+  const { profile } = useAuth();
 
-  const [showPreview, setShowPreview] = useState(false);
-
-  const [linkedSaleId, setLinkedSaleId] = useState("");
-  const [invNumTouched, setInvNumTouched] = useState(false);
-  const [invoiceNumber, setInvoiceNumber] = useState(`INV-${Date.now().toString().slice(-6)}`);
+  const [linkedSaleId, setLinkedSaleId] = useState<string | null>(null);
+  const [invoiceNumber, setInvoiceNumber] = useState("");
   const [invoiceDate, setInvoiceDate] = useState(todayIST());
-  const [dcNumber, setDcNumber] = useState("");
-  const [orderNumber, setOrderNumber] = useState("");
-  const [vehicleNumber, setVehicleNumber] = useState("");
-  const [waybillNumber, setWaybillNumber] = useState("");
-  const [bdesc, setBdesc] = useState("");
+  const [isGstInvoice, setIsGstInvoice] = useState(true);
+  const [gstMode, setGstMode] = useState<"intra" | "inter">("intra");
 
-  const [customerId, setCustomerId] = useState("");
-  const [customerName, setCustomerName] = useState("");
-  const [customerBusinessName, setCustomerBusinessName] = useState("");
-  const [customerAddr1, setCustomerAddr1] = useState("");
-  const [customerAddr2, setCustomerAddr2] = useState("");
-  const [customerGst, setCustomerGst] = useState("");
+  const [customerId, setCustomerId] = useState<string>("");
+  const [custName, setCustName] = useState("");
+  const [custBiz, setCustBiz] = useState("");
+  const [custAddr1, setCustAddr1] = useState("");
+  const [custAddr2, setCustAddr2] = useState("");
+  const [custGst, setCustGst] = useState("");
 
   const [cgstPct, setCgstPct] = useState("9");
   const [sgstPct, setSgstPct] = useState("9");
-  const [igstPct, setIgstPct] = useState("0");
+  const [igstPct, setIgstPct] = useState("18");
+  const [discount, setDiscount] = useState("");
+  const [transport, setTransport] = useState("");
+  const [notes, setNotes] = useState("");
+  const [terms, setTerms] = useState("");
+  const [lines, setLines] = useState<InvLineDraft[]>([emptyInvLine()]);
 
-  const [bankName, setBankName] = useState("");
-  const [bankBranch, setBankBranch] = useState("");
-  const [bankAccount, setBankAccount] = useState("");
-  const [bankIfsc, setBankIfsc] = useState("");
-
-  const [products, setProducts] = useState<DraftLine[]>([{ desc: "", hsn: "", qty: "1", rate: "" }]);
-
-  const nextNumQuery = useQuery({
-    queryKey: ["next-invoice-number"],
+  const { data: nextNum } = useQuery({
+    queryKey: ["next-invoice-num"],
     queryFn: () => ipc.getNextInvoiceNumber(),
   });
 
-  const salesQuery = useQuery({
-    queryKey: ["invoice-sales-link-list"],
-    queryFn: () => ipc.listTransactions({ category: "SALE", page: 1, limit: 100 }),
+  const { data: history = [] } = useQuery({
+    queryKey: ["invoices-history"],
+    queryFn: () => ipc.listInvoices(50),
+  });
+
+  const { data: salesData } = useQuery({
+    queryKey: ["linkable-sales"],
+    queryFn: () => ipc.listSalesRegister({ transactionType: "sent", includeReversed: false, page: 1, limit: 50 }),
   });
 
   useEffect(() => {
-    if (!invNumTouched && nextNumQuery.data) {
-      setInvoiceNumber(nextNumQuery.data);
+    if (nextNum && !invoiceNumber) {
+      setInvoiceNumber(nextNum);
     }
-  }, [invNumTouched, nextNumQuery.data]);
-
-  const isNonTaxGst =
-    profile?.gstRegistrationType === "UNREGISTERED" || profile?.gstRegistrationType === "COMPOSITION";
-  const isGstPending = !profile?.gstRegistrationType || profile.gstRegistrationType === "PENDING_CONFIRMATION";
+  }, [nextNum, invoiceNumber]);
 
   useEffect(() => {
-    if (!profile) return;
-    setBdesc((prev) => prev || profile.invoiceDescription);
-    if (profile.gstRegistrationType === "UNREGISTERED" || profile.gstRegistrationType === "COMPOSITION") {
-      setCgstPct("0");
-      setSgstPct("0");
-      setIgstPct("0");
-    } else if (profile.igstBps > 0 && profile.cgstBps === 0 && profile.sgstBps === 0) {
-      setCgstPct("0");
-      setSgstPct("0");
-      setIgstPct((profile.igstBps / 100).toString());
-    } else {
-      setCgstPct((profile.cgstBps / 100).toString());
-      setSgstPct((profile.sgstBps / 100).toString());
-      setIgstPct("0");
+    if (profile && !terms && profile.invoiceTerms) {
+      setTerms(profile.invoiceTerms);
     }
-    setBankName((prev) => prev || profile.bankName);
-    setBankBranch((prev) => prev || profile.bankBranch);
-    setBankAccount((prev) => prev || profile.bankAccount);
-    setBankIfsc((prev) => prev || profile.bankIfsc);
-  }, [profile]);
+  }, [profile, terms]);
 
-  const vehiclesQuery = useQuery({
-    queryKey: ["vehicles"],
-    queryFn: () => ipc.listVehicles(),
-  });
+  // Preload from URL ?saleTxId=...
+  const paramSaleId = searchParams.get("saleTxId");
+  useEffect(() => {
+    if (!paramSaleId || !salesData?.data) return;
+    const tx = salesData.data.find((s) => s.id === paramSaleId);
+    if (tx) {
+      void loadFromSale(tx.id);
+      setSearchParams({}, { replace: true });
+    }
+  }, [paramSaleId, salesData?.data]);
 
-  const recentInvoicesQuery = useQuery({
-    queryKey: ["invoices-list"],
-    queryFn: () => ipc.listInvoices(10),
-  });
-
-  const handleLinkSaleSelect = async (txId: string) => {
-    setLinkedSaleId(txId);
-    if (!txId) return;
-    const tx = (salesQuery.data?.data ?? []).find((t) => t.id === txId);
+  async function loadFromSale(saleId: string) {
+    const tx = salesData?.data.find((s) => s.id === saleId);
     if (!tx) return;
-    setCustomerId(tx.customerId);
-    setCustomerName(tx.customerName);
+    setLinkedSaleId(tx.id);
     setInvoiceDate(tx.txDate);
-    if (tx.items.length > 0) {
-      setProducts(
-        tx.items.map((it) => ({
-          desc: it.name,
-          hsn: "",
-          qty: (it.qtyMilli / 1000).toString(),
-          rate: (it.pricePaise / 100).toFixed(2),
-        })),
-      );
-    }
+    setCustomerId(tx.customerId);
     try {
-      const detail = await ipc.getCustomerDetail(tx.customerId);
-      const c = detail.customer;
-      setCustomerName(c.name);
-      setCustomerBusinessName(c.businessName);
-      setCustomerGst(c.gstNumber);
-      const lines = c.address.split(/\n|,/);
-      setCustomerAddr1(lines[0]?.trim() || "");
-      setCustomerAddr2(lines.slice(1).join(", ").trim());
+      const cd = await ipc.getCustomerDetail(tx.customerId);
+      setCustName(cd.customer.name);
+      setCustBiz(cd.customer.businessName);
+      setCustAddr1(cd.customer.address);
+      setCustAddr2(cd.customer.phone);
+      setCustGst(cd.customer.gstNumber);
     } catch {
-      // Keep basic tx fields if customer lookup fails
+      setCustName(tx.customerName);
     }
+    setDiscount(tx.discountPaise > 0 ? (tx.discountPaise / 100).toFixed(2) : "");
+    setTransport(tx.transportationCostPaise > 0 ? (tx.transportationCostPaise / 100).toFixed(2) : "");
+    setNotes(tx.notes);
+    setLines(
+      tx.items.map((it, idx) => ({
+        key: `${tx.id}-${idx}`,
+        productId: it.productId,
+        desc: it.name,
+        unit: it.unit || "Pcs",
+        hsn: it.hsnCode || "",
+        qty: (it.qtyMilli / 1000).toFixed(3).replace(/\.?0+$/, ""),
+        rate: (it.pricePaise / 100).toFixed(2).replace(/\.00$/, ""),
+      }))
+    );
+    toast.success("Loaded sale transaction details for linked invoice");
+  }
+
+  const handleSelectCustomer = (c: CustomerRecord | null) => {
+    if (!c) {
+      setCustomerId("");
+      return;
+    }
+    setCustomerId(c.id);
+    setCustName(c.name);
+    setCustBiz(c.businessName);
+    setCustAddr1(c.address);
+    setCustAddr2(c.phone);
+    setCustGst(c.gstNumber);
   };
 
-  const subtotalPaise = products.reduce(
-    (sum, p) => sum + calcLineAmountPaise(parseQtyMilli(p.qty), rupeesToPaise(p.rate)),
-    0,
-  );
-  const cgstBps = Math.round((parseFloat(cgstPct) || 0) * 100);
-  const sgstBps = Math.round((parseFloat(sgstPct) || 0) * 100);
-  const igstBps = Math.round((parseFloat(igstPct) || 0) * 100);
-  const cgstPaise = calcTaxPaise(subtotalPaise, cgstBps);
-  const sgstPaise = calcTaxPaise(subtotalPaise, sgstBps);
-  const igstPaise = calcTaxPaise(subtotalPaise, igstBps);
-  const grandTotalPaise = subtotalPaise + cgstPaise + sgstPaise + igstPaise;
+  const totals = useMemo(() => {
+    let subtotal = 0;
+    for (const l of lines) {
+      subtotal += calcLineAmountPaise(parseQtyMilli(l.qty), rupeesToPaise(l.rate));
+    }
+    const discP = discount.trim() ? rupeesToPaise(discount) : 0;
+    const transP = transport.trim() ? rupeesToPaise(transport) : 0;
+    const taxable = Math.max(0, subtotal - discP + transP);
+    const cgstBps = isGstInvoice && gstMode === "intra" ? Math.round((Number(cgstPct) || 0) * 100) : 0;
+    const sgstBps = isGstInvoice && gstMode === "intra" ? Math.round((Number(sgstPct) || 0) * 100) : 0;
+    const igstBps = isGstInvoice && gstMode === "inter" ? Math.round((Number(igstPct) || 0) * 100) : 0;
 
-  const generateMut = useMutation({
+    const cgstP = calcTaxPaise(taxable, cgstBps);
+    const sgstP = calcTaxPaise(taxable, sgstBps);
+    const igstP = calcTaxPaise(taxable, igstBps);
+    const grandTotal = taxable + cgstP + sgstP + igstP;
+    return {
+      subtotal,
+      discP,
+      transP,
+      taxable,
+      cgstBps,
+      sgstBps,
+      igstBps,
+      cgstP,
+      sgstP,
+      igstP,
+      grandTotal,
+    };
+  }, [lines, discount, transport, isGstInvoice, gstMode, cgstPct, sgstPct, igstPct]);
+
+  const genMut = useMutation({
     mutationFn: async () => {
       if (linkedSaleId) {
-        const [exportRes] = await ipc.generateLinkedInvoicePdf({
+        return ipc.generateLinkedInvoicePdf({
           invoiceNumber: invoiceNumber.trim() || undefined,
           saleTransactionId: linkedSaleId,
-          dcNumber,
-          orderNumber,
-          vehicleNumber,
-          waybillNumber,
-          cgstBps,
-          sgstBps,
-          igstBps,
+          isGstInvoice,
+          cgstBps: totals.cgstBps,
+          sgstBps: totals.sgstBps,
+          igstBps: totals.igstBps,
+          notes: notes.trim() || undefined,
+          terms: terms.trim() || undefined,
         });
-        return exportRes;
       }
-      const [exportRes] = await ipc.generateInvoicePdf({
-        invoiceNumber,
+      return ipc.generateInvoicePdf({
+        invoiceNumber: invoiceNumber.trim(),
         invoiceDate,
-        dcNumber,
-        orderNumber,
-        vehicleNumber,
-        waybillNumber,
-        customerId: customerId || undefined,
-        customerName,
-        customerBusinessName,
-        customerAddr1,
-        customerAddr2,
-        customerGst,
-        bdesc,
-        cgstBps,
-        sgstBps,
-        igstBps,
-        bankName,
-        bankBranch,
-        bankAccount,
-        bankIfsc,
-        products: products.map((p) => ({
-          desc: p.desc,
-          hsn: p.hsn,
-          qtyMilli: parseQtyMilli(p.qty),
-          ratePaise: rupeesToPaise(p.rate),
+        isGstInvoice,
+        customerId: customerId || null,
+        customerName: custName.trim(),
+        customerBusinessName: custBiz.trim(),
+        customerAddr1: custAddr1.trim(),
+        customerAddr2: custAddr2.trim(),
+        customerGst: custGst.trim(),
+        bdesc: profile?.invoiceDescription || "",
+        cgstBps: totals.cgstBps,
+        sgstBps: totals.sgstBps,
+        igstBps: totals.igstBps,
+        discountPaise: totals.discP,
+        transportationCostPaise: totals.transP,
+        notes: notes.trim() || undefined,
+        terms: terms.trim() || undefined,
+        bankName: profile?.bankName || "",
+        bankBranch: profile?.bankBranch || "",
+        bankAccount: profile?.bankAccount || "",
+        bankIfsc: profile?.bankIfsc || "",
+        products: lines.map((l) => ({
+          productId: l.productId,
+          desc: l.desc.trim(),
+          unit: l.unit.trim() || "Pcs",
+          hsn: l.hsn.trim(),
+          qtyMilli: parseQtyMilli(l.qty),
+          ratePaise: rupeesToPaise(l.rate),
         })),
       });
-      return exportRes;
     },
-    onSuccess: (exportRes) => {
+    onSuccess: ([exportRes, inv]) => {
       downloadExportResult(exportRes);
-      toast.success(
-        linkedSaleId
-          ? `Linked Tax Invoice saved (${exportRes.filename})`
-          : `Generated & saved ${exportRes.filename}`,
-      );
-      setInvNumTouched(false);
-      void qc.invalidateQueries({ queryKey: ["invoices-list"] });
-      void qc.invalidateQueries({ queryKey: ["next-invoice-number"] });
-      void qc.invalidateQueries({ queryKey: ["sales-list"] });
+      toast.success(`Generated Invoice ${inv.invoiceNumber}`);
+      setLinkedSaleId(null);
+      setInvoiceNumber("");
+      void qc.invalidateQueries({ queryKey: ["next-invoice-num"] });
+      void qc.invalidateQueries({ queryKey: ["invoices-history"] });
+      void qc.invalidateQueries({ queryKey: ["linkable-sales"] });
     },
-    onError: (e) => toast.error(parseIpcError(e)),
+    onError: (err) => toast.error(parseIpcError(err)),
   });
 
-  const monogram = (profile?.name || "AQ")
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((w) => w[0]?.toUpperCase() || "")
-    .join("");
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!custName.trim()) {
+      toast.error("Customer name is required");
+      return;
+    }
+    if (lines.some((l) => !l.desc.trim() || parseQtyMilli(l.qty) <= 0)) {
+      toast.error("All invoice lines need a description and positive quantity");
+      return;
+    }
+    genMut.mutate();
+  };
+
+  const linkableSales = (salesData?.data ?? []).filter((s) => !s.linkedInvoiceNumber);
 
   return (
-    <div className="space-y-6 max-w-7xl mx-auto">
-      <div className="no-print flex flex-wrap items-center justify-between gap-4">
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 no-print">
         <div>
-          <h1 className="text-2xl font-bold flex items-center gap-2">
-            <FileText className="w-6 h-6 text-brand" /> GST Tax Invoice Generator
-          </h1>
-          <p className="text-sm text-muted">Offline A4 Tax Invoice preview, printing & PDF export</p>
+          <h1 className="text-2xl font-bold text-foreground">Invoices</h1>
+          <p className="text-sm text-muted">
+            Generate GST or Non-GST PDF invoices standalone or linked directly from a Sale without duplicating balances
+          </p>
         </div>
-        <div className="flex gap-2">
+
+        <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setShowPreview((p) => !p)}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand/15 text-brand border border-brand/30 hover:bg-brand/25 text-sm font-medium"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border bg-surface hover:bg-surface-hover text-sm"
           >
-            {showPreview ? (
-              <>
-                <Edit3 className="w-4 h-4" /> Edit Details
-              </>
-            ) : (
-              <>
-                <Eye className="w-4 h-4" /> Preview A4 Invoice
-              </>
-            )}
+            <Printer className="w-4 h-4" /> Print Preview
           </button>
-          {showPreview && (
-            <>
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-sm"
-              >
-                <Printer className="w-4 h-4" /> Print A4
-              </button>
-              <button
-                type="button"
-                disabled={generateMut.isPending}
-                onClick={() => generateMut.mutate()}
-                className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
-              >
-                <Download className="w-4 h-4" />
-                {generateMut.isPending ? "Saving PDF..." : "Save & Download PDF"}
-              </button>
-            </>
-          )}
         </div>
       </div>
 
-      {showPreview ? (
-        <div className="flex justify-center pb-10">
-          <div
-            id="a4-invoice"
-            className="w-[210mm] min-h-[297mm] bg-white text-slate-900 p-[14mm] shadow-2xl flex flex-col justify-between box-border text-xs"
-          >
-            <div className="space-y-6">
-              {/* Header */}
-              <div className="flex justify-between items-start border-b-2 border-slate-900 pb-5">
-                <div className="flex items-start gap-4">
-                  <div className="w-16 h-16 rounded-2xl bg-slate-900 text-white flex items-center justify-center text-2xl font-extrabold shrink-0">
-                    {monogram}
-                  </div>
-                  <div className="space-y-1">
-                    <h2 className="text-2xl font-extrabold uppercase tracking-tight text-slate-900">
-                      {profile?.name || "AQUASYNC BUSINESS"}
-                    </h2>
-                    {bdesc && <p className="text-slate-600 font-medium">{bdesc}</p>}
-                    <p className="text-slate-600">{profile?.address || "Address not set"}</p>
-                    <p className="text-slate-600">
-                      Ph: {profile?.phone || "N/A"} {profile?.gstNumber ? `• GSTIN: ${profile.gstNumber}` : ""}
-                    </p>
-                  </div>
-                </div>
-                <div className="text-right space-y-1">
-                  <div className="text-2xl font-extrabold tracking-wide text-slate-900">TAX INVOICE</div>
-                  <div><span className="font-semibold">Invoice No:</span> {invoiceNumber}</div>
-                  <div><span className="font-semibold">Date:</span> {invoiceDate}</div>
-                  {dcNumber && <div><span className="font-semibold">DC No:</span> {dcNumber}</div>}
-                  {orderNumber && <div><span className="font-semibold">Order No:</span> {orderNumber}</div>}
-                  {vehicleNumber && <div><span className="font-semibold">Vehicle:</span> {vehicleNumber}</div>}
-                  {waybillNumber && <div><span className="font-semibold">Way Bill:</span> {waybillNumber}</div>}
-                </div>
-              </div>
-
-              {/* Bill To */}
-              <div>
-                <div className="inline-block px-3 py-1 rounded-full bg-indigo-100 text-slate-900 font-bold text-[11px] uppercase mb-2">
-                  Billed To
-                </div>
-                <div className="text-base font-bold text-slate-900">
-                  {customerBusinessName || customerName || "Customer Name"}{" "}
-                  {customerBusinessName && customerName ? `(${customerName})` : ""}
-                </div>
-                <div className="text-slate-600">
-                  {customerAddr1}
-                  {customerAddr2 ? `, ${customerAddr2}` : ""}
-                </div>
-                {customerGst && (
-                  <div className="text-slate-700 mt-0.5">
-                    GSTIN: <span className="font-bold">{customerGst}</span>
-                  </div>
-                )}
-              </div>
-
-              {/* Items Table */}
-              <table className="w-full border-collapse border border-slate-300">
-                <thead>
-                  <tr className="bg-slate-900 text-white text-[10px] uppercase">
-                    <th className="p-2.5 text-center border border-slate-700 w-10">#</th>
-                    <th className="p-2.5 text-left border border-slate-700">Description of Goods / Services</th>
-                    <th className="p-2.5 text-center border border-slate-700 w-20">HSN</th>
-                    <th className="p-2.5 text-right border border-slate-700 w-20">Qty</th>
-                    <th className="p-2.5 text-right border border-slate-700 w-28">Unit Rate</th>
-                    <th className="p-2.5 text-right border border-slate-700 w-28">Amount</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {products.map((p, i) => {
-                    const lineAmt = calcLineAmountPaise(parseQtyMilli(p.qty), rupeesToPaise(p.rate));
-                    return (
-                      <tr key={i} className="border-b border-slate-200">
-                        <td className="p-2.5 text-center border-r border-slate-200">{i + 1}</td>
-                        <td className="p-2.5 font-medium border-r border-slate-200">{p.desc}</td>
-                        <td className="p-2.5 text-center border-r border-slate-200">{p.hsn}</td>
-                        <td className="p-2.5 text-right font-mono border-r border-slate-200">{p.qty}</td>
-                        <td className="p-2.5 text-right font-mono border-r border-slate-200">
-                          {formatRupees(rupeesToPaise(p.rate))}
-                        </td>
-                        <td className="p-2.5 text-right font-mono font-semibold">
-                          {formatRupees(lineAmt)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {Array.from({ length: Math.max(0, 5 - products.length) }).map((_, i) => (
-                    <tr key={`pad-${i}`} className="border-b border-slate-200 h-8">
-                      <td className="border-r border-slate-200" />
-                      <td className="border-r border-slate-200" />
-                      <td className="border-r border-slate-200" />
-                      <td className="border-r border-slate-200" />
-                      <td className="border-r border-slate-200" />
-                      <td />
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-
-              {/* Words & Totals */}
-              <div className="grid grid-cols-12 gap-6 items-start">
-                <div className="col-span-7 border border-slate-300 rounded-xl p-4">
-                  <div className="text-[10px] font-bold uppercase text-slate-500 mb-1">Amount in Words</div>
-                  <div className="font-semibold text-slate-800">{numberToWordsIndian(grandTotalPaise)}</div>
-                </div>
-                <div className="col-span-5 space-y-1.5">
-                  <div className="flex justify-between px-2">
-                    <span>Subtotal</span>
-                    <span className="font-mono font-semibold">{formatRupees(subtotalPaise)}</span>
-                  </div>
-                  {cgstPaise > 0 && (
-                    <div className="flex justify-between px-2">
-                      <span>CGST @{cgstPct}%</span>
-                      <span className="font-mono">{formatRupees(cgstPaise)}</span>
-                    </div>
-                  )}
-                  {sgstPaise > 0 && (
-                    <div className="flex justify-between px-2">
-                      <span>SGST @{sgstPct}%</span>
-                      <span className="font-mono">{formatRupees(sgstPaise)}</span>
-                    </div>
-                  )}
-                  {igstPaise > 0 && (
-                    <div className="flex justify-between px-2">
-                      <span>IGST @{igstPct}%</span>
-                      <span className="font-mono">{formatRupees(igstPaise)}</span>
-                    </div>
-                  )}
-                  <div className="flex justify-between bg-slate-900 text-white px-3 py-2.5 rounded-lg font-bold text-sm">
-                    <span>TOTAL AMOUNT</span>
-                    <span className="font-mono">{formatRupees(grandTotalPaise)}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Bank Details & Signatory Footer */}
-            <div className="space-y-4 pt-6 border-t border-slate-200">
-              <div className="bg-slate-100 rounded-xl p-4 flex justify-between items-center">
-                <div className="space-y-0.5">
-                  <div className="font-bold text-[10px] uppercase text-slate-500">Bank Details</div>
-                  <div>
-                    <span className="font-semibold">Bank:</span> {bankName || "N/A"}{" "}
-                    {bankBranch ? `(${bankBranch})` : ""}
-                  </div>
-                  <div>
-                    <span className="font-semibold">A/C No:</span> {bankAccount || "N/A"} •{" "}
-                    <span className="font-semibold">IFSC:</span> {bankIfsc || "N/A"}
-                  </div>
-                </div>
-                <div className="text-right">
-                  <div className="font-semibold text-slate-700 mb-6">For {profile?.name || "AquaSync Business"}</div>
-                  <div className="text-slate-500 border-t border-slate-400 pt-1">Authorised Signatory</div>
-                </div>
-              </div>
-            </div>
+      {/* Link Existing Sale Banner */}
+      {linkableSales.length > 0 && (
+        <div className="p-3.5 rounded-2xl bg-surface border border-border flex flex-wrap items-center justify-between gap-3 no-print">
+          <div className="flex items-center gap-2 text-xs text-muted">
+            <Link2 className="w-4 h-4 text-brand" />
+            <span>Generate invoice from an existing Sale (no balance duplication):</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <select
+              aria-label="Link existing sale transaction"
+              value={linkedSaleId || ""}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v) void loadFromSale(v);
+                else setLinkedSaleId(null);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
+            >
+              <option value="">Standalone Invoice (Not linked to a sale)</option>
+              {linkableSales.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.txDate} — {s.customerName} ({formatRupees(s.amountPaise)})
+                </option>
+              ))}
+            </select>
           </div>
         </div>
-      ) : (
-        <form
-          onSubmit={(e: FormEvent) => {
-            e.preventDefault();
-            generateMut.mutate();
-          }}
-          className="grid grid-cols-1 lg:grid-cols-3 gap-6"
-        >
-          {/* Left Form */}
-          <div className="lg:col-span-2 space-y-5">
-            <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
-              <div className="flex justify-between items-start">
-                <div>
-                  <div className="font-bold text-base">{profile?.name}</div>
-                  <div className="text-xs text-muted">
-                    {profile?.address} • GSTIN: {profile?.gstNumber || "Not configured"}
-                  </div>
-                </div>
-                <span className="text-[11px] text-brand bg-brand/10 px-2.5 py-1 rounded-lg">
-                  From Settings DB
-                </span>
-              </div>
-              <div>
-                <label className="block text-xs text-muted mb-1">Invoice Subtitle / Business Description</label>
-                <input
-                  value={bdesc}
-                  onChange={(e) => setBdesc(e.target.value)}
-                  placeholder="Manufacturers & Suppliers of Packaged Drinking Water"
-                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
+      )}
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+        {/* Form Builder */}
+        <form onSubmit={handleSubmit} className="xl:col-span-6 space-y-4 no-print">
+          <div className="p-4 rounded-2xl bg-surface border border-border space-y-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wider text-muted">
+                Invoice Header & Tax Mode
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsGstInvoice(true)}
+                  className={`px-3 py-1 rounded-lg text-xs font-semibold ${
+                    isGstInvoice ? "bg-brand text-white" : "bg-background border border-border text-muted"
+                  }`}
+                >
+                  GST Tax Invoice
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsGstInvoice(false)}
+                  className={`px-3 py-1 rounded-lg text-xs font-semibold ${
+                    !isGstInvoice ? "bg-brand text-white" : "bg-background border border-border text-muted"
+                  }`}
+                >
+                  Non-GST Bill
+                </button>
               </div>
             </div>
 
-            <div className="p-5 rounded-2xl bg-surface border border-brand/30 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <span className="font-semibold text-sm">Link to Recorded Sale (Recommended)</span>
-                  <p className="text-xs text-muted">
-                    Links this GST Tax Invoice 1:1 to an existing sale without deducting stock or adding receivables twice
-                  </p>
-                </div>
-                {linkedSaleId && (
-                  <button
-                    type="button"
-                    onClick={() => setLinkedSaleId("")}
-                    className="text-xs text-rose-400 hover:underline"
-                  >
-                    Unlink Sale
-                  </button>
-                )}
-              </div>
-              {isGstPending && (
-                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-300 flex items-center justify-between gap-2">
-                  <span className="flex items-center gap-1.5">
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                    GST registration &amp; tax mode are still <strong>Pending Confirmation</strong>.
-                  </span>
-                  <Link to="/settings" className="underline font-medium shrink-0">
-                    Confirm GST Settings →
-                  </Link>
-                </div>
-              )}
-              <select
-                aria-label="Link to recorded sale"
-                value={linkedSaleId}
-                onChange={(e) => void handleLinkSaleSelect(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-              >
-                <option value="">Standalone Custom Invoice (No linked sale)</option>
-                {(salesQuery.data?.data ?? [])
-                  .filter((tx) => !tx.isReversed && tx.transactionType === "sent")
-                  .map((tx) => (
-                    <option key={tx.id} value={tx.id}>
-                      {tx.txDate} — {tx.customerName} ({formatRupees(tx.amountPaise)})
-                    </option>
-                  ))}
-              </select>
-            </div>
-
-            <div className="p-5 rounded-2xl bg-surface border border-border grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs text-muted mb-1">Invoice Number *</label>
+                <label htmlFor="inv-no" className="block text-xs text-muted mb-1">
+                  Invoice Number *
+                </label>
                 <input
+                  id="inv-no"
+                  type="text"
                   required
                   value={invoiceNumber}
-                  onChange={(e) => {
-                    setInvNumTouched(true);
-                    setInvoiceNumber(e.target.value);
-                  }}
-                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+                  onChange={(e) => setInvoiceNumber(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm font-mono"
                 />
               </div>
               <div>
-                <label className="block text-xs text-muted mb-1">Invoice Date *</label>
+                <label htmlFor="inv-date" className="block text-xs text-muted mb-1">
+                  Invoice Date *
+                </label>
                 <input
-                  required
+                  id="inv-date"
                   type="date"
+                  required
                   value={invoiceDate}
                   onChange={(e) => setInvoiceDate(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
                 />
               </div>
-              <div>
-                <label className="block text-xs text-muted mb-1">Vehicle Number</label>
-                <input
-                  list="vehicle-plates"
-                  value={vehicleNumber}
-                  onChange={(e) => setVehicleNumber(e.target.value)}
-                  placeholder="Select or type plate"
-                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm uppercase"
-                />
-                <datalist id="vehicle-plates">
-                  {(vehiclesQuery.data ?? []).map((v) => (
-                    <option key={v.id} value={v.vehicleNumber}>
-                      {v.ownerName}
-                    </option>
-                  ))}
-                </datalist>
-              </div>
-              <div>
-                <label className="block text-xs text-muted mb-1">DC Number</label>
-                <input
-                  value={dcNumber}
-                  onChange={(e) => setDcNumber(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-muted mb-1">Order Number</label>
-                <input
-                  value={orderNumber}
-                  onChange={(e) => setOrderNumber(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-muted mb-1">Waybill Number</label>
-                <input
-                  value={waybillNumber}
-                  onChange={(e) => setWaybillNumber(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-              </div>
             </div>
 
-            <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-sm">Bill To (Customer)</span>
-                <div className="w-72">
-                  <CustomerSearchSelect
-                    value={customerId}
-                    onSelect={(c) => {
-                      if (!c) {
-                        setCustomerId("");
-                        return;
-                      }
-                      setCustomerId(c.id);
-                      setCustomerName(c.name);
-                      setCustomerBusinessName(c.businessName);
-                      setCustomerGst(c.gstNumber);
-                      const lines = c.address.split(/\n|,/);
-                      setCustomerAddr1(lines[0]?.trim() || "");
-                      setCustomerAddr2(lines.slice(1).join(", ").trim());
-                    }}
-                    placeholder="Auto-fill from Customer..."
-                  />
-                </div>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <span className="block text-xs text-muted mb-1">Select Saved Customer</span>
+              <CustomerSearchSelect value={customerId} onSelect={handleSelectCustomer} />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="inv-cname" className="block text-xs text-muted mb-1">
+                  Customer Name *
+                </label>
                 <input
+                  id="inv-cname"
+                  type="text"
                   required
-                  placeholder="Customer Name *"
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-                <input
-                  placeholder="Business Name"
-                  value={customerBusinessName}
-                  onChange={(e) => setCustomerBusinessName(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-                <input
-                  placeholder="Customer GSTIN"
-                  value={customerGst}
-                  onChange={(e) => setCustomerGst(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-input border border-input-border text-sm uppercase"
+                  value={custName}
+                  onChange={(e) => setCustName(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
                 />
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="inv-cgst" className="block text-xs text-muted mb-1">
+                  Customer GSTIN
+                </label>
                 <input
-                  placeholder="Address Line 1"
-                  value={customerAddr1}
-                  onChange={(e) => setCustomerAddr1(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-                <input
-                  placeholder="Address Line 2 / City"
-                  value={customerAddr2}
-                  onChange={(e) => setCustomerAddr2(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+                  id="inv-cgst"
+                  type="text"
+                  value={custGst}
+                  onChange={(e) => setCustGst(e.target.value.toUpperCase())}
+                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm font-mono"
                 />
               </div>
             </div>
 
-            <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
-              <div className="flex justify-between items-center">
-                <span className="font-semibold text-sm">Invoice Products</span>
-                <button
-                  type="button"
-                  onClick={() => setProducts((p) => [...p, { desc: "", hsn: "", qty: "1", rate: "" }])}
-                  className="flex items-center gap-1 text-xs text-brand hover:underline"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Add Product Line
-                </button>
+            {/* Product Lines */}
+            <div className="space-y-2 pt-2 border-t border-border">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-muted uppercase">Invoice Items</span>
+                {!linkedSaleId && (
+                  <button
+                    type="button"
+                    onClick={() => setLines((p) => [...p, emptyInvLine()])}
+                    className="inline-flex items-center gap-1 text-xs text-brand font-medium hover:underline"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add Item
+                  </button>
+                )}
               </div>
-              {products.map((line, idx) => {
-                const amt = calcLineAmountPaise(parseQtyMilli(line.qty), rupeesToPaise(line.rate));
-                return (
-                  <div key={idx} className="grid grid-cols-12 gap-2 items-center">
-                    <input
-                      required
-                      placeholder="Description"
+
+              {lines.map((line, idx) => (
+                <div key={line.key} className="grid grid-cols-12 gap-2 items-center">
+                  <div className="col-span-5">
+                    <ProductSearchSelect
                       value={line.desc}
-                      onChange={(e) =>
-                        setProducts((p) => p.map((r, i) => (i === idx ? { ...r, desc: e.target.value } : r)))
+                      onChangeName={(desc) =>
+                        setLines((prev) =>
+                          prev.map((l, i) => (i === idx ? { ...l, desc, productId: null } : l))
+                        )
                       }
-                      className="col-span-4 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
+                      onSelectProduct={(p: ProductCatalogItem) =>
+                        setLines((prev) =>
+                          prev.map((l, i) =>
+                            i === idx
+                              ? {
+                                  ...l,
+                                  productId: p.id,
+                                  desc: p.name,
+                                  unit: p.unit || "Pcs",
+                                  hsn: p.hsnCode || "",
+                                  rate: (p.defaultSellPricePaise / 100)
+                                    .toFixed(2)
+                                    .replace(/\.00$/, ""),
+                                }
+                              : l
+                          )
+                        )
+                      }
                     />
+                  </div>
+                  {isGstInvoice && (
                     <input
-                      placeholder="HSN"
+                      type="text"
                       value={line.hsn}
                       onChange={(e) =>
-                        setProducts((p) => p.map((r, i) => (i === idx ? { ...r, hsn: e.target.value } : r)))
+                        setLines((prev) =>
+                          prev.map((l, i) => (i === idx ? { ...l, hsn: e.target.value } : l))
+                        )
                       }
-                      className="col-span-2 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
+                      placeholder="HSN"
+                      className="col-span-2 px-2 py-2 rounded-xl bg-input border border-input-border text-xs"
                     />
-                    <input
-                      required
-                      type="number"
-                      step="0.001"
-                      min="0.001"
-                      placeholder="Qty"
-                      value={line.qty}
-                      onChange={(e) =>
-                        setProducts((p) => p.map((r, i) => (i === idx ? { ...r, qty: e.target.value } : r)))
-                      }
-                      className="col-span-2 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
-                    />
-                    <input
-                      required
-                      type="number"
-                      step="0.01"
-                      min="0.01"
-                      placeholder="Rate ₹"
-                      value={line.rate}
-                      onChange={(e) =>
-                        setProducts((p) => p.map((r, i) => (i === idx ? { ...r, rate: e.target.value } : r)))
-                      }
-                      className="col-span-2 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
-                    />
-                    <div className="col-span-1 text-right font-mono text-xs">{formatRupees(amt, false)}</div>
-                    <button
-                      type="button"
-                      disabled={products.length <= 1}
-                      onClick={() => setProducts((p) => p.filter((_, i) => i !== idx))}
-                      className="col-span-1 p-1.5 text-rose-400 disabled:opacity-30"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                  )}
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={line.qty}
+                    onChange={(e) =>
+                      setLines((prev) =>
+                        prev.map((l, i) => (i === idx ? { ...l, qty: e.target.value } : l))
+                      )
+                    }
+                    placeholder="Qty"
+                    className={`${isGstInvoice ? "col-span-2" : "col-span-3"} px-2 py-2 rounded-xl bg-input border border-input-border text-xs`}
+                  />
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={line.rate}
+                    onChange={(e) =>
+                      setLines((prev) =>
+                        prev.map((l, i) => (i === idx ? { ...l, rate: e.target.value } : l))
+                      )
+                    }
+                    placeholder="Rate ₹"
+                    className={`${isGstInvoice ? "col-span-2" : "col-span-3"} px-2 py-2 rounded-xl bg-input border border-input-border text-xs`}
+                  />
+                  <div className="col-span-1 text-right">
+                    {lines.length > 1 && !linkedSaleId && (
+                      <button
+                        type="button"
+                        onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+                        className="p-1 text-muted hover:text-rose-500"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
-                );
-              })}
+                </div>
+              ))}
+            </div>
+
+            {isGstInvoice && (
+              <div className="grid grid-cols-3 gap-2.5 pt-2 border-t border-border">
+                <select
+                  aria-label="GST mode"
+                  value={gstMode}
+                  onChange={(e) => setGstMode(e.target.value as "intra" | "inter")}
+                  className="px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                >
+                  <option value="intra">Intra-State (CGST+SGST)</option>
+                  <option value="inter">Inter-State (IGST)</option>
+                </select>
+                {gstMode === "intra" ? (
+                  <>
+                    <input
+                      type="text"
+                      value={cgstPct}
+                      onChange={(e) => setCgstPct(e.target.value)}
+                      placeholder="CGST %"
+                      className="px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={sgstPct}
+                      onChange={(e) => setSgstPct(e.target.value)}
+                      placeholder="SGST %"
+                      className="px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                    />
+                  </>
+                ) : (
+                  <input
+                    type="text"
+                    value={igstPct}
+                    onChange={(e) => setIgstPct(e.target.value)}
+                    placeholder="IGST %"
+                    className="col-span-2 px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                  />
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="inv-disc" className="block text-xs text-muted mb-1">
+                  Discount (₹)
+                </label>
+                <input
+                  id="inv-disc"
+                  type="text"
+                  value={discount}
+                  onChange={(e) => setDiscount(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                />
+              </div>
+              <div>
+                <label htmlFor="inv-trans" className="block text-xs text-muted mb-1">
+                  Transport (₹)
+                </label>
+                <input
+                  id="inv-trans"
+                  type="text"
+                  value={transport}
+                  onChange={(e) => setTransport(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={genMut.isPending}
+              className="w-full py-2.5 rounded-xl bg-brand text-white text-sm font-semibold hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2"
+            >
+              <FileText className="w-4 h-4" />
+              {genMut.isPending ? "Generating PDF..." : "Save & Export Invoice PDF"}
+            </button>
+          </div>
+        </form>
+
+        {/* Live A4 Preview */}
+        <div className="xl:col-span-6 space-y-4">
+          <div
+            id="a4-invoice"
+            className="bg-white text-slate-900 rounded-2xl border border-border p-6 shadow-md space-y-4 text-xs"
+          >
+            <div className="flex justify-between items-start border-b border-slate-300 pb-3">
+              <div>
+                <div className="text-lg font-bold">{profile?.name || "Hisab Business"}</div>
+                {profile?.address && <div className="text-slate-600">{profile.address}</div>}
+                <div className="text-slate-600">
+                  {profile?.phone && `Ph: ${profile.phone}`}
+                  {isGstInvoice && profile?.gstNumber && ` | GSTIN: ${profile.gstNumber}`}
+                </div>
+              </div>
+              <div className="text-right">
+                <div className="text-sm font-bold text-slate-800">
+                  {isGstInvoice ? "TAX INVOICE" : "BILL OF SUPPLY"}
+                </div>
+                <div>No: {invoiceNumber || "—"}</div>
+                <div>Date: {invoiceDate}</div>
+              </div>
+            </div>
+
+            <div>
+              <div className="font-bold text-slate-700">Bill To:</div>
+              <div className="font-semibold text-sm">{custBiz || custName || "Customer Name"}</div>
+              {custAddr1 && <div className="text-slate-600">{custAddr1}</div>}
+              {custGst && <div className="text-slate-600">GSTIN: {custGst}</div>}
+            </div>
+
+            <table className="w-full border-collapse">
+              <thead>
+                <tr className="border-y border-slate-400 text-left font-bold">
+                  <th className="py-1.5">#</th>
+                  <th className="py-1.5">Product</th>
+                  {isGstInvoice && <th className="py-1.5">HSN</th>}
+                  <th className="py-1.5 text-right">Qty</th>
+                  <th className="py-1.5 text-right">Rate</th>
+                  <th className="py-1.5 text-right">Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {lines.map((l, idx) => (
+                  <tr key={l.key} className="border-b border-slate-200">
+                    <td className="py-1.5">{idx + 1}</td>
+                    <td className="py-1.5">{l.desc || "—"}</td>
+                    {isGstInvoice && <td className="py-1.5">{l.hsn || "—"}</td>}
+                    <td className="py-1.5 text-right">
+                      {l.qty} {l.unit}
+                    </td>
+                    <td className="py-1.5 text-right">{formatRupees(rupeesToPaise(l.rate))}</td>
+                    <td className="py-1.5 text-right font-semibold">
+                      {formatRupees(calcLineAmountPaise(parseQtyMilli(l.qty), rupeesToPaise(l.rate)))}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+
+            <div className="flex justify-end">
+              <div className="w-60 space-y-1 text-right">
+                <div>Subtotal: {formatRupees(totals.subtotal)}</div>
+                {totals.discP > 0 && <div>Discount: -{formatRupees(totals.discP)}</div>}
+                {totals.transP > 0 && <div>Transport: {formatRupees(totals.transP)}</div>}
+                {totals.cgstP > 0 && <div>CGST ({cgstPct}%): {formatRupees(totals.cgstP)}</div>}
+                {totals.sgstP > 0 && <div>SGST ({sgstPct}%): {formatRupees(totals.sgstP)}</div>}
+                {totals.igstP > 0 && <div>IGST ({igstPct}%): {formatRupees(totals.igstP)}</div>}
+                <div className="text-sm font-bold border-t border-slate-400 pt-1">
+                  Grand Total: {formatRupees(totals.grandTotal)}
+                </div>
+              </div>
+            </div>
+
+            <div className="text-[11px] font-semibold text-slate-700 pt-1">
+              Amount in Words: {numberToWordsIndian(totals.grandTotal)}
             </div>
           </div>
 
-          <div className="space-y-5">
-            <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
-              <h2 className="font-semibold text-sm">GST Tax & Summary</h2>
-              {isNonTaxGst && (
-                <div className="p-2.5 rounded-xl bg-sky-500/10 border border-sky-500/25 text-[11px] text-sky-300">
-                  {profile?.gstRegistrationType === "UNREGISTERED"
-                    ? "Unregistered supplier: Bill of Supply Mode (0% GST enforced)."
-                    : "Composition Scheme: 0% GST collection enforced on invoices."}
-                </div>
-              )}
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label className="block text-[11px] text-muted mb-1">CGST %</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    disabled={isNonTaxGst}
-                    value={cgstPct}
-                    onChange={(e) => {
-                      setCgstPct(e.target.value);
-                      if (parseFloat(e.target.value) > 0) setIgstPct("0");
-                    }}
-                    className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm disabled:opacity-50"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] text-muted mb-1">SGST %</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    disabled={isNonTaxGst}
-                    value={sgstPct}
-                    onChange={(e) => {
-                      setSgstPct(e.target.value);
-                      if (parseFloat(e.target.value) > 0) setIgstPct("0");
-                    }}
-                    className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm disabled:opacity-50"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] text-muted mb-1">IGST %</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    disabled={isNonTaxGst}
-                    value={igstPct}
-                    onChange={(e) => {
-                      setIgstPct(e.target.value);
-                      if (parseFloat(e.target.value) > 0) {
-                        setCgstPct("0");
-                        setSgstPct("0");
-                      }
-                    }}
-                    className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm disabled:opacity-50"
-                  />
-                </div>
-              </div>
-              <p className="text-[10px] text-muted">
-                Within state: CGST + SGST · Outside state: IGST only
-              </p>
-
-              <div className="space-y-1.5 pt-2 border-t border-border text-sm">
-                <div className="flex justify-between">
-                  <span className="text-muted">Subtotal</span>
-                  <span className="font-mono">{formatRupees(subtotalPaise)}</span>
-                </div>
-                <div className="flex justify-between text-xs">
-                  <span className="text-muted">CGST</span>
-                  <span className="font-mono">{formatRupees(cgstPaise)}</span>
-                </div>
-                <div className="flex justify-between text-xs">
-                  <span className="text-muted">SGST</span>
-                  <span className="font-mono">{formatRupees(sgstPaise)}</span>
-                </div>
-                <div className="flex justify-between text-xs">
-                  <span className="text-muted">IGST</span>
-                  <span className="font-mono">{formatRupees(igstPaise)}</span>
-                </div>
-                <div className="flex justify-between text-base font-bold pt-2 border-t border-border">
-                  <span>Grand Total</span>
-                  <span className="font-mono text-brand">{formatRupees(grandTotalPaise)}</span>
-                </div>
-                <div className="text-[11px] text-muted italic pt-1">
-                  {numberToWordsIndian(grandTotalPaise)}
-                </div>
-              </div>
-
-              <div className="space-y-2 pt-3 border-t border-border">
-                <div className="text-xs font-semibold text-muted">Bank Details</div>
-                <input
-                  placeholder="Bank Name"
-                  value={bankName}
-                  onChange={(e) => setBankName(e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-xs"
-                />
-                <input
-                  placeholder="Branch"
-                  value={bankBranch}
-                  onChange={(e) => setBankBranch(e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-xs"
-                />
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    placeholder="Account No."
-                    value={bankAccount}
-                    onChange={(e) => setBankAccount(e.target.value)}
-                    className="px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-xs"
-                  />
-                  <input
-                    placeholder="IFSC"
-                    value={bankIfsc}
-                    onChange={(e) => setBankIfsc(e.target.value)}
-                    className="px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-xs uppercase"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={generateMut.isPending}
-                className="w-full py-2.5 rounded-xl bg-brand text-white font-semibold text-sm hover:opacity-90 flex items-center justify-center gap-2"
-              >
-                <Download className="w-4 h-4" />
-                {generateMut.isPending ? "Generating PDF..." : "Save & Download Invoice PDF"}
-              </button>
+          {/* Saved Invoice History */}
+          <div className="p-4 rounded-2xl bg-surface border border-border space-y-2 no-print">
+            <div className="text-xs font-semibold uppercase tracking-wider text-muted">
+              Generated Invoices ({history.length})
             </div>
-
-            <div className="p-4 rounded-2xl bg-surface border border-border space-y-2">
-              <h3 className="font-semibold text-xs text-muted uppercase">Recent Saved Invoices</h3>
-              {(recentInvoicesQuery.data ?? []).map((inv) => (
+            <div className="space-y-1.5 max-h-52 overflow-y-auto custom-scrollbar">
+              {history.map((inv) => (
                 <div
                   key={inv.id}
-                  className="flex justify-between text-xs py-1.5 border-b border-border last:border-0"
+                  className="flex items-center justify-between p-2.5 rounded-xl bg-background border border-border text-xs"
                 >
                   <div>
-                    <div className="font-semibold flex items-center gap-1.5">
-                      {inv.invoiceNumber}
-                      {inv.saleTransactionId && (
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 text-[10px]">
-                          Linked
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-muted">
-                      {inv.customerName} • {inv.invoiceDate}
-                    </div>
+                    <span className="font-semibold text-foreground">{inv.invoiceNumber}</span> •{" "}
+                    <span className="text-muted">{inv.customerName}</span> ({inv.invoiceDate})
                   </div>
-                  <div className="font-mono font-semibold">{formatRupees(inv.grandTotalPaise)}</div>
+                  <div className="flex items-center gap-3">
+                    <span className="font-semibold tabular-nums">
+                      {formatRupees(inv.grandTotalPaise)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const res = await ipc.getInvoicePdf(inv.id);
+                          downloadExportResult(res);
+                        } catch (e) {
+                          toast.error(parseIpcError(e));
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 text-brand hover:underline"
+                    >
+                      <Download className="w-3.5 h-3.5" /> PDF
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
           </div>
-        </form>
-      )}
+        </div>
+      </div>
     </div>
   );
 }

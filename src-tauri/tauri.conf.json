@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "AquaSync Business",
-  "version": "1.4.0",
-  "identifier": "com.aquasync.business",
+  "productName": "Hisab",
+  "version": "1.0.0",
+  "identifier": "com.hisab.business",
   "build": {
     "beforeDevCommand": "pnpm run dev",
     "devUrl": "http://localhost:1420",
@@ -12,9 +12,9 @@
   "app": {
     "windows": [
       {
-        "title": "AquaSync Business Desktop",
-        "width": 1360,
-        "height": 860,
+        "title": "Hisab — Business Made Simple",
+        "width": 1320,
+        "height": 840,
         "minWidth": 960,
         "minHeight": 640,
         "resizable": true
@@ -27,9 +27,6 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "resources": {
-      "../.aquasync-ai": "agent-guide"
-    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -42,8 +39,8 @@
         "displayLanguageSelector": false
       }
     },
-    "publisher": "AquaSync",
-    "shortDescription": "Offline Business Accounting, Inventory & Workforce Desktop Suite",
-    "longDescription": "Standalone offline Windows desktop application for AquaSync Business Suite: Customers, Sales, Payments, Ledger, Inventory, Workforce, Analytics, GST Invoices, Attachments & Automated Backups."
+    "publisher": "Hisab",
+    "shortDescription": "Simple Offline Business Accounting, Sales, Payments, Payroll & Financial Reports",
+    "longDescription": "Independent lightweight offline accounting desktop application for small and medium businesses: Customers, Sales, Payments, Expenses, Payroll, GST/Non-GST Invoices, Financial Analysis, PDF/Excel Reports & Verified Backups."
   }
 }

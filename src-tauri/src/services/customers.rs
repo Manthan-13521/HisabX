@@ -1,74 +1,62 @@
+//! Customer management & unified ledger balance summaries for Hisab.
+//! Every customer supports both Product Sent / Payment Received (receivable)
+//! and Product Received / Payment Given (payable) without separate profiles.
+
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CreateCustomerInput, CreatePartyInput, CustomerActivitySummary, CustomerDetailResponse,
-    CustomerFinancials, CustomerListFilter, CustomerRecord, PaginatedResponse,
-    UpdateCustomerInput, UpdatePartyRoleInput,
+    CreateCustomerInput, CustomerActivitySummary, CustomerDetailResponse, CustomerFinancials,
+    CustomerListFilter, CustomerRecord, PaginatedResponse, UpdateCustomerInput,
 };
-use crate::services::{ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms, validate_gst_number};
+use crate::services::accounting::{
+    post_journal_entry_in_tx, JournalLineInput, PostJournalInput, ACC_AR, ACC_OPENING_EQUITY,
+};
+use crate::services::{
+    ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms, parse_tx_date, validate_gst_number,
+};
 use chrono::Utc;
 use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
+use uuid::Uuid;
 
-pub fn build_customer_where_clause(filter: &CustomerListFilter) -> AppResult<(String, Vec<SqlValue>)> {
-    build_party_where_clause(filter, None)
-}
-
-pub fn build_party_where_clause(
+pub fn build_customer_where_clause(
     filter: &CustomerListFilter,
-    role_filter: Option<&str>,
 ) -> AppResult<(String, Vec<SqlValue>)> {
     let mut clauses = Vec::new();
     let mut bind_vals: Vec<SqlValue> = Vec::new();
 
-    if let Some(role) = role_filter {
-        match role {
-            "CUSTOMER" => clauses.push("party_role IN ('CUSTOMER', 'BOTH')".to_string()),
-            "SUPPLIER" => clauses.push("party_role IN ('SUPPLIER', 'BOTH')".to_string()),
-            "BOTH" => clauses.push("party_role = 'BOTH'".to_string()),
-            _ => {}
-        }
-    }
-
     if filter.has_due.unwrap_or(false) {
-        if role_filter == Some("SUPPLIER") {
-            clauses.push("supplier_payable_paise > 0".to_string());
-        } else {
-            clauses.push("current_due_paise > 0".to_string());
+        clauses.push("current_due_paise > 0".to_string());
+    }
+    if let Some(ref bt) = filter.balance_type {
+        match bt.trim().to_uppercase().as_str() {
+            "RECEIVABLE" => clauses.push("current_due_paise > 0".to_string()),
+            "PAYABLE" => clauses.push("current_due_paise < 0".to_string()),
+            "SETTLED" => clauses.push("current_due_paise = 0".to_string()),
+            _ => {}
         }
     }
 
     if let Some(ref s) = filter.search {
         let trimmed = s.trim();
         if !trimmed.is_empty() {
-            let prefix = format!("{}%", trimmed.to_lowercase());
-            let phone_prefix = format!("{}%", trimmed);
+            let pat = format!("%{}%", trimmed.to_lowercase());
+            let phone_pat = format!("%{}%", trimmed);
             let p1 = bind_vals.len() + 1;
             let p2 = bind_vals.len() + 2;
             let p3 = bind_vals.len() + 3;
             clauses.push(format!(
                 "(name_lower LIKE ?{p1} OR phone LIKE ?{p2} OR business_name_lower LIKE ?{p3})"
             ));
-            bind_vals.push(SqlValue::Text(prefix.clone()));
-            bind_vals.push(SqlValue::Text(phone_prefix));
-            bind_vals.push(SqlValue::Text(prefix));
+            bind_vals.push(SqlValue::Text(pat.clone()));
+            bind_vals.push(SqlValue::Text(phone_pat));
+            bind_vals.push(SqlValue::Text(pat));
         }
     }
 
-    let start_str = filter
-        .start_date
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let end_str = filter
-        .end_date
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
+    let start_str = filter.start_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let end_str = filter.end_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if let (Some(s), Some(e)) = (start_str, end_str) {
         if s > e {
-            return Err(AppError::Validation(
-                "Start date cannot be after end date".into(),
-            ));
+            return Err(AppError::Validation("Start date cannot be after end date".into()));
         }
     }
     if let Some(s) = start_str {
@@ -147,22 +135,13 @@ pub fn list_customers(
     conn: &Connection,
     filter: &CustomerListFilter,
 ) -> AppResult<PaginatedResponse<CustomerRecord>> {
-    list_parties(conn, filter, None)
-}
-
-pub fn list_parties(
-    conn: &Connection,
-    filter: &CustomerListFilter,
-    role_filter: Option<&str>,
-) -> AppResult<PaginatedResponse<CustomerRecord>> {
     let selector = filter.selector.unwrap_or(false);
     let page = filter.page.unwrap_or(1).max(1);
     let max_limit = if selector { 1000 } else { 100 };
     let limit = filter.limit.unwrap_or(25).clamp(1, max_limit);
     let offset = crate::services::calc_page_offset(page, limit)?;
 
-    let (where_sql, bind_vals) = build_party_where_clause(filter, role_filter)?;
-
+    let (where_sql, bind_vals) = build_customer_where_clause(filter)?;
     let count_sql = format!("SELECT COUNT(*) FROM customers {where_sql}");
     let total: i64 = conn.query_row(
         &count_sql,
@@ -177,9 +156,8 @@ pub fn list_parties(
     page_params.push(SqlValue::Integer(offset));
 
     let query_sql = format!(
-        "SELECT id, name, phone, business_name, gst_number, address,
-                total_purchase_paise, total_paid_paise, current_due_paise,
-                party_role, supplier_total_purchase_paise, supplier_total_paid_paise, supplier_payable_paise,
+        "SELECT id, name, phone, business_name, gst_number, address, notes,
+                opening_balance_paise, total_purchase_paise, total_paid_paise, current_due_paise,
                 created_at, updated_at
          FROM customers
          {where_sql}
@@ -197,15 +175,13 @@ pub fn list_parties(
                 business_name: r.get(3)?,
                 gst_number: r.get(4)?,
                 address: r.get(5)?,
-                total_purchase_paise: r.get(6)?,
-                total_paid_paise: r.get(7)?,
-                current_due_paise: r.get(8)?,
-                party_role: r.get(9)?,
-                supplier_total_purchase_paise: r.get(10)?,
-                supplier_total_paid_paise: r.get(11)?,
-                supplier_payable_paise: r.get(12)?,
-                created_at: r.get(13)?,
-                updated_at: r.get(14)?,
+                notes: r.get(6)?,
+                opening_balance_paise: r.get(7)?,
+                total_purchase_paise: r.get(8)?,
+                total_paid_paise: r.get(9)?,
+                current_due_paise: r.get(10)?,
+                created_at: r.get(11)?,
+                updated_at: r.get(12)?,
                 last_sale: None,
                 last_payment: None,
             })
@@ -220,12 +196,7 @@ pub fn list_parties(
         }
     }
 
-    let total_pages = if total == 0 {
-        1
-    } else {
-        (total + limit - 1) / limit
-    };
-
+    let total_pages = if total == 0 { 1 } else { (total + limit - 1) / limit };
     Ok(PaginatedResponse {
         data: records,
         total,
@@ -243,307 +214,232 @@ pub fn create_customer(conn: &mut Connection, input: CreateCustomerInput) -> App
 }
 
 pub fn create_customer_in_tx(conn: &Connection, input: CreateCustomerInput) -> AppResult<CustomerRecord> {
-    create_party_in_tx(
-        conn,
-        CreatePartyInput {
-            name: input.name,
-            phone: input.phone,
-            business_name: input.business_name,
-            gst_number: input.gst_number,
-            address: input.address,
-            party_role: Some("CUSTOMER".to_string()),
-        },
-    )
-}
-
-pub fn create_party(conn: &mut Connection, input: CreatePartyInput) -> AppResult<CustomerRecord> {
-    let tx = conn.transaction()?;
-    let rec = create_party_in_tx(&tx, input)?;
-    tx.commit()?;
-    Ok(rec)
-}
-
-pub fn create_party_in_tx(conn: &Connection, input: CreatePartyInput) -> AppResult<CustomerRecord> {
-    let name = input.name.trim().to_string();
-    if name.is_empty() || name.len() > 100 {
+    let name: String = input.name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() || name.len() > 200 {
         return Err(AppError::Validation(
-            "Party name is required and must be at most 100 characters".into(),
+            "Customer name must be between 1 and 200 characters".into(),
         ));
     }
-    let party_role = match input
-        .party_role
-        .as_deref()
-        .unwrap_or("CUSTOMER")
-        .trim()
-        .to_uppercase()
-        .as_str()
-    {
-        "CUSTOMER" => "CUSTOMER".to_string(),
-        "SUPPLIER" => "SUPPLIER".to_string(),
-        "BOTH" => "BOTH".to_string(),
-        other => {
-            return Err(AppError::Validation(format!(
-                "Invalid party role '{}'. Expected CUSTOMER, SUPPLIER, or BOTH.",
-                other
-            )))
-        }
-    };
-
-    let phone = input
+    let name_lower = name.to_lowercase();
+    let phone: String = input
         .phone
         .unwrap_or_default()
         .trim()
         .chars()
-        .take(15)
-        .collect::<String>();
-    let business_name = input
+        .filter(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | ' '))
+        .take(20)
+        .collect();
+    let business_name: String = input
         .business_name
         .unwrap_or_default()
         .trim()
         .chars()
         .take(200)
-        .collect::<String>();
-    let gst_raw = input.gst_number.unwrap_or_default();
-    let gst_number = if gst_raw.trim().is_empty() {
-        String::new()
-    } else {
-        validate_gst_number(&gst_raw)?
-    };
-    let address = input
-        .address
-        .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(500)
-        .collect::<String>();
+        .collect();
+    let business_name_lower = business_name.to_lowercase();
+    let gst_number = validate_gst_number(&input.gst_number.unwrap_or_default())?;
+    let address: String = input.address.unwrap_or_default().trim().chars().take(500).collect();
+    let notes: String = input.notes.unwrap_or_default().trim().chars().take(500).collect();
+    let opening_balance_paise = input.opening_balance_paise.unwrap_or(0);
 
-    let id = uuid::Uuid::new_v4().to_string();
+    let dup: Option<String> = conn
+        .query_row(
+            "SELECT id FROM customers WHERE name_lower = ?1 AND phone = ?2",
+            params![name_lower, phone],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if dup.is_some() {
+        return Err(AppError::Conflict(format!(
+            "A customer named '{}' with the same phone already exists",
+            name
+        )));
+    }
+
+    let id = Uuid::new_v4().to_string();
     let now = Utc::now();
-    let now_str = now.to_rfc3339();
-    let now_ms = now.timestamp_millis();
+    let now_iso = now.to_rfc3339();
+    let now_epoch = now.timestamp_millis();
 
     conn.execute(
         "INSERT INTO customers (
             id, name, name_lower, phone, business_name, business_name_lower,
-            gst_number, address, total_purchase_paise, total_paid_paise, current_due_paise,
-            party_role, supplier_total_purchase_paise, supplier_total_paid_paise, supplier_payable_paise,
+            gst_number, address, notes, opening_balance_paise,
+            total_purchase_paise, total_paid_paise, current_due_paise,
             created_at, created_at_epoch_ms, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 0, ?9, 0, 0, 0, ?10, ?11, ?10)",
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,0,?10,?11,?12,?11)",
         params![
             id,
             name,
-            name.to_lowercase(),
+            name_lower,
             phone,
             business_name,
-            business_name.to_lowercase(),
+            business_name_lower,
             gst_number,
             address,
-            party_role,
-            now_str,
-            now_ms
-        ],
-    )?;
-    conn.execute(
-        "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
-         VALUES ('CUSTOMER_CREATED', 'customers', ?1, ?2, ?3)",
-        params![
-            id,
-            serde_json::json!({ "name": name, "phone": phone, "role": party_role }).to_string(),
-            now_str
+            notes,
+            opening_balance_paise,
+            now_iso,
+            now_epoch,
         ],
     )?;
 
-    Ok(CustomerRecord {
-        id,
-        name,
-        phone,
-        business_name,
-        gst_number,
-        address,
-        total_purchase_paise: 0,
-        total_paid_paise: 0,
-        current_due_paise: 0,
-        party_role,
-        supplier_total_purchase_paise: 0,
-        supplier_total_paid_paise: 0,
-        supplier_payable_paise: 0,
-        created_at: now_str.clone(),
-        updated_at: now_str,
-        last_sale: None,
-        last_payment: None,
-    })
+    if opening_balance_paise != 0 {
+        let (op_date, op_epoch) = parse_tx_date(input.opening_date.as_deref())?;
+        let tx_id = Uuid::new_v4().to_string();
+        let abs_amt = opening_balance_paise.abs();
+        let doc_kind = if opening_balance_paise > 0 {
+            "OPENING_RECEIVABLE"
+        } else {
+            "OPENING_PAYABLE"
+        };
+        let note_str = if opening_balance_paise > 0 {
+            "Opening receivable balance"
+        } else {
+            "Opening payable balance"
+        };
+        conn.execute(
+            "INSERT INTO transactions (
+                id, customer_id, tx_date, tx_date_epoch_ms,
+                category, transaction_type, amount_paise, paid_amount_paise,
+                transportation_cost_paise, outward_freight_paise, discount_paise,
+                cgst_paise, sgst_paise, igst_paise, subtotal_paise,
+                payment_method, reference_no, notes, receipt_attachment_id,
+                idempotency_key, doc_kind, is_reversed, reversal_of_tx_id,
+                total_direct_cost_paise, gross_profit_paise, cost_status,
+                created_at, updated_at
+            ) VALUES (
+                ?1,?2,?3,?4,
+                'OPENING','opening',?5,0,
+                0,0,0,
+                0,0,0,0,
+                NULL,'',?6,NULL,
+                ?7,?8,0,NULL,
+                0,0,'NOT_APPLICABLE',
+                ?9,?9
+            )",
+            params![
+                tx_id,
+                id,
+                op_date,
+                op_epoch,
+                abs_amt,
+                note_str,
+                format!("opening_{}", id),
+                doc_kind,
+                now_iso
+            ],
+        )?;
+
+        let gl_lines = if opening_balance_paise > 0 {
+            vec![
+                JournalLineInput::debit(ACC_AR, Some(id.clone()), abs_amt),
+                JournalLineInput::credit(ACC_OPENING_EQUITY, Some(id.clone()), abs_amt),
+            ]
+        } else {
+            vec![
+                JournalLineInput::debit(ACC_OPENING_EQUITY, Some(id.clone()), abs_amt),
+                JournalLineInput::credit(ACC_AR, Some(id.clone()), abs_amt),
+            ]
+        };
+        post_journal_entry_in_tx(
+            conn,
+            PostJournalInput {
+                entry_date: op_date,
+                entry_date_epoch_ms: op_epoch,
+                source_type: "OPENING".to_string(),
+                source_id: Some(tx_id),
+                narration: format!("Opening balance for {}", name),
+                is_complete_cost: true,
+                idempotency_key: Some(format!("gl_opening_{}", id)),
+                lines: gl_lines,
+            },
+        )?;
+    }
+
+    get_customer_by_id(conn, &id)
 }
 
-pub fn update_customer(conn: &Connection, input: UpdateCustomerInput) -> AppResult<CustomerRecord> {
-    let name = input.name.trim().to_string();
-    if name.is_empty() || name.len() > 100 {
+pub fn update_customer(conn: &mut Connection, input: UpdateCustomerInput) -> AppResult<CustomerRecord> {
+    let name: String = input.name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() || name.len() > 200 {
         return Err(AppError::Validation(
-            "Customer name is required and must be at most 100 characters".into(),
+            "Customer name must be between 1 and 200 characters".into(),
         ));
     }
-    let phone = input
+    let name_lower = name.to_lowercase();
+    let phone: String = input
         .phone
         .unwrap_or_default()
         .trim()
         .chars()
-        .take(15)
-        .collect::<String>();
-    let business_name = input
+        .filter(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | ' '))
+        .take(20)
+        .collect();
+    let business_name: String = input
         .business_name
         .unwrap_or_default()
         .trim()
         .chars()
         .take(200)
-        .collect::<String>();
-    let gst_raw = input.gst_number.unwrap_or_default();
-    let gst_number = if gst_raw.trim().is_empty() {
-        String::new()
-    } else {
-        validate_gst_number(&gst_raw)?
-    };
-    let address = input
-        .address
-        .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(500)
-        .collect::<String>();
+        .collect();
+    let business_name_lower = business_name.to_lowercase();
+    let gst_number = validate_gst_number(&input.gst_number.unwrap_or_default())?;
+    let address: String = input.address.unwrap_or_default().trim().chars().take(500).collect();
+    let notes: String = input.notes.unwrap_or_default().trim().chars().take(500).collect();
 
-    let now_str = Utc::now().to_rfc3339();
-    let changed = conn.execute(
+    let existing: Option<String> = conn
+        .query_row("SELECT id FROM customers WHERE id = ?1", [&input.id], |r| r.get(0))
+        .optional()?;
+    if existing.is_none() {
+        return Err(AppError::NotFound("Customer not found".into()));
+    }
+
+    let dup: Option<String> = conn
+        .query_row(
+            "SELECT id FROM customers WHERE name_lower = ?1 AND phone = ?2 AND id != ?3",
+            params![name_lower, phone, input.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if dup.is_some() {
+        return Err(AppError::Conflict(format!(
+            "Another customer named '{}' with the same phone already exists",
+            name
+        )));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
         "UPDATE customers SET
-            name = ?1, name_lower = ?2, phone = ?3,
-            business_name = ?4, business_name_lower = ?5,
-            gst_number = ?6, address = ?7, updated_at = ?8
-         WHERE id = ?9",
+            name = ?1, name_lower = ?2, phone = ?3, business_name = ?4,
+            business_name_lower = ?5, gst_number = ?6, address = ?7, notes = ?8, updated_at = ?9
+         WHERE id = ?10",
         params![
             name,
-            name.to_lowercase(),
+            name_lower,
             phone,
             business_name,
-            business_name.to_lowercase(),
+            business_name_lower,
             gst_number,
             address,
-            now_str,
+            notes,
+            now,
             input.id
         ],
     )?;
-    if changed == 0 {
-        return Err(AppError::NotFound("Customer not found".into()));
-    }
-    Ok(get_customer_detail(conn, &input.id)?.customer)
+
+    get_customer_by_id(conn, &input.id)
 }
 
-pub fn update_party_role(conn: &Connection, input: UpdatePartyRoleInput) -> AppResult<CustomerRecord> {
-    let norm = match input.party_role.trim().to_uppercase().as_str() {
-        "CUSTOMER" => "CUSTOMER",
-        "SUPPLIER" => "SUPPLIER",
-        "BOTH" => "BOTH",
-        other => {
-            return Err(AppError::Validation(format!(
-                "Invalid party role '{}'. Expected CUSTOMER, SUPPLIER, or BOTH.",
-                other
-            )))
-        }
-    };
-    let changed = conn.execute(
-        "UPDATE customers SET party_role = ?1, updated_at = ?2 WHERE id = ?3",
-        params![norm, Utc::now().to_rfc3339(), input.id],
-    )?;
-    if changed == 0 {
-        return Err(AppError::NotFound("Party not found".into()));
-    }
-    Ok(get_customer_detail(conn, &input.id)?.customer)
-}
-
-pub fn compute_customer_financials(conn: &Connection, customer_id: &str) -> AppResult<CustomerFinancials> {
-    let mut stmt = conn.prepare(
-        "SELECT category, transaction_type,
-                COALESCE(SUM(amount_paise), 0),
-                COALESCE(SUM(paid_amount_paise), 0)
-         FROM transactions
-         WHERE customer_id = ?1
-           AND is_reversed = 0 AND doc_kind != 'REVERSAL'
-         GROUP BY category, transaction_type",
-    )?;
-    let mut product_sent: i64 = 0;
-    let mut product_received: i64 = 0;
-    let mut payment_received: i64 = 0;
-    let mut payment_given: i64 = 0;
-    let mut sales_return: i64 = 0;
-    let mut supplier_purchase: i64 = 0;
-    let mut supplier_paid: i64 = 0;
-    let mut supplier_return: i64 = 0;
-
-    let rows = stmt
-        .query_map([customer_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    for (cat, tx_type, total, paid_total) in rows {
-        match (cat.as_str(), tx_type.as_str()) {
-            ("SALE", "sent") => {
-                product_sent += total;
-                payment_received += paid_total;
-            }
-            ("SALE", "received") => {
-                product_received += total;
-                payment_given += paid_total;
-            }
-            ("SALES_RETURN", "return_in") => {
-                sales_return += total;
-            }
-            ("PAYMENT", "received") => {
-                payment_received += total;
-            }
-            ("PAYMENT", "paid") | ("PAYMENT", "sent") => {
-                payment_given += total;
-            }
-            ("PURCHASE", "purchase_in") => {
-                supplier_purchase += total;
-                supplier_paid += paid_total;
-            }
-            ("PURCHASE", "purchase_out") => {
-                supplier_paid += total;
-            }
-            ("PURCHASE_RETURN", "return_out") => {
-                supplier_return += total;
-            }
-            _ => {}
-        }
-    }
-
-    let current_balance = (product_sent - product_received - sales_return) - (payment_received - payment_given);
-    let supplier_payable = (supplier_purchase - supplier_return) - supplier_paid;
-    Ok(CustomerFinancials {
-        product_sent_paise: product_sent,
-        product_received_paise: product_received,
-        payment_received_paise: payment_received,
-        payment_given_paise: payment_given,
-        current_balance_paise: current_balance,
-        sales_return_paise: sales_return,
-        supplier_purchase_paise: supplier_purchase,
-        supplier_paid_paise: supplier_paid,
-        supplier_return_paise: supplier_return,
-        supplier_payable_paise: supplier_payable,
-    })
-}
-
-pub fn get_customer_detail(conn: &Connection, customer_id: &str) -> AppResult<CustomerDetailResponse> {
-    let customer: Option<CustomerRecord> = conn
+pub fn get_customer_by_id(conn: &Connection, id: &str) -> AppResult<CustomerRecord> {
+    let mut rec = conn
         .query_row(
-            "SELECT id, name, phone, business_name, gst_number, address,
-                    total_purchase_paise, total_paid_paise, current_due_paise,
-                    party_role, supplier_total_purchase_paise, supplier_total_paid_paise, supplier_payable_paise,
+            "SELECT id, name, phone, business_name, gst_number, address, notes,
+                    opening_balance_paise, total_purchase_paise, total_paid_paise, current_due_paise,
                     created_at, updated_at
              FROM customers WHERE id = ?1",
-            [customer_id],
+            [id],
             |r| {
                 Ok(CustomerRecord {
                     id: r.get(0)?,
@@ -552,65 +448,75 @@ pub fn get_customer_detail(conn: &Connection, customer_id: &str) -> AppResult<Cu
                     business_name: r.get(3)?,
                     gst_number: r.get(4)?,
                     address: r.get(5)?,
-                    total_purchase_paise: r.get(6)?,
-                    total_paid_paise: r.get(7)?,
-                    current_due_paise: r.get(8)?,
-                    party_role: r.get(9)?,
-                    supplier_total_purchase_paise: r.get(10)?,
-                    supplier_total_paid_paise: r.get(11)?,
-                    supplier_payable_paise: r.get(12)?,
-                    created_at: r.get(13)?,
-                    updated_at: r.get(14)?,
+                    notes: r.get(6)?,
+                    opening_balance_paise: r.get(7)?,
+                    total_purchase_paise: r.get(8)?,
+                    total_paid_paise: r.get(9)?,
+                    current_due_paise: r.get(10)?,
+                    created_at: r.get(11)?,
+                    updated_at: r.get(12)?,
                     last_sale: None,
                     last_payment: None,
                 })
             },
         )
-        .optional()?;
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Customer not found".into()))?;
+    let (ls, lp) = fetch_last_activity(conn, id)?;
+    rec.last_sale = ls;
+    rec.last_payment = lp;
+    Ok(rec)
+}
 
-    let Some(mut customer) = customer else {
-        return Err(AppError::NotFound("Customer not found".into()));
-    };
+pub fn compute_customer_financials(conn: &Connection, customer_id: &str) -> AppResult<CustomerFinancials> {
+    let (
+        product_sent_paise,
+        product_received_paise,
+        standalone_received,
+        inline_received,
+        standalone_given,
+        inline_given,
+        opening_net,
+        adjustments_net_paise,
+    ): (i64, i64, i64, i64, i64, i64, i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'received' THEN amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category = 'PAYMENT' AND transaction_type = 'received' THEN amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN paid_amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category = 'PAYMENT' AND transaction_type IN ('paid', 'sent') THEN amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'received' THEN paid_amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category = 'OPENING' AND doc_kind = 'OPENING_RECEIVABLE' THEN amount_paise
+                              WHEN category = 'OPENING' AND doc_kind = 'OPENING_PAYABLE' THEN -amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category = 'ADJUSTMENT' AND doc_kind = 'ADJ_RECEIVABLE' THEN amount_paise
+                              WHEN category = 'ADJUSTMENT' AND doc_kind = 'ADJ_PAYABLE' THEN -amount_paise ELSE 0 END), 0)
+         FROM transactions
+         WHERE customer_id = ?1 AND is_reversed = 0 AND doc_kind != 'REVERSAL'",
+        [customer_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+    )?;
 
-    let (ls, lp) = fetch_last_activity(conn, &customer.id)?;
-    customer.last_sale = ls;
-    customer.last_payment = lp;
-    let financials = compute_customer_financials(conn, &customer.id)?;
+    let payment_received_paise = standalone_received + inline_received;
+    let payment_given_paise = standalone_given + inline_given;
+    let current_balance_paise =
+        opening_net + adjustments_net_paise + (product_sent_paise - payment_received_paise) - (product_received_paise - payment_given_paise);
 
+    Ok(CustomerFinancials {
+        product_sent_paise,
+        product_received_paise,
+        payment_received_paise,
+        payment_given_paise,
+        opening_balance_paise: opening_net,
+        adjustments_net_paise,
+        current_balance_paise,
+    })
+}
+
+pub fn get_customer_detail(conn: &Connection, customer_id: &str) -> AppResult<CustomerDetailResponse> {
+    let customer = get_customer_by_id(conn, customer_id)?;
+    let financials = compute_customer_financials(conn, customer_id)?;
     Ok(CustomerDetailResponse {
         customer,
         financials,
     })
-}
-
-/// Counts parties whose cached `current_due_paise` OR `supplier_payable_paise` diverges
-/// from the recomputed ledger balance.
-pub fn count_balance_mismatches(conn: &Connection) -> AppResult<i64> {
-    let mismatches: i64 = conn.query_row(
-        "WITH agg AS (
-            SELECT customer_id,
-                COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0) AS ps,
-                COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='received' THEN amount_paise ELSE 0 END), 0) AS pr,
-                COALESCE(SUM(CASE WHEN category='SALES_RETURN' AND transaction_type='return_in' THEN amount_paise ELSE 0 END), 0) AS sr,
-                COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type='received' THEN amount_paise
-                                  WHEN category='SALE' AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0) AS pay_rec,
-                COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise
-                                  WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise ELSE 0 END), 0) AS pay_giv,
-                COALESCE(SUM(CASE WHEN category='PURCHASE' AND transaction_type='purchase_in' THEN amount_paise ELSE 0 END), 0) AS sup_pur,
-                COALESCE(SUM(CASE WHEN category='PURCHASE' AND transaction_type='purchase_in' THEN paid_amount_paise
-                                  WHEN category='PURCHASE' AND transaction_type='purchase_out' THEN amount_paise ELSE 0 END), 0) AS sup_paid,
-                COALESCE(SUM(CASE WHEN category='PURCHASE_RETURN' AND transaction_type='return_out' THEN amount_paise ELSE 0 END), 0) AS sup_ret
-            FROM transactions
-            WHERE is_reversed = 0 AND doc_kind != 'REVERSAL'
-            GROUP BY customer_id
-        )
-        SELECT COUNT(*)
-        FROM customers c
-        LEFT JOIN agg a ON a.customer_id = c.id
-        WHERE c.current_due_paise != ((COALESCE(a.ps,0) - COALESCE(a.pr,0) - COALESCE(a.sr,0)) - (COALESCE(a.pay_rec,0) - COALESCE(a.pay_giv,0)))
-           OR c.supplier_payable_paise != ((COALESCE(a.sup_pur,0) - COALESCE(a.sup_ret,0)) - COALESCE(a.sup_paid,0))",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(mismatches)
 }

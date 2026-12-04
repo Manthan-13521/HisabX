@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { Droplets, Lock, AlertCircle, ShieldAlert, Loader2 } from "lucide-react";
+import { BookOpenCheck, Lock, AlertCircle, ShieldAlert, Loader2 } from "lucide-react";
 import toast from "react-hot-toast";
 import { useAuth } from "../lib/auth";
 import { ipc, parseIpcError } from "../lib/ipc";
@@ -21,7 +21,7 @@ export function LoginPage() {
     setSubmitting(true);
     try {
       await login(username, password);
-      toast.success("Signed in to AquaSync Business Desktop");
+      toast.success("Signed in to Hisab Desktop");
     } catch (err) {
       setError(parseIpcError(err));
     } finally {
@@ -48,10 +48,10 @@ export function LoginPage() {
       <div className="w-full max-w-md bg-surface border border-border rounded-3xl p-8 shadow-2xl space-y-6">
         <div className="text-center space-y-2">
           <div className="inline-flex p-3 rounded-2xl bg-brand/15 text-brand">
-            <Droplets className="w-8 h-8" />
+            <BookOpenCheck className="w-8 h-8" />
           </div>
-          <h1 className="text-2xl font-bold text-foreground">AquaSync Business Desktop</h1>
-          <p className="text-sm text-muted">Offline Accounting, Inventory & Workforce Suite</p>
+          <h1 className="text-2xl font-bold text-foreground">Hisab</h1>
+          <p className="text-sm text-muted">Business Accounting, Sales, Payments, Payroll & Invoices</p>
         </div>
 
         {dbBroken && (
@@ -61,17 +61,21 @@ export function LoginPage() {
               <div>
                 Database Integrity Check Failed
                 <p className="font-normal text-xs mt-1 text-rose-300">
-                  {status?.dbIntegrityError || "Corrupted database detected. Auto-overwrite is disabled to protect your data."}
+                  {status?.dbIntegrityError ||
+                    "Corrupted database detected. Auto-overwrite is disabled to protect your data."}
                 </p>
               </div>
             </div>
             <div className="space-y-2 pt-1">
-              <label className="block text-xs text-muted">Restore from verified backup folder path:</label>
+              <label htmlFor="emergency-restore-path" className="block text-xs text-muted">
+                Restore from verified Hisab backup folder path:
+              </label>
               <input
+                id="emergency-restore-path"
                 type="text"
                 value={restorePath}
                 onChange={(e) => setRestorePath(e.target.value)}
-                placeholder="C:\Users\...\backups\backup_..."
+                placeholder="C:\Users\...\backups\hisab_backup_..."
                 className="w-full px-3 py-2 text-xs rounded-xl bg-input border border-input-border text-foreground"
               />
               <button
@@ -87,7 +91,10 @@ export function LoginPage() {
         )}
 
         {error && (
-          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 text-sm flex items-center gap-2">
+          <div
+            role="alert"
+            className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 text-sm flex items-center gap-2"
+          >
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>{error}</span>
           </div>
@@ -95,9 +102,17 @@ export function LoginPage() {
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">Username</label>
+            <label htmlFor="login-username" className="block text-xs font-medium text-muted mb-1.5">
+              Username
+            </label>
             <input
+              id="login-username"
+              name="username"
               type="text"
+              autoComplete="username"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               required
@@ -106,9 +121,14 @@ export function LoginPage() {
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-muted mb-1.5">Password / PIN</label>
+            <label htmlFor="login-password" className="block text-xs font-medium text-muted mb-1.5">
+              Password / PIN
+            </label>
             <input
+              id="login-password"
+              name="password"
               type="password"
+              autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               required
@@ -127,7 +147,7 @@ export function LoginPage() {
               </>
             ) : (
               <>
-                <Lock className="w-4 h-4" /> Unlock Desktop Vault
+                <Lock className="w-4 h-4" /> Unlock Hisab Vault
               </>
             )}
           </button>

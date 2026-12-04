@@ -1,421 +1,521 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
-import { BarChart3, Loader2, TrendingUp } from "lucide-react";
-import { ProductCostAnalysisModal } from "../components/ProductCostAnalysisModal";
-import { ExportActionButtons } from "../components/ExportActionButtons";
-import {
-  Area,
-  AreaChart,
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Cell,
-  Pie,
-  PieChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
+import { AlertTriangle, Loader2 } from "lucide-react";
 import { formatMilli, formatRupees, ipc } from "../lib/ipc";
+import { resolveDatePreset, type DatePresetKey } from "../lib/ledgerDisplay";
+import { useAuth } from "../lib/auth";
+import { ExportActionButtons } from "../components/ExportActionButtons";
 
-const PIE_COLORS = ["#8b5cf6", "#22c55e", "#0ea5e9", "#f59e0b", "#ef4444", "#ec4899"];
+type TabId =
+  | "overview"
+  | "pnl"
+  | "cashflow"
+  | "balances"
+  | "expenses"
+  | "payroll"
+  | "sales";
+
+const TABS: { id: TabId; label: string }[] = [
+  { id: "overview", label: "Business Overview" },
+  { id: "pnl", label: "Profit & Loss" },
+  { id: "cashflow", label: "Cash Flow" },
+  { id: "balances", label: "Customer Balances" },
+  { id: "expenses", label: "Expenses" },
+  { id: "payroll", label: "Payroll" },
+  { id: "sales", label: "Sales Analysis" },
+];
 
 export function AnalyticsPage() {
-  const [timeframe, setTimeframe] = useState<"7d" | "30d" | "yearly" | "fy">("30d");
-  const [costItem, setCostItem] = useState<{ id: string; name: string } | null>(null);
+  const navigate = useNavigate();
+  const { profile } = useAuth();
+  const fyStart = profile?.financialYearStartMonth || 4;
 
-  const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ["advanced-analytics", timeframe],
-    queryFn: () => ipc.getAdvancedAnalytics(timeframe),
+  const [activeTab, setActiveTab] = useState<TabId>("overview");
+  const [datePreset, setDatePreset] = useState<DatePresetKey>("this_fy");
+  const [customStart, setCustomStart] = useState("");
+  const [customEnd, setCustomEnd] = useState("");
+
+  const dateRange = useMemo(() => {
+    if (datePreset === "custom") {
+      return {
+        startDate: customStart || undefined,
+        endDate: customEnd || undefined,
+      };
+    }
+    const r = resolveDatePreset(datePreset, fyStart);
+    return {
+      startDate: r.startDate || undefined,
+      endDate: r.endDate || undefined,
+    };
+  }, [datePreset, customStart, customEnd, fyStart]);
+
+  const { data, isLoading } = useQuery({
+    queryKey: ["hisab-analysis", dateRange],
+    queryFn: () => ipc.getAnalysis(dateRange),
   });
 
-  if (isLoading) {
-    return (
-      <div className="py-16 flex items-center justify-center gap-2 text-muted">
-        <Loader2 className="w-5 h-5 animate-spin" /> Crunching Business Intelligence...
-      </div>
-    );
-  }
-
-  if (isError || !data) {
-    return (
-      <div className="p-6 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-sm text-rose-300 flex items-center justify-between gap-3">
-        <span>Failed to load analytics data.</span>
-        <button
-          type="button"
-          onClick={() => void refetch()}
-          className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-xs font-semibold"
-        >
-          Retry
-        </button>
-      </div>
-    );
-  }
-
-  const trendChart = data.trendData.map((p) => ({
-    date: p.date,
-    Revenue: p.revenuePaise / 100,
-    Expenses: p.expensesPaise / 100,
-    Profit: p.profitPaise / 100,
-  }));
-
-  const yearlyChart = data.yearlyReport.map((p) => ({
-    month: p.month,
-    Revenue: p.revenuePaise / 100,
-    Profit: p.profitPaise / 100,
-  }));
-
-  const pieData = data.topProducts.map((p) => ({
-    name: p.name,
-    value: p.totalRevenuePaise / 100,
-  }));
+  const { data: tb } = useQuery({
+    queryKey: ["trial-balance-check", dateRange.endDate],
+    queryFn: () => ipc.getTrialBalance(dateRange.endDate),
+  });
 
   return (
-    <div className="space-y-6 max-w-7xl mx-auto">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold flex items-center gap-2">
-            <BarChart3 className="w-6 h-6 text-brand" /> Business Intelligence
-          </h1>
-          <p className="text-sm text-muted">IST revenue trends, profitability, top products & cashflow health</p>
+          <h1 className="text-2xl font-bold text-foreground">Business Analysis</h1>
+          <p className="text-sm text-muted">
+            Accurate financial health, Accrual P&L vs actual Cash Flow, receivables/payables & expense breakdown
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Analysis period"
+            value={datePreset}
+            onChange={(e) => setDatePreset(e.target.value as DatePresetKey)}
+            className="px-3 py-2 rounded-xl bg-surface border border-border text-xs text-foreground"
+          >
+            <option value="today">Today</option>
+            <option value="this_week">This Week</option>
+            <option value="this_month">This Month</option>
+            <option value="this_fy">This Financial Year</option>
+            <option value="all">All Time</option>
+            <option value="custom">Custom Range</option>
+          </select>
+
           <ExportActionButtons
             onExport={(kind) =>
               kind === "xlsx"
-                ? ipc.exportAnalyticsXlsx(timeframe)
-                : ipc.exportAnalyticsPdf(timeframe)
+                ? ipc.exportAnalysisXlsx({ section: activeTab, ...dateRange })
+                : ipc.exportAnalysisPdf({ section: activeTab, ...dateRange })
             }
           />
-          <div className="flex gap-1.5 bg-surface p-1 rounded-xl border border-border">
-            {(["7d", "30d", "yearly", "fy"] as const).map((tf) => (
-              <button
-                key={tf}
-                onClick={() => setTimeframe(tf)}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-medium uppercase ${
-                  timeframe === tf ? "bg-brand text-white" : "text-muted hover:text-foreground"
-                }`}
-              >
-                {tf === "yearly" ? "This Year" : tf === "fy" ? "This FY" : tf}
-              </button>
-            ))}
-          </div>
         </div>
       </div>
 
-      {/* V1.2 Profit & Cost Breakdown Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
-        <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Sales Revenue</div>
-          <div className="text-xl font-bold font-mono mt-1">{formatRupees(data.totalRevenuePaise)}</div>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Product Cost (COGS)</div>
-          <div className="text-xl font-bold font-mono text-amber-400 mt-1">
-            {formatRupees(data.totalCogsPaise ?? 0)}
-          </div>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Gross Profit ({(data.grossMarginPct ?? 0).toFixed(1)}%)</div>
-          <div className="text-xl font-bold font-mono text-emerald-400 mt-1">
-            {formatRupees(data.grossProfitPaise ?? 0)}
-          </div>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Operating Expenses</div>
-          <div className="text-xl font-bold font-mono text-rose-400 mt-1">
-            {formatRupees(data.operatingExpensesPaise ?? 0)}
-          </div>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Net Profit ({data.profitMarginPct.toFixed(1)}%)</div>
-          <div
-            className={`text-xl font-bold font-mono mt-1 ${
-              data.netProfitPaise >= 0 ? "text-emerald-400" : "text-rose-400"
-            }`}
-          >
-            {formatRupees(data.netProfitPaise)}
-          </div>
-        </div>
-      </div>
-
-      {(data.uncostedRevenuePaise ?? 0) > 0 && (
-        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300">
-          Uncosted Revenue: <strong className="font-mono">{formatRupees(data.uncostedRevenuePaise ?? 0)}</strong> — assign
-          opening unit costs in Inventory for 100% COGS coverage.
+      {datePreset === "custom" && (
+        <div className="flex gap-3 p-3 rounded-xl bg-surface border border-border text-xs">
+          <input
+            type="date"
+            value={customStart}
+            onChange={(e) => setCustomStart(e.target.value)}
+            className="px-2.5 py-1 rounded-lg bg-input border border-input-border"
+          />
+          <input
+            type="date"
+            value={customEnd}
+            onChange={(e) => setCustomEnd(e.target.value)}
+            className="px-2.5 py-1 rounded-lg bg-input border border-input-border"
+          />
         </div>
       )}
 
-      {/* Complementary Liquidity & Balances Strip (No duplicates from Profit strip) */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Money to Receive (Receivables)</div>
-          <div className="text-lg font-bold font-mono text-amber-400 mt-1">{formatRupees(data.totalReceivablesPaise)}</div>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Money to Pay (Payables)</div>
-          <div className="text-lg font-bold font-mono mt-1">{formatRupees(data.totalPayablesPaise)}</div>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Net Cash Flow</div>
-          <div className={`text-lg font-bold font-mono mt-1 ${data.currentCashFlowPaise >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-            {formatRupees(data.currentCashFlowPaise)}
-          </div>
-          <div className="text-[10px] text-muted mt-0.5">
-            In: {formatRupees(data.cashInPaise, false)} • Out: {formatRupees(data.cashOutPaise, false)}
-          </div>
-        </div>
+      {/* Accessible 7-Tab Bar */}
+      <div
+        role="tablist"
+        aria-label="Analysis Sections"
+        className="flex overflow-x-auto border-b border-border gap-1"
+      >
+        {TABS.map((t) => {
+          const selected = activeTab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              id={`tab-${t.id}`}
+              aria-selected={selected}
+              onClick={() => setActiveTab(t.id)}
+              className={`relative px-4 py-2.5 text-sm whitespace-nowrap transition-colors ${
+                selected
+                  ? "text-brand font-semibold border-b-2 border-brand"
+                  : "text-muted hover:text-foreground"
+              }`}
+            >
+              {t.label}
+            </button>
+          );
+        })}
       </div>
 
-      {/* Charts */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
-          <h2 className="font-semibold text-sm">Revenue & Profit Trend</h2>
-          <div className="h-64">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={trendChart}>
-                <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                <XAxis dataKey="date" tick={{ fontSize: 11, fill: "var(--muted)" }} />
-                <YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} />
-                <Tooltip
-                  contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-                  formatter={(v: unknown) => formatRupees(Math.round(Number(v ?? 0) * 100))}
-                />
-                <Area type="monotone" dataKey="Revenue" stroke="#8b5cf6" fill="#8b5cf6" fillOpacity={0.2} />
-                <Area type="monotone" dataKey="Expenses" stroke="#f59e0b" fill="#f59e0b" fillOpacity={0.12} />
-                <Area type="monotone" dataKey="Profit" stroke="#22c55e" fill="#22c55e" fillOpacity={0.15} />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
+      {isLoading || !data ? (
+        <div className="p-12 flex items-center justify-center gap-2 text-sm text-muted">
+          <Loader2 className="w-4 h-4 animate-spin text-brand" /> Loading financial analysis...
         </div>
+      ) : (
+        <div role="tabpanel" aria-labelledby={`tab-${activeTab}`} className="space-y-5">
+          {/* Missing Direct Cost Disclosure when incomplete */}
+          {!data.profitAndLoss.hasCompleteCostData && (
+            <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-300 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+              <div>
+                <strong>Direct Cost Completeness Disclosure:</strong>{" "}
+                {data.profitAndLoss.uncostedLinesCount} product sale line(s) do not have a recorded unit cost
+                ({data.profitAndLoss.costedLinesCount} costed). Hisab does not fabricate COGS or treat &quot;Product Received&quot; as COGS.
+              </div>
+            </div>
+          )}
 
-        <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
-          <h2 className="font-semibold text-sm">Yearly Performance (IST Calendar Months)</h2>
-          <div className="h-64">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={yearlyChart}>
-                <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                <XAxis dataKey="month" tick={{ fontSize: 11, fill: "var(--muted)" }} />
-                <YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} />
-                <Tooltip
-                  contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-                  formatter={(v: unknown) => formatRupees(Math.round(Number(v ?? 0) * 100))}
-                />
-                <Bar dataKey="Revenue" fill="#8b5cf6" radius={[6, 6, 0, 0]} />
-                <Bar dataKey="Profit" fill="#22c55e" radius={[6, 6, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-      </div>
-
-      {/* Insights & Breakdown */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Top Customers & Pending */}
-        <div className="p-5 rounded-2xl bg-surface border border-border space-y-4">
-          <h2 className="font-semibold text-sm">Top Customers by Sales</h2>
-          <div className="space-y-2">
-            {data.topCustomers.length === 0 ? (
-              <p className="text-xs text-muted">No sales in selected timeframe.</p>
-            ) : (
-              data.topCustomers.map((c) => (
-                <div key={c.id} className="flex justify-between text-xs py-1.5 border-b border-border last:border-0">
-                  <Link to={`/customers/${c.id}`} className="font-medium truncate hover:text-brand">
-                    {c.name}
-                  </Link>
-                  <span className="font-mono">{formatRupees(c.totalPurchasePaise)}</span>
+          {activeTab === "overview" && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="p-4 rounded-2xl bg-surface border border-border">
+                <div className="text-xs text-muted">Net Revenue (Sales + Recoveries)</div>
+                <div className="text-xl font-bold tabular-nums mt-1">
+                  {formatRupees(data.profitAndLoss.netRevenuePaise)}
                 </div>
-              ))
-            )}
-          </div>
-          <h3 className="font-semibold text-xs text-muted uppercase pt-2">Highest Pending Dues</h3>
-          <div className="space-y-2">
-            {data.highestPending.map((c) => (
-              <div key={c.id} className="flex justify-between text-xs py-1 border-b border-border last:border-0">
-                <Link to={`/customers/${c.id}`} className="truncate hover:text-brand">
-                  {c.name}
-                </Link>
-                <span className="font-mono text-amber-400">{formatRupees(c.currentDuePaise)}</span>
               </div>
-            ))}
-          </div>
-        </div>
+              <div className="p-4 rounded-2xl bg-surface border border-border">
+                <div className="text-xs text-muted">Net Profit (Accrual)</div>
+                <div
+                  className={`text-xl font-bold tabular-nums mt-1 ${
+                    data.profitAndLoss.netProfitPaise >= 0 ? "text-emerald-500" : "text-rose-500"
+                  }`}
+                >
+                  {formatRupees(data.profitAndLoss.netProfitPaise)}
+                </div>
+              </div>
+              <div className="p-4 rounded-2xl bg-surface border border-border">
+                <div className="text-xs text-muted">Net Cash Flow (Cash / Bank / UPI)</div>
+                <div
+                  className={`text-xl font-bold tabular-nums mt-1 ${
+                    data.cashFlow.netCashFlowPaise >= 0 ? "text-emerald-500" : "text-rose-500"
+                  }`}
+                >
+                  {formatRupees(data.cashFlow.netCashFlowPaise)}
+                </div>
+              </div>
+              <div className="p-4 rounded-2xl bg-surface border border-border">
+                <div className="text-xs text-muted">Customer Receivables (Live)</div>
+                <div className="text-xl font-bold text-emerald-500 tabular-nums mt-1">
+                  {formatRupees(data.totalReceivablesPaise)}
+                </div>
+              </div>
+              <div className="p-4 rounded-2xl bg-surface border border-border">
+                <div className="text-xs text-muted">Customer Payables (Live)</div>
+                <div className="text-xl font-bold text-rose-500 tabular-nums mt-1">
+                  {formatRupees(data.totalPayablesPaise)}
+                </div>
+              </div>
+              <div className="p-4 rounded-2xl bg-surface border border-border">
+                <div className="text-xs text-muted">Trial Balance Integrity</div>
+                <div className="text-sm font-semibold text-foreground mt-1">
+                  {tb?.isBalanced
+                    ? `Balanced (${formatRupees(tb.totalDebitPaise)})`
+                    : "Checking..."}
+                </div>
+              </div>
+            </div>
+          )}
 
-        {/* Product Pie */}
-        <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
-          <h2 className="font-semibold text-sm">Top Products by Revenue</h2>
-          {pieData.length === 0 ? (
-            <div className="py-12 text-center text-xs text-muted">No product data in timeframe.</div>
-          ) : (
-            <>
-              <div className="h-44">
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie data={pieData} dataKey="value" nameKey="name" outerRadius={68} innerRadius={35}>
-                      {pieData.map((_, idx) => (
-                        <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
-                      ))}
-                    </Pie>
-                    <Tooltip
-                      contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)", borderRadius: "0.75rem" }}
-                      formatter={(val) => [`₹${Number(val ?? 0).toFixed(2)}`, "Revenue"]}
-                    />
-                  </PieChart>
-                </ResponsiveContainer>
+          {activeTab === "pnl" && (
+            <div className="bg-surface border border-border rounded-2xl overflow-hidden">
+              <table className="w-full text-sm">
+                <thead className="bg-surface-hover/80 text-xs text-muted uppercase">
+                  <tr>
+                    <th className="px-4 py-3 text-left">Accrual P&amp;L Line Item</th>
+                    <th className="px-4 py-3 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border-subtle">
+                  <tr>
+                    <td className="px-4 py-2.5">Sales Revenue (Product Sent)</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums">
+                      {formatRupees(data.profitAndLoss.salesRevenuePaise)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2.5">Transport / Freight Recovered</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums">
+                      {formatRupees(data.profitAndLoss.freightRecoveredPaise)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2.5">Adjustments Net</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums">
+                      {formatRupees(data.profitAndLoss.adjustmentsIncomePaise)}
+                    </td>
+                  </tr>
+                  <tr className="font-semibold bg-background/40">
+                    <td className="px-4 py-2.5">Net Operating Revenue</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums">
+                      {formatRupees(data.profitAndLoss.netRevenuePaise)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2.5">Less: Recorded Direct Product Cost</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums text-rose-500">
+                      -{formatRupees(data.profitAndLoss.recordedDirectCostPaise)}
+                    </td>
+                  </tr>
+                  <tr className="font-semibold">
+                    <td className="px-4 py-2.5">
+                      Gross Profit ({data.profitAndLoss.grossMarginPct.toFixed(1)}%)
+                    </td>
+                    <td className="px-4 py-2.5 text-right tabular-nums">
+                      {formatRupees(data.profitAndLoss.grossProfitPaise)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2.5">Less: Business Expenses (Paid & Unpaid Accrual)</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums text-rose-500">
+                      -{formatRupees(data.profitAndLoss.operatingExpensesPaise)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2.5">Less: Payroll Expenses (Earned Staff Cost)</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums text-rose-500">
+                      -{formatRupees(data.profitAndLoss.payrollExpensesPaise)}
+                    </td>
+                  </tr>
+                  <tr className="font-bold text-base bg-surface-hover/70">
+                    <td className="px-4 py-3">
+                      Net Profit ({data.profitAndLoss.profitMarginPct.toFixed(1)}%)
+                    </td>
+                    <td
+                      className={`px-4 py-3 text-right tabular-nums ${
+                        data.profitAndLoss.netProfitPaise >= 0 ? "text-emerald-500" : "text-rose-500"
+                      }`}
+                    >
+                      {formatRupees(data.profitAndLoss.netProfitPaise)}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {activeTab === "cashflow" && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="bg-surface border border-border rounded-2xl overflow-hidden">
+                <table className="w-full text-sm">
+                  <thead className="bg-surface-hover/80 text-xs text-muted uppercase">
+                    <tr>
+                      <th className="px-4 py-3 text-left">Cash Movement (Actual Cash/Bank)</th>
+                      <th className="px-4 py-3 text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border-subtle">
+                    <tr>
+                      <td className="px-4 py-2.5">Customer Payments Received</td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-emerald-500">
+                        +{formatRupees(data.cashFlow.customerPaymentsReceivedPaise)}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-4 py-2.5">Inline Payments with Product Sent</td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-emerald-500">
+                        +{formatRupees(data.cashFlow.saleInlinePaymentsReceivedPaise)}
+                      </td>
+                    </tr>
+                    <tr className="font-semibold">
+                      <td className="px-4 py-2.5">Total Cash In</td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-emerald-500">
+                        {formatRupees(data.cashFlow.totalCashInPaise)}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-4 py-2.5">Customer Payments Given</td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-rose-500">
+                        -{formatRupees(data.cashFlow.customerPaymentsGivenPaise)}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-4 py-2.5">Inline Paid on Product Received</td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-rose-500">
+                        -{formatRupees(data.cashFlow.receivedGoodsInlinePaidPaise)}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-4 py-2.5">Paid Business Expenses</td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-rose-500">
+                        -{formatRupees(data.cashFlow.expensePaymentsPaise)}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-4 py-2.5">Payroll Cash Paid + Advances</td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-rose-500">
+                        -{formatRupees(data.cashFlow.payrollPaymentsPaise + data.cashFlow.payrollAdvancesPaise)}
+                      </td>
+                    </tr>
+                    <tr className="font-bold text-base bg-surface-hover/70">
+                      <td className="px-4 py-3">Net Cash Flow</td>
+                      <td className="px-4 py-3 text-right tabular-nums">
+                        {formatRupees(data.cashFlow.netCashFlowPaise)}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
-              <div className="space-y-1">
-                {data.topProducts.map((p, idx) => (
-                  <div key={p.name} className="flex justify-between text-xs">
-                    <span className="flex items-center gap-1.5 truncate">
-                      <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: PIE_COLORS[idx % PIE_COLORS.length] }} />
-                      {p.name} ({formatMilli(p.totalSoldMilli)})
-                    </span>
-                    <span className="font-mono">{formatRupees(p.totalRevenuePaise)}</span>
-                  </div>
-                ))}
-              </div>
-              {data.leastPerformingProducts.length > 0 && (
-                <div className="pt-3 border-t border-border space-y-1">
-                  <div className="text-[11px] font-semibold text-muted uppercase">Least Performing Products</div>
-                  {data.leastPerformingProducts.map((p) => (
-                    <div key={p.name} className="flex justify-between text-xs text-muted">
-                      <span className="truncate">{p.name} ({formatMilli(p.totalSoldMilli)})</span>
-                      <span className="font-mono">{formatRupees(p.totalRevenuePaise)}</span>
+
+              <div className="bg-surface border border-border rounded-2xl p-4 space-y-3">
+                <div className="text-xs font-semibold uppercase text-muted">
+                  Net Movement by Payment Method
+                </div>
+                <div className="space-y-2">
+                  {data.cashFlow.methodsBreakdown.map((m) => (
+                    <div
+                      key={m.method}
+                      className="flex justify-between items-center p-2.5 rounded-xl bg-background border border-border text-sm"
+                    >
+                      <span className="font-medium uppercase">{m.method}</span>
+                      <span className="font-semibold tabular-nums">{formatRupees(m.totalPaise)}</span>
                     </div>
                   ))}
                 </div>
-              )}
-            </>
+              </div>
+            </div>
+          )}
+
+          {activeTab === "balances" && (
+            <div className="bg-surface border border-border rounded-2xl overflow-hidden">
+              <div tabIndex={0} role="region" aria-label="Customer balances" className="table-wrapper">
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-surface-hover/80 text-xs text-muted uppercase">
+                    <tr>
+                      <th className="px-4 py-3">Customer</th>
+                      <th className="px-4 py-3 text-right">Product Sent</th>
+                      <th className="px-4 py-3 text-right">Product Received</th>
+                      <th className="px-4 py-3 text-right">Payment Received</th>
+                      <th className="px-4 py-3 text-right">Payment Given</th>
+                      <th className="px-4 py-3 text-right">Current Balance</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border-subtle">
+                    {data.customerBalances.map((c) => (
+                      <tr
+                        key={c.id}
+                        onClick={() => navigate(`/customers/${c.id}`)}
+                        className="hover:bg-surface-hover/50 cursor-pointer"
+                      >
+                        <td className="px-4 py-2.5 font-medium">{c.name}</td>
+                        <td className="px-4 py-2.5 text-right tabular-nums">
+                          {formatRupees(c.productSentPaise)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums">
+                          {formatRupees(c.productReceivedPaise)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums text-emerald-500">
+                          {formatRupees(c.paymentReceivedPaise)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums text-amber-500">
+                          {formatRupees(c.paymentGivenPaise)}
+                        </td>
+                        <td
+                          className={`px-4 py-2.5 text-right font-bold tabular-nums ${
+                            c.currentBalancePaise > 0
+                              ? "text-emerald-500"
+                              : c.currentBalancePaise < 0
+                              ? "text-rose-500"
+                              : "text-muted"
+                          }`}
+                        >
+                          {formatRupees(Math.abs(c.currentBalancePaise))}{" "}
+                          <span className="text-[11px] font-normal text-muted">
+                            ({c.currentBalancePaise > 0 ? "Recv" : c.currentBalancePaise < 0 ? "Pay" : "Settled"})
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {activeTab === "expenses" && (
+            <div className="bg-surface border border-border rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap gap-6 text-sm">
+                <div>
+                  Total: <strong>{formatRupees(data.expenseSummary.totalAmountPaise)}</strong>
+                </div>
+                <div className="text-emerald-500">
+                  Paid: <strong>{formatRupees(data.expenseSummary.paidAmountPaise)}</strong>
+                </div>
+                <div className="text-amber-500">
+                  Unpaid: <strong>{formatRupees(data.expenseSummary.unpaidAmountPaise)}</strong>
+                </div>
+              </div>
+              <div className="space-y-2">
+                {data.profitAndLoss.expenseBreakdown.map(([cat, amt]) => (
+                  <div
+                    key={cat}
+                    className="flex justify-between p-2.5 rounded-xl bg-background border border-border text-sm"
+                  >
+                    <span>{cat}</span>
+                    <span className="font-semibold tabular-nums">{formatRupees(amt)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {activeTab === "payroll" && (
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <div className="p-4 rounded-2xl bg-surface border border-border">
+                <div className="text-xs text-muted">Payroll Expense (Period)</div>
+                <div className="text-xl font-bold mt-1">
+                  {formatRupees(data.profitAndLoss.payrollExpensesPaise)}
+                </div>
+              </div>
+              <div className="p-4 rounded-2xl bg-surface border border-border">
+                <div className="text-xs text-muted">Salary Paid (Period)</div>
+                <div className="text-xl font-bold text-emerald-500 mt-1">
+                  {formatRupees(data.cashFlow.payrollPaymentsPaise)}
+                </div>
+              </div>
+              <div className="p-4 rounded-2xl bg-surface border border-border">
+                <div className="text-xs text-muted">Advances Paid (Period)</div>
+                <div className="text-xl font-bold text-amber-500 mt-1">
+                  {formatRupees(data.cashFlow.payrollAdvancesPaise)}
+                </div>
+              </div>
+              <div className="p-4 rounded-2xl bg-surface border border-border">
+                <div className="text-xs text-muted">Staff Outstanding Due</div>
+                <div className="text-xl font-bold text-rose-500 mt-1">
+                  {formatRupees(data.payrollSummary.totalDuePaise)}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === "sales" && (
+            <div className="bg-surface border border-border rounded-2xl overflow-hidden">
+              <table className="w-full text-sm text-left">
+                <thead className="bg-surface-hover/80 text-xs text-muted uppercase">
+                  <tr>
+                    <th className="px-4 py-3">Product Name</th>
+                    <th className="px-4 py-3 text-right">Quantity Sent</th>
+                    <th className="px-4 py-3 text-right">Revenue</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border-subtle">
+                  {data.topProducts.length === 0 ? (
+                    <tr>
+                      <td colSpan={3} className="px-4 py-8 text-center text-muted">
+                        No product sales in selected period.
+                      </td>
+                    </tr>
+                  ) : (
+                    data.topProducts.map((p) => (
+                      <tr key={p.name}>
+                        <td className="px-4 py-2.5 font-medium">{p.name}</td>
+                        <td className="px-4 py-2.5 text-right tabular-nums">
+                          {formatMilli(p.totalSoldMilli)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-semibold tabular-nums">
+                          {formatRupees(p.totalRevenuePaise)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
-
-        {/* Payment Methods & Health */}
-        <div className="p-5 rounded-2xl bg-surface border border-border space-y-4">
-          <h2 className="font-semibold text-sm">Payment Methods & Health</h2>
-          <div className="space-y-2">
-            {data.methodsBreakdown.length === 0 ? (
-              <p className="text-xs text-muted">No receipts in timeframe.</p>
-            ) : (
-              data.methodsBreakdown.map((m) => (
-                <div key={m.method} className="flex justify-between text-xs py-1 border-b border-border last:border-0">
-                  <span className="uppercase font-medium">{m.method}</span>
-                  <span className="font-mono text-emerald-400">{formatRupees(m.totalPaise)}</span>
-                </div>
-              ))
-            )}
-          </div>
-
-          <div className="space-y-3 pt-2 border-t border-border">
-            <div>
-              <div className="flex justify-between text-xs mb-1">
-                <span>Profit Margin</span>
-                <span className="font-mono">{data.profitMarginPct.toFixed(1)}%</span>
-              </div>
-              <div className="h-2 rounded-full bg-surface-hover overflow-hidden">
-                <div className="h-full bg-emerald-500" style={{ width: `${Math.max(0, Math.min(100, data.profitMarginPct))}%` }} />
-              </div>
-            </div>
-            <div>
-              <div className="flex justify-between text-xs mb-1">
-                <span>Receivable Ratio</span>
-                <span className="font-mono">{data.receivableRatioPct.toFixed(1)}%</span>
-              </div>
-              <div className="h-2 rounded-full bg-surface-hover overflow-hidden">
-                <div className="h-full bg-amber-500" style={{ width: `${Math.max(0, Math.min(100, data.receivableRatioPct))}%` }} />
-              </div>
-            </div>
-            <div className="flex justify-between text-xs pt-1">
-              <span className="text-muted">Cash Flow Status</span>
-              <span className={`font-semibold ${
-                data.cashFlowStatus === "Positive" ? "text-emerald-400" : data.cashFlowStatus === "Negative" ? "text-rose-400" : "text-muted"
-              }`}>
-                {data.cashFlowStatus}
-              </span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Product Profitability */}
-      <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="font-semibold text-sm flex items-center gap-2">
-              <TrendingUp className="w-4 h-4 text-emerald-400" /> Product Profitability & Cost Analysis
-            </h2>
-            <p className="text-xs text-muted">
-              Actual gross profit and margin from recorded sales & COGS; open Cost Analysis for BOM breakdown and what-if profit simulation.
-            </p>
-          </div>
-        </div>
-        {(data.productProfitability ?? []).length === 0 ? (
-          <p className="text-xs text-muted">No product sales recorded in this timeframe.</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left">
-              <thead className="text-muted border-b border-border">
-                <tr>
-                  <th className="py-2 pr-3">Product</th>
-                  <th className="py-2 px-3 text-right">Sold Qty</th>
-                  <th className="py-2 px-3 text-right">Revenue</th>
-                  <th className="py-2 px-3 text-right">COGS</th>
-                  <th className="py-2 px-3 text-right">Actual Profit</th>
-                  <th className="py-2 px-3 text-right">Margin</th>
-                  <th className="py-2 px-3 text-right">Default Price</th>
-                  <th className="py-2 pl-3 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60">
-                {(data.productProfitability ?? []).map((row, idx) => (
-                  <tr key={`${row.itemId ?? row.name}-${idx}`} className="hover:bg-surface-hover/40">
-                    <td className="py-2 pr-3 font-medium">
-                      <div>{row.name}</div>
-                      {row.uncostedLines > 0 && (
-                        <span className="text-[10px] text-amber-400">
-                          Includes {row.uncostedLines} uncosted line(s)
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-2 px-3 text-right font-mono">{formatMilli(row.soldQtyMilli)}</td>
-                    <td className="py-2 px-3 text-right font-mono">{formatRupees(row.revenuePaise)}</td>
-                    <td className="py-2 px-3 text-right font-mono">{formatRupees(row.cogsPaise)}</td>
-                    <td className={`py-2 px-3 text-right font-mono font-semibold ${row.grossProfitPaise >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                      {formatRupees(row.grossProfitPaise)}
-                    </td>
-                    <td className="py-2 px-3 text-right font-mono">{(row.grossMarginBps / 100).toFixed(1)}%</td>
-                    <td className="py-2 px-3 text-right font-mono text-muted">
-                      {row.defaultSellPricePaise > 0 ? formatRupees(row.defaultSellPricePaise) : "—"}
-                    </td>
-                    <td className="py-2 pl-3 text-right">
-                      {row.itemId ? (
-                        <button
-                          type="button"
-                          onClick={() => setCostItem({ id: row.itemId!, name: row.name })}
-                          className="px-2.5 py-1 rounded-lg bg-brand/15 text-brand hover:bg-brand/25 font-medium"
-                        >
-                          Cost Analysis
-                        </button>
-                      ) : (
-                        <span className="text-muted">—</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-
-      <ProductCostAnalysisModal
-        open={Boolean(costItem)}
-        onClose={() => setCostItem(null)}
-        itemId={costItem?.id ?? ""}
-        itemName={costItem?.name ?? ""}
-      />
+      )}
     </div>
   );
 }

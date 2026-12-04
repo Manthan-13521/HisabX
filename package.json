@@ -1,6 +1,6 @@
 {
-  "name": "aquasync-business-desktop",
-  "version": "1.4.0",
+  "name": "hisab-desktop",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -37,6 +37,7 @@
     "jsdom": "^26.1.0",
     "tailwindcss": "^4.1.4",
     "typescript": "^5.8.3",
+    "vite": "7.3.8",
     "vitest": "^4.1.10"
   }
 }

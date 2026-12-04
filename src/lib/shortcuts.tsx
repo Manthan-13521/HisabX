@@ -5,17 +5,16 @@ import { ipc, type ShortcutBinding } from "./ipc";
 export const DEFAULT_SHORTCUT_LIST: ShortcutBinding[] = [
   { actionId: "help", label: "Shortcut Help", category: "General", keys: "F1", defaultKeys: "F1" },
   { actionId: "focus_date", label: "Transaction Date Field", category: "Data Entry", keys: "F2", defaultKeys: "F2" },
-  { actionId: "customer_search", label: "Customer Search", category: "Navigation", keys: "F3", defaultKeys: "F3" },
+  { actionId: "customer_search", label: "Customers Search", category: "Navigation", keys: "F3", defaultKeys: "F3" },
   { actionId: "new_sale", label: "New Sale", category: "Data Entry", keys: "F4", defaultKeys: "F4" },
   { actionId: "new_payment", label: "New Payment", category: "Data Entry", keys: "F5", defaultKeys: "F5" },
-  { actionId: "new_purchase", label: "Incoming Product / Purchase", category: "Data Entry", keys: "F6", defaultKeys: "F6" },
+  { actionId: "new_expense", label: "New Expense", category: "Data Entry", keys: "F6", defaultKeys: "F6" },
   { actionId: "new_customer", label: "New Customer", category: "Data Entry", keys: "F7", defaultKeys: "F7" },
-  { actionId: "stock_entry", label: "Stock Entry", category: "Data Entry", keys: "F8", defaultKeys: "F8" },
-  { actionId: "labour_entry", label: "Labour Entry", category: "Data Entry", keys: "F9", defaultKeys: "F9" },
-  { actionId: "invoice", label: "GST Invoice", category: "Navigation", keys: "F10", defaultKeys: "F10" },
+  { actionId: "payroll", label: "Payroll", category: "Navigation", keys: "F9", defaultKeys: "F9" },
+  { actionId: "invoice", label: "Invoices", category: "Navigation", keys: "F10", defaultKeys: "F10" },
   { actionId: "dashboard", label: "Dashboard", category: "Navigation", keys: "F11", defaultKeys: "F11" },
-  { actionId: "calculator", label: "Calculator", category: "General", keys: "F12", defaultKeys: "F12" },
-  { actionId: "save_form", label: "Save Current Manual Form", category: "Form Actions", keys: "Ctrl+S", defaultKeys: "Ctrl+S" },
+  { actionId: "analysis", label: "Analysis", category: "Navigation", keys: "F12", defaultKeys: "F12" },
+  { actionId: "save_form", label: "Save Current Form", category: "Form Actions", keys: "Ctrl+S", defaultKeys: "Ctrl+S" },
   { actionId: "search_current", label: "Search Current Module", category: "Form Actions", keys: "Ctrl+F", defaultKeys: "Ctrl+F" },
   { actionId: "print_report", label: "Print Current Report", category: "Form Actions", keys: "Ctrl+P", defaultKeys: "Ctrl+P" },
   { actionId: "new_record", label: "New Record in Current Module", category: "Form Actions", keys: "Ctrl+N", defaultKeys: "Ctrl+N" },
@@ -99,9 +98,7 @@ export function ShortcutsProvider({
     if (!authenticated) return;
 
     const handler = (e: KeyboardEvent) => {
-      // Prevent accidental repeat triggers from held keys
       if (e.repeat && e.key !== "Tab") {
-        // Still suppress WebView2 browser F5 reload/etc on held keys
         const maybeAction = chordToAction.get(eventToChord(e).toLowerCase());
         if (maybeAction) e.preventDefault();
         return;
@@ -111,8 +108,6 @@ export function ShortcutsProvider({
       const actionId = chordToAction.get(chord);
       if (!actionId) return;
 
-      // Never interfere with non-escape keys on Approvals screen sensitive confirm areas,
-      // and NEVER allow any keyboard shortcut to approve AI proposals.
       const activeEl = document.activeElement as HTMLElement | null;
       if (activeEl?.closest("[data-shortcut-capture='true']")) {
         return;
@@ -129,7 +124,6 @@ export function ShortcutsProvider({
         return;
       }
 
-      // Suppress global navigation/save/new shortcuts while a confirm overlay is active
       if (activeEl?.closest("[data-sensitive-confirm='true']")) {
         return;
       }
@@ -137,7 +131,7 @@ export function ShortcutsProvider({
       e.preventDefault();
 
       const dispatchPageEvent = (id: string) => {
-        window.dispatchEvent(new CustomEvent("aquasync:shortcut", { detail: { actionId: id } }));
+        window.dispatchEvent(new CustomEvent("hisab:shortcut", { detail: { actionId: id } }));
       };
 
       switch (actionId) {
@@ -153,6 +147,9 @@ export function ShortcutsProvider({
         case "dashboard":
           navigate("/dashboard");
           break;
+        case "analysis":
+          navigate("/analytics");
+          break;
         case "customer_search":
           navigate("/customers");
           window.setTimeout(() => {
@@ -160,34 +157,32 @@ export function ShortcutsProvider({
           }, 40);
           break;
         case "new_sale":
-          navigate("/sales?shortcut=new&type=sent");
+          navigate("/sales?shortcut=new");
           dispatchPageEvent("new_sale");
-          break;
-        case "new_purchase":
-          navigate("/purchases?shortcut=new");
-          dispatchPageEvent("new_purchase");
           break;
         case "new_payment":
           navigate("/payments?shortcut=new");
           dispatchPageEvent("new_payment");
           break;
+        case "new_expense":
+          navigate("/expenses?shortcut=new");
+          dispatchPageEvent("new_expense");
+          break;
         case "new_customer":
           navigate("/customers?shortcut=new");
           dispatchPageEvent("new_customer");
           break;
-        case "stock_entry":
-          navigate("/stock?shortcut=new");
-          dispatchPageEvent("stock_entry");
-          break;
-        case "labour_entry":
+        case "payroll":
           navigate("/labour?shortcut=new");
-          dispatchPageEvent("labour_entry");
+          dispatchPageEvent("payroll");
           break;
         case "invoice":
           navigate("/invoice");
           break;
         case "focus_date": {
-          const dialogDate = document.querySelector<HTMLInputElement>("[role='dialog'] input[type='date']");
+          const dialogDate = document.querySelector<HTMLInputElement>(
+            "dialog[open] input[type='date'], [role='dialog'] input[type='date']"
+          );
           const pageDate = document.querySelector<HTMLInputElement>("main input[type='date']");
           (dialogDate || pageDate)?.focus();
           dispatchPageEvent("focus_date");
@@ -216,10 +211,12 @@ export function ShortcutsProvider({
           }
           break;
         case "save_form": {
-          // Strict security guard: NEVER auto-submit AI Approvals screen!
-          if (location.pathname.startsWith("/approvals")) return;
-          const modalForm = document.querySelector<HTMLFormElement>("[role='dialog'] form");
-          const pageForm = modalForm ?? document.querySelector<HTMLFormElement>("main form:not([data-no-shortcut-submit='true'])");
+          const modalForm = document.querySelector<HTMLFormElement>(
+            "dialog[open] form, [role='dialog'] form"
+          );
+          const pageForm =
+            modalForm ??
+            document.querySelector<HTMLFormElement>("main form:not([data-no-shortcut-submit='true'])");
           if (!pageForm) return;
           const submitBtn = pageForm.querySelector<HTMLButtonElement>("button[type='submit']");
           if (submitBtn?.disabled) return;
@@ -266,7 +263,7 @@ export function useShortcutListener(actionId: string, handler: () => void) {
         handler();
       }
     };
-    window.addEventListener("aquasync:shortcut", fn);
-    return () => window.removeEventListener("aquasync:shortcut", fn);
+    window.addEventListener("hisab:shortcut", fn);
+    return () => window.removeEventListener("hisab:shortcut", fn);
   }, [actionId, handler]);
 }

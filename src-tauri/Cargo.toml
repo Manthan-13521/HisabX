@@ -1,25 +1,17 @@
 [package]
-name = "aquasync-business-desktop"
-version = "1.4.0"
-description = "AquaSync Business Desktop V1.2 — Connected Business Logic, MWA/FIFO Inventory Costing & Financial Accuracy"
-authors = ["AquaSync"]
+name = "hisab-desktop"
+version = "1.0.0"
+description = "Hisab Desktop — Simple Offline Business Accounting, Sales, Payments, Payroll, Expenses & Reporting"
+authors = ["Hisab"]
 edition = "2021"
 
 [lib]
-name = "aquasync_business_desktop_lib"
+name = "hisab_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
-name = "aquasync-business-desktop"
+name = "hisab-desktop"
 path = "src/main.rs"
-
-[[bin]]
-name = "aquasync-agent"
-path = "src/bin/aquasync_agent.rs"
-
-[[example]]
-name = "aquasync_bench"
-path = "examples/aquasync_bench.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

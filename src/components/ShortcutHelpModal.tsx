@@ -12,7 +12,7 @@ export function ShortcutHelpModal() {
         <div className="p-3 rounded-xl bg-brand/10 border border-brand/20 text-xs text-foreground flex items-center gap-2">
           <Keyboard className="w-4 h-4 text-brand shrink-0" />
           <span>
-            Press <kbd className="px-1.5 py-0.5 rounded bg-background border border-border font-mono">F1</kbd> anytime for help or customize shortcuts in <strong>Settings</strong>. No shortcut can ever approve or execute AI proposals.
+            Press <kbd className="px-1.5 py-0.5 rounded bg-background border border-border font-mono">F1</kbd> anytime for help or customize shortcuts in <strong>Business Settings</strong>.
           </span>
         </div>
 
