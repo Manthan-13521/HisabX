@@ -7,6 +7,7 @@ import {
   FileCheck,
   Loader2,
   Paperclip,
+  Plus,
   RotateCcw,
   Scale,
   Search,
@@ -30,6 +31,8 @@ import { useAuth } from "../lib/auth";
 import { ExportActionButtons } from "../components/ExportActionButtons";
 import { AttachmentViewer } from "../components/AttachmentViewer";
 import { Modal } from "../components/Modal";
+import { SaleTransactionModal } from "../components/SaleTransactionModal";
+import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
 
 export function CustomerDetailPage() {
   const { customerId = "" } = useParams();
@@ -52,6 +55,10 @@ export function CustomerDetailPage() {
   // Attachment viewer & upload
   const [viewerAttachmentId, setViewerAttachmentId] = useState<string | null>(null);
   const [uploadingTxId, setUploadingTxId] = useState<string | null>(null);
+
+  // Quick Add Sale & Payment modals
+  const [saleOpen, setSaleOpen] = useState(false);
+  const [paymentOpen, setPaymentOpen] = useState(false);
 
   // Adjustment modal
   const [adjOpen, setAdjOpen] = useState(false);
@@ -231,6 +238,22 @@ export function CustomerDetailPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSaleOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-brand text-white text-xs font-semibold hover:opacity-90"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add Sale
+          </button>
+          <button
+            type="button"
+            onClick={() => setPaymentOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:opacity-90"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add Payment
+          </button>
           <button
             type="button"
             onClick={() => setAdjOpen(true)}
@@ -681,6 +704,20 @@ export function CustomerDetailPage() {
           </div>
         </form>
       </Modal>
+
+      <SaleTransactionModal
+        open={saleOpen}
+        onClose={() => setSaleOpen(false)}
+        fixedCustomer={{ id: customer.id, name: customer.name }}
+        onSaved={invalidateAll}
+      />
+
+      <PaymentTransactionModal
+        open={paymentOpen}
+        onClose={() => setPaymentOpen(false)}
+        fixedCustomer={{ id: customer.id, name: customer.name }}
+        onSaved={invalidateAll}
+      />
 
       {viewerAttachmentId && (
         <AttachmentViewer

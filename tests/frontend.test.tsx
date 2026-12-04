@@ -632,12 +632,57 @@ describe("Hisab primary pages render & core interactions", () => {
     expect(screen.getByText("Unit Price")).toBeInTheDocument();
     expect(screen.getByText("Qty")).toBeInTheDocument();
     expect(screen.getByText("Receipt")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Add Sale/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Add Payment/i })).toBeInTheDocument();
+
+    // Clicking Add Sale opens New Product Transaction with locked customer and no Linked Payment
+    fireEvent.click(screen.getByRole("button", { name: /Add Sale/i }));
+    expect(await screen.findByText("New Product Transaction")).toBeInTheDocument();
+    expect(screen.queryByText(/Linked Payment/i)).toBeNull();
+    fireEvent.click(screen.getByLabelText("Close modal"));
+
+    // Clicking Add Payment opens Record Payment modal
+    fireEvent.click(screen.getByRole("button", { name: /Add Payment/i }));
+    expect(await screen.findByText("Record Payment")).toBeInTheDocument();
   });
 
-  it("renders Sales register and multi-item transaction labels", async () => {
-    wrap(<SalesPage />);
+  it("renders Sales register and Sale modal with Unit Custom dropdown, no Linked Payment, and remembered GST dropdowns", async () => {
+    localStorage.removeItem("hisab:last_sale_gst_rates");
+    const first = wrap(<SalesPage />);
     expect(await screen.findByText("Rajeshwari Traders")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /New Entry/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /New Entry/i }));
+
+    expect(await screen.findByText("New Product Transaction")).toBeInTheDocument();
+    expect(screen.queryByText(/Linked Payment/i)).toBeNull();
+
+    // Unit dropdown supports preset + custom input
+    const unitSelect = screen.getByLabelText("Unit row 1") as HTMLSelectElement;
+    expect(unitSelect.value).toBe("Pcs");
+    fireEvent.change(unitSelect, { target: { value: "__CUSTOM__" } });
+    const customUnitInput = screen.getByLabelText("Custom unit row 1");
+    expect(customUnitInput).toBeInTheDocument();
+    fireEvent.change(customUnitInput, { target: { value: "Tin" } });
+    expect((customUnitInput as HTMLInputElement).value).toBe("Tin");
+
+    // CGST & SGST dropdowns remember selected rates across reopens
+    const cgstSelect = screen.getByLabelText("CGST (%)") as HTMLSelectElement;
+    const sgstSelect = screen.getByLabelText("SGST (%)") as HTMLSelectElement;
+    const igstSelect = screen.getByLabelText("IGST (%)") as HTMLSelectElement;
+    fireEvent.change(cgstSelect, { target: { value: "9" } });
+    fireEvent.change(sgstSelect, { target: { value: "9" } });
+    expect(igstSelect.value).toBe("0");
+
+    // Reopen fresh instance and verify previous GST rates were remembered
+    first.unmount();
+    wrap(<SalesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /New Entry/i }));
+    expect((screen.getByLabelText("CGST (%)") as HTMLSelectElement).value).toBe("9");
+    expect((screen.getByLabelText("SGST (%)") as HTMLSelectElement).value).toBe("9");
+
+    // Switching IGST to non-zero clears CGST/SGST cleanly
+    fireEvent.change(screen.getByLabelText("IGST (%)"), { target: { value: "18" } });
+    expect((screen.getByLabelText("CGST (%)") as HTMLSelectElement).value).toBe("0");
+    expect((screen.getByLabelText("SGST (%)") as HTMLSelectElement).value).toBe("0");
   });
 
   it("renders Payments register cleanly", async () => {
