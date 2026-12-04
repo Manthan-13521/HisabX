@@ -1,0 +1,142 @@
+import { useState, type FormEvent } from "react";
+import { Droplets, Lock, AlertCircle, ShieldAlert, Loader2 } from "lucide-react";
+import toast from "react-hot-toast";
+import { useAuth } from "../lib/auth";
+import { ipc, parseIpcError } from "../lib/ipc";
+
+export function LoginPage() {
+  const { status, login, refreshStatus } = useAuth();
+  const [username, setUsername] = useState("business");
+  const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [restorePath, setRestorePath] = useState("");
+  const [restoring, setRestoring] = useState(false);
+
+  const dbBroken = status && !status.dbIntegrityOk;
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSubmitting(true);
+    try {
+      await login(username, password);
+      toast.success("Signed in to AquaSync Business Desktop");
+    } catch (err) {
+      setError(parseIpcError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleEmergencyRestore = async () => {
+    if (!restorePath.trim()) return;
+    setRestoring(true);
+    try {
+      await ipc.restoreBackup(restorePath.trim());
+      toast.success("Backup verified and restored! You can sign in now.");
+      await refreshStatus();
+    } catch (err) {
+      toast.error(parseIpcError(err));
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-background p-4">
+      <div className="w-full max-w-md bg-surface border border-border rounded-3xl p-8 shadow-2xl space-y-6">
+        <div className="text-center space-y-2">
+          <div className="inline-flex p-3 rounded-2xl bg-brand/15 text-brand">
+            <Droplets className="w-8 h-8" />
+          </div>
+          <h1 className="text-2xl font-bold text-foreground">AquaSync Business Desktop</h1>
+          <p className="text-sm text-muted">Offline Accounting, Inventory & Workforce Suite</p>
+        </div>
+
+        {dbBroken && (
+          <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 space-y-3 text-sm">
+            <div className="flex items-start gap-2 text-rose-400 font-semibold">
+              <ShieldAlert className="w-5 h-5 shrink-0 mt-0.5" />
+              <div>
+                Database Integrity Check Failed
+                <p className="font-normal text-xs mt-1 text-rose-300">
+                  {status?.dbIntegrityError || "Corrupted database detected. Auto-overwrite is disabled to protect your data."}
+                </p>
+              </div>
+            </div>
+            <div className="space-y-2 pt-1">
+              <label className="block text-xs text-muted">Restore from verified backup folder path:</label>
+              <input
+                type="text"
+                value={restorePath}
+                onChange={(e) => setRestorePath(e.target.value)}
+                placeholder="C:\Users\...\backups\backup_..."
+                className="w-full px-3 py-2 text-xs rounded-xl bg-input border border-input-border text-foreground"
+              />
+              <button
+                type="button"
+                disabled={restoring}
+                onClick={handleEmergencyRestore}
+                className="w-full py-2 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-500 disabled:opacity-50"
+              >
+                {restoring ? "Verifying & Restoring..." : "Verify & Restore Backup"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {error && (
+          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 text-sm flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-muted mb-1.5">Username</label>
+            <input
+              type="text"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              required
+              autoFocus
+              className="w-full px-3.5 py-2.5 rounded-xl bg-input border border-input-border text-foreground text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-muted mb-1.5">Password / PIN</label>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              placeholder="Enter password"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-input border border-input-border text-foreground text-sm"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={submitting || Boolean(dbBroken)}
+            className="w-full py-2.5 rounded-xl bg-brand text-white font-semibold text-sm hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2"
+          >
+            {submitting ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" /> Authenticating...
+              </>
+            ) : (
+              <>
+                <Lock className="w-4 h-4" /> Unlock Desktop Vault
+              </>
+            )}
+          </button>
+        </form>
+
+        <div className="text-center text-xs text-muted pt-2 border-t border-border">
+          100% Offline • Encrypted Argon2id Session • Local SQLite WAL
+        </div>
+      </div>
+    </div>
+  );
+}

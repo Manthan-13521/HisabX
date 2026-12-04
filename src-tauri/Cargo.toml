@@ -1,0 +1,53 @@
+[package]
+name = "aquasync-business-desktop"
+version = "1.4.0"
+description = "AquaSync Business Desktop V1.2 — Connected Business Logic, MWA/FIFO Inventory Costing & Financial Accuracy"
+authors = ["AquaSync"]
+edition = "2021"
+
+[lib]
+name = "aquasync_business_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "aquasync-business-desktop"
+path = "src/main.rs"
+
+[[bin]]
+name = "aquasync-agent"
+path = "src/bin/aquasync_agent.rs"
+
+[[example]]
+name = "aquasync_bench"
+path = "examples/aquasync_bench.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.43", features = ["bundled", "backup"] }
+argon2 = "0.5"
+password-hash = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+zeroize = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+rust_xlsxwriter = "=0.100.0"
+pdf-writer = "0.15"
+base64 = "0.22"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile = "3"

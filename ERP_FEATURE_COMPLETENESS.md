@@ -1,0 +1,25 @@
+# AquaSync Business Desktop V1.4 — ERP Feature Completeness Report
+
+**Assessment Date:** 2026-12-03 IST  
+**Application Version:** `1.4.0` (`Schema v9`)  
+**Internal Validation Verdict:** **GO** (Universal PDF & XLSX Report Exports + 7-Phase Security/Durability Campaign Complete)  
+**Controlled Pilot & External Distribution Verdict:** **NO-GO** (Pending physical Intel/AMD x64 hardware test, Authenticode signing, and physical SSD power-loss validation)
+
+---
+
+## 1. End-to-End ERP Capability Inventory
+
+| Domain | Core Capabilities | Offline Accounting / Inventory Integration | Report & Export Support | Status |
+|---|---|---|---|---|
+| **Auth & Security** | Argon2id login, RAM-only session tokens, 5-attempt lockout, password change session revocation, scoped CLI agent sessions (`read`/`propose`/`apply`) | Audit logged (`audit_log`, `ai_audit_events`), single-use owner approvals, SHA-256 attachment binding | Security diagnostics in Settings & AI Audit History UI | **Complete & Verified** |
+| **Parties (Customers & Suppliers)** | Customer & supplier directory, `CUSTOMER`/`SUPPLIER`/`BOTH` dual-role parties, opening & live receivable/payable balances | Automatic GL subledger sync (`1100` AR, `2000` AP), strict balance invariants | Customer list PDF/XLSX; **Complete Customer History PDF/XLSX**; Supplier Summary PDF/XLSX; **Individual Supplier Statement PDF/XLSX** | **Complete & Verified** |
+| **Sales & GST Invoicing** | Multi-line SKU billing, freight, discounts, CGST/SGST/IGST, linked 1:1 GST tax invoices, compensating reversals | Strict stock deduction, FIFO/MWA COGS & GP, automatic journal posting (`4000`, `1100`, `23xx`, `5000`) | Individual/linked Tax Invoice A4 PDF + **Sales Register PDF/XLSX** (net of reversed pairs) | **Complete & Verified** |
+| **Purchases & Planning** | Stock-in purchases, landed freight capitalization, GST input credit, automatic BOM MRP purchase & production planning, purchase drafts & incoming supply tracking | Positive/negative stock deficit GL splits, FIFO lot creation (`inventory_lots`), stale-plan fingerprint detection | Purchase Plan PDF/XLSX + **Purchase & Supplier Payments Register PDF/XLSX** | **Complete & Verified** |
+| **Orders & Dispatch** | Customer order booking, optional stock reservation, advance receipt allocation, partial/full dispatch, cancellation with advance credit or refund | Non-posted order commitment separation, advance liability (`2100` Customer Order Advances) on receipt/settlement | **Customer Orders & Dispatch Register PDF/XLSX** (status-filterable, cancelled excluded from pending totals) | **Complete & Verified** |
+| **Payments & Clearing** | Customer receipts, supplier payouts, cash/bank/UPI clearing settlements, receipt attachments | Strict `1000` Cash / `1010` Bank & UPI double-entry ledger updates | **Payments & Cashflow Register PDF/XLSX** (`Receipts`, `Disbursements`, `Net Cashflow`) | **Complete & Verified** |
+| **Returns** | Usable sales returns, damaged sales returns, supplier purchase returns, multi-row reversal support | Restocks usable lots or charges `5300` Damaged Stock Loss; reverses COGS and AP/AR accurately | **Sales & Purchase Returns Register PDF/XLSX** (date-filtered, Sales vs Purchase tabs) | **Complete & Verified** |
+| **Stock, Costing & Manufacturing** | All 8 inventory types, FIFO lots + moving weighted average, multi-level BOMs, WIP batches, physical stock verification, Product Cost Analysis & Profit Simulator | Exact stock valuation parity against GL `1200` Inventory & `1210` WIP | **Inventory Summary & Valuation PDF/XLSX** + **Inventory Movement Ledger PDF/XLSX** | **Complete & Verified** |
+| **Accounting & Financial Statements** | 31 system accounts + custom Chart of Accounts, automated double-entry journals, manual journals, Day Book, General Ledger | Real-time Trial Balance, Balance Sheet (`Assets = Liabilities + Equity + Profit`), P&L, Cash Flow | **Unified Accounting PDF/XLSX Exports** for all 7 views (`pnl`, `bs`, `tb`, `daybook`, `gl`, `cashflow`, `coa`) | **Complete & Verified** |
+| **Business Intelligence & Health** | KPI trend analytics, product profitability, top customers, cashflow breakdown, rule-based Business Health scan | Reversal-safe SQLite aggregates with covering indexes (`008_v1_4_cost_planning.sql`) | **Analytics KPI & Profitability PDF/XLSX** (multi-sheet XLSX workbook + paginated PDF) | **Complete & Verified** |
+| **Backup, Restore & Recovery** | SHA-256 manifest backups, staging/journal-based atomic restore, attachment preservation, `wal_autocheckpoint = 1000`, exit WAL truncation (`0` B) | Fail-closed `.aquasync-restore-pending` & `.aquasync-restore-install` replay recovery; CLI blocked (`exit 4`) while pending | Full JSON Snapshot export (`SettingsPage.tsx`) | **Complete & Verified** |
+| **Interest Accounting** | Overdue interest calculation / debit notes | **Not Configured in Schema v9** (zero invented rules; requires owner sign-off) | Customer statement explicitly documents `"Interest Entries: Not configured in AquaSync V1.4 schema"` | **Scoped Out (`INTEREST_REQUIREMENTS_ASSESSMENT.md`)** |
