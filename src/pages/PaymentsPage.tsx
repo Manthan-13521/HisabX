@@ -13,6 +13,7 @@ import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { ExportActionButtons } from "../components/ExportActionButtons";
 import { AttachmentViewer } from "../components/AttachmentViewer";
 import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
+import { TxTypeBadge } from "../components/TxTypeBadge";
 
 export function PaymentsPage() {
   const navigate = useNavigate();
@@ -284,15 +285,15 @@ export function PaymentsPage() {
                         {tx.customerName}
                       </td>
                       <td className="px-4 py-2.5 text-xs">
-                        <span
-                          className={`px-2 py-0.5 rounded-full border ${
-                            isIn
-                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
-                              : "border-amber-500/30 bg-amber-500/10 text-amber-500"
-                          }`}
-                        >
-                          {typeLabel}
-                        </span>
+                        <TxTypeBadge
+                          tx={{
+                            docKind: isIn ? "PAYMENT" : "PAYMENT",
+                            category: "PAYMENT",
+                            transactionType: isIn ? "received" : "paid",
+                            isReversed: tx.isReversed,
+                          }}
+                          labelOverride={typeLabel}
+                        />
                       </td>
                       <td className="px-4 py-2.5 text-xs uppercase text-muted">
                         {tx.paymentMethod || "—"}

@@ -25,6 +25,7 @@ import {
 import {
   buildLedgerDisplayRows,
   resolveDatePreset,
+  txTypeVisuals,
   type DatePresetKey,
 } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
@@ -33,6 +34,7 @@ import { AttachmentViewer } from "../components/AttachmentViewer";
 import { Modal } from "../components/Modal";
 import { SaleTransactionModal } from "../components/SaleTransactionModal";
 import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
+import { TxTypeBadge } from "../components/TxTypeBadge";
 
 export function CustomerDetailPage() {
   const { customerId = "" } = useParams();
@@ -471,16 +473,16 @@ export function CustomerDetailPage() {
                   </td>
                 </tr>
               ) : (
-                ledgerRows.map((row) => (
+                ledgerRows.map((row) => {
+                  const vis = txTypeVisuals(row.tx);
+                  return (
                   <tr key={row.key} className="hover:bg-surface-hover/50 align-top">
                     <td className="px-4 py-2.5 text-muted whitespace-nowrap">
                       {row.isFirstRowOfTx ? row.txDate : ""}
                     </td>
                     <td className="px-4 py-2.5 whitespace-nowrap">
                       {row.isFirstRowOfTx ? (
-                        <span className="text-xs px-2 py-0.5 rounded-full bg-background border border-border text-foreground">
-                          {row.txTypeLabel}
-                        </span>
+                        <TxTypeBadge tx={row.tx} labelOverride={row.txTypeLabel} />
                       ) : (
                         ""
                       )}
@@ -488,9 +490,14 @@ export function CustomerDetailPage() {
                     <td className="px-4 py-2.5">
                       <div className="font-medium text-foreground">{row.particulars}</div>
                       {row.subDetails.length > 0 && (
-                        <div className="text-xs text-muted mt-0.5 space-y-0.5">
+                        <div className="flex flex-wrap gap-1.5 mt-1">
                           {row.subDetails.map((d, i) => (
-                            <div key={i}>{d}</div>
+                            <span
+                              key={i}
+                              className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted"
+                            >
+                              {d}
+                            </span>
                           ))}
                         </div>
                       )}
@@ -501,7 +508,7 @@ export function CustomerDetailPage() {
                     <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
                       {row.unitPriceDisplay}
                     </td>
-                    <td className="px-4 py-2.5 text-right tabular-nums font-semibold whitespace-nowrap text-foreground">
+                    <td className={`px-4 py-2.5 text-right tabular-nums font-semibold whitespace-nowrap ${vis.amountClass}`}>
                       {formatRupees(row.totalPaise)}
                     </td>
                     <td className="px-4 py-2.5 text-right whitespace-nowrap">
@@ -546,7 +553,8 @@ export function CustomerDetailPage() {
                       )}
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
             {ledgerRows.length > 0 && (

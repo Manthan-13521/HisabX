@@ -10,10 +10,11 @@ import {
   type CustomerRecord,
 } from "../lib/ipc";
 import { useAuth } from "../lib/auth";
-import { resolveDatePreset, type DatePresetKey } from "../lib/ledgerDisplay";
+import { resolveDatePreset, txTypeVisuals, type DatePresetKey } from "../lib/ledgerDisplay";
 import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { ExportActionButtons } from "../components/ExportActionButtons";
 import { SaleTransactionModal } from "../components/SaleTransactionModal";
+import { TxTypeBadge } from "../components/TxTypeBadge";
 
 export function SalesPage() {
   const navigate = useNavigate();
@@ -284,6 +285,7 @@ export function SalesPage() {
                     ];
                   }
                   const isSingle = items.length === 1;
+                  const vis = txTypeVisuals(tx);
                   return items.map((it, idx) => {
                     const gross = calcLineAmountPaise(it.qtyMilli, it.pricePaise);
                     const lineNet = Math.max(0, gross - (it.discountPaise || 0));
@@ -300,19 +302,7 @@ export function SalesPage() {
                           {idx === 0 ? tx.customerName : ""}
                         </td>
                         <td className="px-4 py-2.5 whitespace-nowrap text-xs">
-                          {idx === 0 ? (
-                            <span
-                              className={`px-2 py-0.5 rounded-full border ${
-                                tx.transactionType === "received"
-                                  ? "border-sky-500/30 bg-sky-500/10 text-sky-400"
-                                  : "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
-                              }`}
-                            >
-                              {typeLabel}
-                            </span>
-                          ) : (
-                            ""
-                          )}
+                          {idx === 0 ? <TxTypeBadge tx={tx} labelOverride={typeLabel} /> : ""}
                         </td>
                         <td className="px-4 py-2.5">
                           <div className="font-medium text-foreground">{it.name}</div>
@@ -330,7 +320,7 @@ export function SalesPage() {
                         <td className="px-4 py-2.5 text-right tabular-nums whitespace-nowrap">
                           {formatRupees(it.pricePaise)}
                         </td>
-                        <td className="px-4 py-2.5 text-right font-semibold tabular-nums whitespace-nowrap">
+                        <td className={`px-4 py-2.5 text-right font-semibold tabular-nums whitespace-nowrap ${vis.amountClass}`}>
                           {formatRupees(rowTot)}
                         </td>
                         <td className="px-4 py-2.5 text-right whitespace-nowrap">

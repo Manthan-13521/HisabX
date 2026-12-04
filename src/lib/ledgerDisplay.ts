@@ -70,25 +70,94 @@ export function resolveDatePreset(
   }
 }
 
-export function friendlyTxTypeLabel(tx: TransactionRecord): string {
+export interface TxTypeVisual {
+  label: string;
+  badgeClass: string;
+  dotClass: string;
+  amountClass: string;
+}
+
+/**
+ * Returns unique, semantic visual styling for every transaction type so
+ * Product Sent, Product Received, Payment Received, Payment Given,
+ * Opening Balance, Adjustment, and Reversal stand out immediately.
+ */
+export function txTypeVisuals(tx: Pick<TransactionRecord, "docKind" | "category" | "transactionType" | "isReversed">): TxTypeVisual {
+  if (tx.isReversed || tx.docKind === "REVERSAL") {
+    return {
+      label: "Reversal",
+      badgeClass: "border-rose-500/40 bg-rose-500/15 text-rose-500 font-semibold",
+      dotClass: "bg-rose-500",
+      amountClass: "text-rose-500 line-through",
+    };
+  }
   switch (tx.docKind) {
     case "OPENING_RECEIVABLE":
     case "OPENING_PAYABLE":
-      return "Opening Balance";
+      return {
+        label: "Opening Balance",
+        badgeClass: "border-cyan-500/40 bg-cyan-500/15 text-cyan-500 font-semibold",
+        dotClass: "bg-cyan-500",
+        amountClass: "text-cyan-500",
+      };
     case "ADJ_RECEIVABLE":
+      return {
+        label: "Adjustment",
+        badgeClass: "border-indigo-500/40 bg-indigo-500/15 text-indigo-500 font-semibold",
+        dotClass: "bg-indigo-500",
+        amountClass: "text-indigo-500",
+      };
     case "ADJ_PAYABLE":
-      return "Adjustment";
-    case "REVERSAL":
-      return "Reversal";
+      return {
+        label: "Adjustment",
+        badgeClass: "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-500 font-semibold",
+        dotClass: "bg-fuchsia-500",
+        amountClass: "text-fuchsia-500",
+      };
     default:
       if (tx.category === "SALE") {
-        return tx.transactionType === "received" ? "Product Received" : "Product Sent";
+        if (tx.transactionType === "received") {
+          return {
+            label: "Product Received",
+            badgeClass: "border-violet-500/40 bg-violet-500/15 text-violet-500 font-semibold",
+            dotClass: "bg-violet-500",
+            amountClass: "text-violet-500",
+          };
+        }
+        return {
+          label: "Product Sent",
+          badgeClass: "border-sky-500/40 bg-sky-500/15 text-sky-500 font-semibold",
+          dotClass: "bg-sky-500",
+          amountClass: "text-sky-500",
+        };
       }
       if (tx.category === "PAYMENT") {
-        return tx.transactionType === "received" ? "Payment Received" : "Payment Given";
+        if (tx.transactionType === "received") {
+          return {
+            label: "Payment Received",
+            badgeClass: "border-emerald-500/40 bg-emerald-500/15 text-emerald-500 font-semibold",
+            dotClass: "bg-emerald-500",
+            amountClass: "text-emerald-500",
+          };
+        }
+        return {
+          label: "Payment Given",
+          badgeClass: "border-amber-500/40 bg-amber-500/15 text-amber-500 font-semibold",
+          dotClass: "bg-amber-500",
+          amountClass: "text-amber-500",
+        };
       }
-      return "Transaction";
+      return {
+        label: "Transaction",
+        badgeClass: "border-border bg-background text-foreground font-semibold",
+        dotClass: "bg-muted",
+        amountClass: "text-foreground",
+      };
   }
+}
+
+export function friendlyTxTypeLabel(tx: TransactionRecord): string {
+  return txTypeVisuals(tx).label;
 }
 
 /**

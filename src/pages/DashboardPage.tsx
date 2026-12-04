@@ -15,11 +15,12 @@ import {
 } from "lucide-react";
 import { formatRupees, ipc } from "../lib/ipc";
 import {
-  friendlyTxTypeLabel,
   resolveDatePreset,
+  txTypeVisuals,
   type DatePresetKey,
 } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
+import { TxTypeBadge } from "../components/TxTypeBadge";
 
 export function DashboardPage() {
   const navigate = useNavigate();
@@ -288,7 +289,9 @@ export function DashboardPage() {
                   </td>
                 </tr>
               ) : (
-                stats?.recentTransactions.map((tx) => (
+                stats?.recentTransactions.map((tx) => {
+                  const vis = txTypeVisuals(tx);
+                  return (
                   <tr
                     key={tx.id}
                     onClick={() => navigate(`/customers/${tx.customerId}`)}
@@ -297,9 +300,7 @@ export function DashboardPage() {
                     <td className="px-4 py-2.5 text-muted whitespace-nowrap">{tx.txDate}</td>
                     <td className="px-4 py-2.5 font-medium text-foreground">{tx.customerName}</td>
                     <td className="px-4 py-2.5 text-xs">
-                      <span className="px-2 py-0.5 rounded-full bg-background border border-border text-foreground">
-                        {friendlyTxTypeLabel(tx)}
-                      </span>
+                      <TxTypeBadge tx={tx} />
                     </td>
                     <td className="px-4 py-2.5 text-muted truncate max-w-xs">
                       {tx.items.length > 0
@@ -308,11 +309,12 @@ export function DashboardPage() {
                         ? tx.paymentMethod.toUpperCase()
                         : tx.notes || "—"}
                     </td>
-                    <td className="px-4 py-2.5 text-right font-semibold tabular-nums text-foreground">
+                    <td className={`px-4 py-2.5 text-right font-semibold tabular-nums ${vis.amountClass}`}>
                       {formatRupees(tx.amountPaise)}
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>

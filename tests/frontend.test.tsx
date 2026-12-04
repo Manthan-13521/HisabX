@@ -24,6 +24,7 @@ import {
   buildLedgerDisplayRows,
   friendlyTxTypeLabel,
   resolveDatePreset,
+  txTypeVisuals,
 } from "../src/lib/ledgerDisplay";
 import {
   calcLineAmountPaise,
@@ -568,6 +569,18 @@ describe("Hisab ledger display & date preset helpers", () => {
 
     const fy = resolveDatePreset("this_fy", 4);
     expect(fy.startDate.endsWith("-04-01")).toBe(true);
+
+    // Every transaction type has a distinct unique color scheme
+    const classes = [
+      txTypeVisuals({ category: "SALE", transactionType: "sent", docKind: "SALE", isReversed: false }).badgeClass,
+      txTypeVisuals({ category: "SALE", transactionType: "received", docKind: "PRODUCT_RECEIVED", isReversed: false }).badgeClass,
+      txTypeVisuals({ category: "PAYMENT", transactionType: "received", docKind: "PAYMENT", isReversed: false }).badgeClass,
+      txTypeVisuals({ category: "PAYMENT", transactionType: "paid", docKind: "PAYMENT", isReversed: false }).badgeClass,
+      txTypeVisuals({ category: "OPENING", transactionType: "sent", docKind: "OPENING_RECEIVABLE", isReversed: false }).badgeClass,
+      txTypeVisuals({ category: "ADJUSTMENT", transactionType: "sent", docKind: "ADJ_RECEIVABLE", isReversed: false }).badgeClass,
+      txTypeVisuals({ category: "SALE", transactionType: "sent", docKind: "SALE", isReversed: true }).badgeClass,
+    ];
+    expect(new Set(classes).size).toBe(classes.length);
   });
 });
 
