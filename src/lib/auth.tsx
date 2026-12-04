@@ -10,9 +10,11 @@ import {
   type ReactNode,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import toast from "react-hot-toast";
 import {
   ipc,
   setAuthToken,
+  setUnauthorizedHandler,
   type AuthSessionInfo,
   type AuthStatusResponse,
   type BusinessProfile,
@@ -46,6 +48,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<BusinessProfile | null>(null);
   const [theme, setTheme] = useState<"light" | "dark" | "system">("dark");
   const [loading, setLoading] = useState(true);
+  const queryClient = useQueryClient();
+
+  const clearLocalSession = useCallback(() => {
+    setAuthToken(null);
+    setSession(null);
+    setProfile(null);
+    queryClient.clear();
+  }, [queryClient]);
 
   useEffect(() => {
     resolveDomTheme(theme);
@@ -55,10 +65,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const s = await ipc.authStatus();
       setStatus(s);
+      if (!s.authenticated) {
+        clearLocalSession();
+      }
     } catch {
       setStatus(null);
     }
-  }, []);
+  }, [clearLocalSession]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearLocalSession();
+      void ipc
+        .authStatus()
+        .then(setStatus)
+        .catch(() => setStatus(null));
+      toast.error("Session expired or database changed — please sign in again.");
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [clearLocalSession]);
 
   const refreshProfile = useCallback(async () => {
     try {
@@ -93,7 +118,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     resolveDomTheme(p.theme);
   }, []);
 
-  const queryClient = useQueryClient();
   const logout = useCallback(async () => {
     if (session?.token) {
       try {
@@ -102,13 +126,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // ignore
       }
     }
-    setAuthToken(null);
-    setSession(null);
-    setProfile(null);
-    queryClient.clear();
+    clearLocalSession();
     const s = await ipc.authStatus();
     setStatus(s);
-  }, [session, queryClient]);
+  }, [session, clearLocalSession]);
 
   const applyTheme = useCallback(
     async (next: "light" | "dark" | "system", persist = true) => {

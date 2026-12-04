@@ -5,6 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 let inMemoryToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
 
 export function setAuthToken(token: string | null) {
   inMemoryToken = token;
@@ -12,6 +13,23 @@ export function setAuthToken(token: string | null) {
 
 export function getAuthToken(): string {
   return inMemoryToken ?? "";
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  unauthorizedHandler = handler;
+}
+
+export function isUnauthorizedError(err: unknown): boolean {
+  const raw = typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.code === "UNAUTHORIZED") {
+      return true;
+    }
+  } catch {
+    // plain text error
+  }
+  return raw.includes("Authentication required") || raw.includes("UNAUTHORIZED");
 }
 
 export function parseIpcError(err: unknown): string {
@@ -28,7 +46,14 @@ export function parseIpcError(err: unknown): string {
 }
 
 async function authedInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
-  return invoke<T>(cmd, { token: getAuthToken(), ...args });
+  try {
+    return await invoke<T>(cmd, { token: getAuthToken(), ...args });
+  } catch (err) {
+    if (inMemoryToken && isUnauthorizedError(err)) {
+      unauthorizedHandler?.();
+    }
+    throw err;
+  }
 }
 
 // ─── Types (aligned 1:1 with src-tauri/src/models.rs) ──────────────────────

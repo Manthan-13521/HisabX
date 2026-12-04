@@ -167,10 +167,9 @@ export function SettingsPage() {
   const restoreMut = useMutation({
     mutationFn: (path: string) => ipc.restoreBackup(path),
     onSuccess: async () => {
-      toast.success("Backup restored cleanly!");
       setRestorePath("");
-      await Promise.all([refreshProfile(), refreshStatus()]);
-      qc.clear();
+      await refreshStatus();
+      toast.success("Backup restored cleanly! Please sign in to continue.");
     },
     onError: (err) => toast.error(parseIpcError(err)),
   });

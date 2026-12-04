@@ -1,0 +1,227 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
+
+import { AuthProvider, useAuth } from "../src/lib/auth";
+import { ipc, getAuthToken, setAuthToken } from "../src/lib/ipc";
+import { SettingsPage } from "../src/pages/SettingsPage";
+import { LoginPage } from "../src/pages/LoginPage";
+
+const invokeMock = vi.fn();
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => invokeMock(...args),
+}));
+
+const sampleProfile = {
+  businessId: "biz_primary",
+  name: "Hisab Test Co.",
+  slug: "hisab-test-co",
+  phone: "9999999999",
+  address: "India",
+  gstNumber: "",
+  invoiceDescription: "",
+  invoiceTerms: "",
+  cgstBps: 900,
+  sgstBps: 900,
+  igstBps: 0,
+  gstRegistrationType: "regular",
+  gstPriceMode: "exclusive",
+  bankName: "",
+  bankBranch: "",
+  bankAccount: "",
+  bankIfsc: "",
+  currencySymbol: "₹",
+  financialYearStartMonth: 4,
+  invoicePrefix: "INV-",
+  invoiceNextSeq: 1,
+  logoAttachmentId: null,
+  paymentMethods: ["cash", "bank", "upi", "cheque", "other"],
+  reportFooterNote: "",
+  showGstOnReports: true,
+  theme: "dark" as const,
+  autoBackupEnabled: true,
+  backupDir: "",
+  backupRetentionDays: 30,
+  lastAutoBackupAt: null,
+};
+
+function Harness() {
+  const { session, login } = useAuth();
+  if (!session) {
+    return (
+      <div>
+        <button type="button" onClick={() => void login("business", "1234")}>
+          Trigger Login
+        </button>
+        <LoginPage />
+      </div>
+    );
+  }
+  return <SettingsPage />;
+}
+
+function renderWithAuth() {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={qc}>
+      <AuthProvider>
+        <MemoryRouter>
+          <Harness />
+        </MemoryRouter>
+      </AuthProvider>
+    </QueryClientProvider>,
+  );
+}
+
+describe("AuthProvider session sync & backup restore", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    setAuthToken(null);
+  });
+
+  afterEach(() => {
+    cleanup();
+    setAuthToken(null);
+  });
+
+  it("clears stale session and returns to LoginPage after backup restore invalidates old DB sessions", async () => {
+    let validToken: string | null = null;
+
+    invokeMock.mockImplementation((cmd: string, args: Record<string, unknown> = {}) => {
+      switch (cmd) {
+        case "cmd_login":
+          validToken = "tok_live_1";
+          return Promise.resolve({
+            token: "tok_live_1",
+            username: "business",
+            mustChangePassword: false,
+            expiresAt: "2099-01-01T00:00:00Z",
+          });
+        case "cmd_auth_status": {
+          const tok = args.token as string | undefined;
+          const ok = Boolean(validToken && tok === validToken);
+          return Promise.resolve({
+            authenticated: ok,
+            username: ok ? "business" : undefined,
+            mustChangePassword: false,
+            dbIntegrityOk: true,
+            startupWarnings: [],
+          });
+        }
+        case "cmd_get_business_profile":
+          return Promise.resolve(sampleProfile);
+        case "cmd_list_product_catalog":
+          return Promise.resolve([]);
+        case "cmd_list_backups":
+          if (args.token !== validToken) {
+            return Promise.reject(JSON.stringify({ code: "UNAUTHORIZED", message: "Authentication required" }));
+          }
+          return Promise.resolve([
+            {
+              backupId: "hisab_backup_20261204T081807Z_daily",
+              path: "C:\\Backups\\hisab_backup_20261204T081807Z_daily",
+              createdAt: "2026-12-04T08:18:07Z",
+              dbSizeBytes: 102400,
+              attachmentCount: 0,
+              manifestValid: true,
+            },
+          ]);
+        case "cmd_get_diagnostics":
+          return Promise.resolve({
+            appName: "Hisab",
+            appVersion: "1.0.0",
+            dbIntegrityOk: true,
+            dataDir: "/tmp/hisab",
+            backupCount: 1,
+            attachmentCount: 0,
+          });
+        case "cmd_validate_and_restore_backup":
+          // Restoring an older backup replaces auth_sessions with older DB state
+          validToken = null;
+          return Promise.resolve("C:\\Backups\\pre_restore_1");
+        default:
+          return Promise.resolve(null);
+      }
+    });
+
+    renderWithAuth();
+
+    // Sign in first
+    fireEvent.click(await screen.findByRole("button", { name: "Trigger Login" }));
+    expect(await screen.findByDisplayValue("Hisab Test Co.")).toBeInTheDocument();
+    expect(await screen.findByText("hisab_backup_20261204T081807Z_daily")).toBeInTheDocument();
+    expect(getAuthToken()).toBe("tok_live_1");
+
+    // Click Restore -> backend clears old sessions in restored DB -> UI returns cleanly to LoginPage
+    fireEvent.click(screen.getAllByRole("button", { name: /^Restore$/i })[0]);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Unlock Hisab Vault/i })).toBeInTheDocument();
+    });
+    expect(getAuthToken()).toBe("");
+  });
+
+  it("logs out cleanly if any authedInvoke fails with UNAUTHORIZED", async () => {
+    let validToken: string | null = null;
+
+    invokeMock.mockImplementation((cmd: string, args: Record<string, unknown> = {}) => {
+      switch (cmd) {
+        case "cmd_login":
+          validToken = "tok_live_2";
+          return Promise.resolve({
+            token: "tok_live_2",
+            username: "business",
+            mustChangePassword: false,
+            expiresAt: "2099-01-01T00:00:00Z",
+          });
+        case "cmd_auth_status": {
+          const ok = Boolean(validToken && args.token === validToken);
+          return Promise.resolve({
+            authenticated: ok,
+            username: ok ? "business" : undefined,
+            mustChangePassword: false,
+            dbIntegrityOk: true,
+            startupWarnings: [],
+          });
+        }
+        case "cmd_get_business_profile":
+          return Promise.resolve(sampleProfile);
+        case "cmd_list_product_catalog":
+          return Promise.resolve([]);
+        case "cmd_list_backups":
+          return Promise.resolve([]);
+        case "cmd_get_diagnostics":
+          return Promise.resolve({
+            appName: "Hisab",
+            appVersion: "1.0.0",
+            dbIntegrityOk: true,
+            dataDir: "/tmp/hisab",
+            backupCount: 0,
+            attachmentCount: 0,
+          });
+        case "cmd_create_backup":
+          validToken = null;
+          return Promise.reject(
+            JSON.stringify({ code: "UNAUTHORIZED", message: "Authentication required" }),
+          );
+        default:
+          return Promise.resolve(null);
+      }
+    });
+
+    renderWithAuth();
+    fireEvent.click(await screen.findByRole("button", { name: "Trigger Login" }));
+    expect(await screen.findByRole("button", { name: /Create Backup Now/i })).toBeInTheDocument();
+
+    await expect(ipc.createBackup(undefined, "manual")).rejects.toBeTruthy();
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Unlock Hisab Vault/i })).toBeInTheDocument();
+    });
+    expect(getAuthToken()).toBe("");
+  });
+});
