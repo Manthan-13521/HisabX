@@ -1,6 +1,6 @@
 //! OS Credential Storage abstraction for sensitive cloud backup secrets.
-//! Production uses `keyring` (macOS Keychain / Windows Credential Manager).
-//! Tests inject `MemorySecretStore` so OS keychains are never modified.
+//! Production uses `keyring` (Windows Credential Manager).
+//! Tests inject `MemorySecretStore` so OS credential stores are never modified.
 
 use crate::error::{AppError, AppResult};
 use std::collections::HashMap;
