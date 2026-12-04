@@ -92,6 +92,8 @@ impl AppState {
 
                 if let Err(err) = backup::cleanup_finished_restores(&paths.data_dir) {
                     startup_warnings.push(format!("Restore staging cleanup could not finish: {err}"));
+                } else if let Err(err) = backup::enforce_managed_retention(&paths) {
+                    startup_warnings.push(format!("Backup retention cleanup warning: {err}"));
                 }
                 active_conn = Some(conn);
             }
@@ -127,17 +129,17 @@ impl AppState {
             return;
         }
         let cfg = self.with_conn(|conn| {
-            let row: Option<(i64, String, i64, Option<String>)> = conn
+            let row: Option<(i64, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT auto_backup_enabled, backup_dir, backup_retention_days, last_auto_backup_at
+                    "SELECT auto_backup_enabled, backup_dir, last_auto_backup_at
                      FROM business_profile WHERE id = 1",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .ok();
             Ok(row)
         });
-        let Ok(Some((enabled, dir_str, retention_days, last_at))) = cfg else {
+        let Ok(Some((enabled, dir_str, last_at))) = cfg else {
             return;
         };
         if enabled == 0 {
@@ -183,8 +185,16 @@ impl AppState {
                     )?;
                     Ok(())
                 });
-                let target_dir = custom.unwrap_or_else(|| self.paths.backups_dir.clone());
-                let _ = backup::apply_retention(&target_dir, retention_days);
+                let is_managed_dir = custom
+                    .as_deref()
+                    .map(|p| {
+                        std::fs::canonicalize(p).ok()
+                            == std::fs::canonicalize(&self.paths.backups_dir).ok()
+                    })
+                    .unwrap_or(true);
+                if is_managed_dir {
+                    let _ = backup::apply_backup_retention(&self.paths);
+                }
             }
             Err(e) => {
                 if let Ok(mut warns) = self.startup_warnings.lock() {
@@ -257,6 +267,10 @@ impl AppState {
         if let Ok(mut err) = self.db_integrity_error.lock() {
             *err = None;
         }
+        // Drop DB/lease borrows before retention (still serialized under _bkp_guard).
+        drop(guard);
+        drop(lease);
+        let _ = backup::enforce_managed_retention(&self.paths);
         Ok(pre_dir)
     }
 

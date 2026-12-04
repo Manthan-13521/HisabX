@@ -49,7 +49,6 @@ export function SettingsPage() {
   const [bankIfsc, setBankIfsc] = useState("");
   const [autoBackup, setAutoBackup] = useState(true);
   const [backupDir, setBackupDir] = useState("");
-  const [retentionDays, setRetentionDays] = useState(30);
   const [paymentMethodsText, setPaymentMethodsText] = useState("cash, bank, upi, cheque, other");
 
   // Catalog quick-add
@@ -91,7 +90,6 @@ export function SettingsPage() {
     setBankIfsc(profile.bankIfsc);
     setAutoBackup(profile.autoBackupEnabled);
     setBackupDir(profile.backupDir);
-    setRetentionDays(profile.backupRetentionDays || 30);
     if (profile.paymentMethods?.length) {
       setPaymentMethodsText(profile.paymentMethods.join(", "));
     }
@@ -144,7 +142,6 @@ export function SettingsPage() {
         paymentMethods: methods.length ? methods : ["cash", "bank", "upi", "cheque", "other"],
         autoBackupEnabled: autoBackup,
         backupDir: backupDir.trim(),
-        backupRetentionDays: Number(retentionDays) || 30,
       });
     },
     onSuccess: async () => {
@@ -180,6 +177,7 @@ export function SettingsPage() {
     onSuccess: (b) => {
       toast.success(`Backup created: ${b.backupId}`);
       void qc.invalidateQueries({ queryKey: ["backups-list"] });
+      void qc.invalidateQueries({ queryKey: ["pre-restores-list"] });
     },
     onError: (err) => toast.error(parseIpcError(err)),
   });
@@ -522,6 +520,10 @@ export function SettingsPage() {
               {diagnostics?.backupsDir || "Loading folder path..."}
             </div>
             <div className="text-[11px] text-muted">
+              Hisab automatically retains the latest 3 backups and 3 pre-restore snapshots. Older
+              copies are automatically deleted after successful verification of newer backups.
+            </div>
+            <div className="text-[11px] text-muted">
               {autoBackup
                 ? `Everyday automatic backup is ON${profile?.lastAutoBackupAt ? ` • Last daily run: ${profile.lastAutoBackupAt.slice(0, 16).replace("T", " ")} UTC` : " • Runs automatically once per day"}`
                 : "Daily automatic backup is OFF — only manual backups will be created."}
@@ -556,8 +558,8 @@ export function SettingsPage() {
 
           <div className="space-y-1.5 text-xs">
             <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-muted">
-              <span>Recent Backups (Last 3)</span>
-              <span>{recentBackups.length} / 3 shown</span>
+              <span>Regular Backups (Latest 3)</span>
+              <span>{recentBackups.length} / 3</span>
             </div>
             {recentBackups.length === 0 ? (
               <div className="p-2.5 rounded-xl bg-background border border-border text-muted">
@@ -593,9 +595,9 @@ export function SettingsPage() {
           <div className="space-y-1.5 text-xs">
             <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-muted">
               <span className="inline-flex items-center gap-1">
-                <History className="w-3 h-3" /> Recent Pre-Restore Snapshots (Last 3)
+                <History className="w-3 h-3" /> Pre-Restore Snapshots (Latest 3)
               </span>
-              <span>{recentRestores.length} / 3 shown</span>
+              <span>{recentRestores.length} / 3</span>
             </div>
             {recentRestores.length === 0 ? (
               <div className="p-2.5 rounded-xl bg-background border border-border text-muted">

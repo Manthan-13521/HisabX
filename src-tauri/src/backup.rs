@@ -2,11 +2,14 @@ use crate::db::{verify_db_integrity, verify_foreign_keys, DbPaths};
 use crate::error::{AppError, AppResult};
 use crate::models::{BackupEntry, PreRestoreEntry};
 use crate::storage::sha256_file;
-use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
+
+pub const RETENTION_KEEP_COUNT: usize = 3;
 
 fn validate_safe_rel_path(rel: &str) -> AppResult<&Path> {
     let p = Path::new(rel);
@@ -112,7 +115,13 @@ pub fn create_backup(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    let backup_id = format!("hisab_backup_{}_{}", ts.format("%Y%m%dT%H%M%SZ"), safe_label);
+    let base_backup_id = format!("hisab_backup_{}_{}", ts.format("%Y%m%dT%H%M%SZ"), safe_label);
+    let mut backup_id = base_backup_id.clone();
+    let mut seq = 2usize;
+    while base_dir.join(&backup_id).exists() {
+        backup_id = format!("{}_{}", base_backup_id, seq);
+        seq += 1;
+    }
     let temp_dir = base_dir.join(format!(".staging_{}_{}", backup_id, uuid::Uuid::new_v4()));
     let final_dir = base_dir.join(&backup_id);
 
@@ -203,7 +212,7 @@ pub fn list_backups(paths: &DbPaths, custom_dir: Option<&Path>) -> AppResult<Vec
         }
     }
 
-    let mut out = Vec::new();
+    let mut sortable: Vec<(Option<DateTime<Utc>>, BackupEntry)> = Vec::new();
     for dir in dirs_to_scan {
         if !dir.exists() {
             continue;
@@ -211,7 +220,11 @@ pub fn list_backups(paths: &DbPaths, custom_dir: Option<&Path>) -> AppResult<Vec
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            if !path.is_dir() {
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
@@ -227,27 +240,52 @@ pub fn list_backups(paths: &DbPaths, custom_dir: Option<&Path>) -> AppResult<Vec
                     let db_ok = sha256_file(&path.join("hisab.db"))
                         .map(|h| h == manifest.db_sha256)
                         .unwrap_or(false);
-                    out.push(BackupEntry {
-                        backup_id: manifest.backup_id,
-                        path: path.to_string_lossy().to_string(),
-                        created_at: manifest.created_at,
-                        db_size_bytes: manifest.db_size_bytes,
-                        attachment_count: manifest.attachments.len(),
-                        manifest_valid: db_ok,
-                    });
+                    let parsed_dt = DateTime::parse_from_rfc3339(&manifest.created_at)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&Utc));
+                    sortable.push((
+                        parsed_dt,
+                        BackupEntry {
+                            backup_id: manifest.backup_id,
+                            path: path.to_string_lossy().to_string(),
+                            created_at: manifest.created_at,
+                            db_size_bytes: manifest.db_size_bytes,
+                            attachment_count: manifest.attachments.len(),
+                            manifest_valid: db_ok,
+                        },
+                    ));
                 }
             }
         }
     }
-    out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    Ok(out)
+    sortable.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.created_at.cmp(&a.1.created_at))
+            .then_with(|| b.1.backup_id.cmp(&a.1.backup_id))
+    });
+    Ok(sortable.into_iter().map(|(_, entry)| entry).collect())
+}
+
+fn parse_pre_restore_order_key(
+    name: &str,
+    meta: &fs::Metadata,
+) -> (DateTime<Utc>, SystemTime, String) {
+    let parsed_ts = name
+        .strip_prefix("pre_restore_")
+        .and_then(|rest| rest.split('_').next())
+        .and_then(|ts_part| NaiveDateTime::parse_from_str(ts_part, "%Y%m%dT%H%M%SZ").ok())
+        .map(|ndt| ndt.and_utc())
+        .or_else(|| meta.modified().ok().map(DateTime::<Utc>::from))
+        .unwrap_or_else(|| DateTime::<Utc>::UNIX_EPOCH);
+    let mod_time = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    (parsed_ts, mod_time, name.to_string())
 }
 
 pub fn list_pre_restores(paths: &DbPaths) -> AppResult<Vec<PreRestoreEntry>> {
     if !paths.backups_dir.exists() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
+    let mut sortable = Vec::new();
     for entry in fs::read_dir(&paths.backups_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -255,43 +293,42 @@ pub fn list_pre_restores(paths: &DbPaths) -> AppResult<Vec<PreRestoreEntry>> {
             Ok(m) => m,
             Err(_) => continue,
         };
-        if !meta.is_dir() {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
         if !name.starts_with("pre_restore_") {
             continue;
         }
-        let created_at = name
-            .strip_prefix("pre_restore_")
-            .and_then(|rest| rest.split('_').next())
-            .and_then(|ts_part| NaiveDateTime::parse_from_str(ts_part, "%Y%m%dT%H%M%SZ").ok())
-            .map(|ndt| ndt.and_utc().to_rfc3339())
-            .unwrap_or_else(|| {
-                meta.modified()
-                    .ok()
-                    .map(|st| DateTime::<Utc>::from(st).to_rfc3339())
-                    .unwrap_or_else(|| Utc::now().to_rfc3339())
-            });
+        let order_key = parse_pre_restore_order_key(&name, &meta);
+        let created_at = order_key.0.to_rfc3339();
         let db_file = path.join("hisab.db");
         let (valid, db_size_bytes) = match fs::symlink_metadata(&db_file) {
-            Ok(m) if m.is_file() => (true, m.len()),
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() => (true, m.len()),
             _ => (false, 0),
         };
         let has_objects = fs::symlink_metadata(path.join("objects"))
-            .map(|m| m.is_dir())
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
             .unwrap_or(false);
-        out.push(PreRestoreEntry {
-            snapshot_id: name,
-            path: path.to_string_lossy().to_string(),
-            created_at,
-            db_size_bytes,
-            has_objects,
-            valid,
-        });
+        sortable.push((
+            order_key,
+            PreRestoreEntry {
+                snapshot_id: name,
+                path: path.to_string_lossy().to_string(),
+                created_at,
+                db_size_bytes,
+                has_objects,
+                valid,
+            },
+        ));
     }
-    out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    Ok(out)
+    sortable.sort_by(|a, b| {
+        b.0 .0
+            .cmp(&a.0 .0)
+            .then_with(|| b.0 .1.cmp(&a.0 .1))
+            .then_with(|| b.0 .2.cmp(&a.0 .2))
+    });
+    Ok(sortable.into_iter().map(|(_, entry)| entry).collect())
 }
 
 /// Converts an existing `pre_restore_*` snapshot inside `paths.backups_dir` into a
@@ -390,38 +427,245 @@ pub fn stage_pre_restore_backup(
     Ok(verified_dir)
 }
 
-pub fn apply_retention(backup_dir: &Path, retention_days: i64) -> AppResult<usize> {
-    if !backup_dir.exists() {
-        return Ok(0);
+fn has_active_restore_work(paths: &DbPaths) -> AppResult<bool> {
+    if restore_pending(&paths.data_dir)? {
+        return Ok(true);
     }
-    let cutoff = Utc::now() - Duration::days(retention_days.max(1));
-    let mut candidates = Vec::new();
-    for entry in fs::read_dir(backup_dir)? {
-        let entry = entry?;
-        let p = entry.path();
-        if p.is_dir() && entry.file_name().to_string_lossy().starts_with("hisab_backup_") {
-            if let Ok(raw) = fs::read_to_string(p.join("manifest.json")) {
-                if let Ok(m) = serde_json::from_str::<BackupManifest>(&raw) {
-                    if m.app_id == "hisab" {
-                        if let Ok(dt) = DateTime::parse_from_rfc3339(&m.created_at) {
-                            candidates.push((dt.with_timezone(&Utc), p));
-                        }
-                    }
-                }
+    if paths.data_dir.join(INSTALL).try_exists()? {
+        return Ok(true);
+    }
+    if paths.data_dir.exists() {
+        for entry in fs::read_dir(&paths.data_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".hisab-restore-preparing-")
+                || name.starts_with(".hisab-restore-complete-")
+            {
+                return Ok(true);
             }
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut removed = 0;
-    // Always preserve at least the 3 newest backups regardless of retention age
-    for (idx, (dt, p)) in candidates.into_iter().enumerate() {
-        if idx >= 3 && dt < cutoff {
-            if fs::remove_dir_all(&p).is_ok() {
-                removed += 1;
+    if paths.backups_dir.exists() {
+        for entry in fs::read_dir(&paths.backups_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".hisab-pre-restore-stage-") {
+                return Ok(true);
             }
+        }
+    }
+    Ok(false)
+}
+
+fn validate_managed_backups_root(paths: &DbPaths) -> AppResult<Option<PathBuf>> {
+    match fs::symlink_metadata(&paths.backups_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(AppError::Validation(
+                    "Refusing retention cleanup: managed backups directory is a symlink or not a directory".into(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+    Ok(Some(fs::canonicalize(&paths.backups_dir)?))
+}
+
+fn safe_remove_managed_dir(
+    canonical_backups_root: &Path,
+    candidate_dir: &Path,
+    required_prefix: &str,
+) -> bool {
+    let meta = match fs::symlink_metadata(candidate_dir) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(
+                "Skipping retention cleanup for {}: {}",
+                candidate_dir.display(),
+                e
+            );
+            return false;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        tracing::warn!(
+            "Refusing to delete symlink or non-directory during backup retention: {}",
+            candidate_dir.display()
+        );
+        return false;
+    }
+    let Some(name) = candidate_dir.file_name().map(|n| n.to_string_lossy()) else {
+        return false;
+    };
+    if !name.starts_with(required_prefix) {
+        return false;
+    }
+    let canonical_target = match fs::canonicalize(candidate_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(
+                "Failed to canonicalize backup folder {}: {}",
+                candidate_dir.display(),
+                e
+            );
+            return false;
+        }
+    };
+    if canonical_target.parent() != Some(canonical_backups_root)
+        || !canonical_target.starts_with(canonical_backups_root)
+    {
+        tracing::warn!(
+            "Refusing to delete directory outside managed backups root: {}",
+            canonical_target.display()
+        );
+        return false;
+    }
+    match fs::remove_dir_all(&canonical_target) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                "Failed to remove excess backup folder {}: {}",
+                canonical_target.display(),
+                e
+            );
+            false
+        }
+    }
+}
+
+fn verify_backup_candidate_for_retention(path: &Path) -> Option<(DateTime<Utc>, String, PathBuf)> {
+    let manifest_path = path.join("manifest.json");
+    if regular_file(&manifest_path).ok()?.len() > MANIFEST_LIMIT {
+        return None;
+    }
+    let raw = fs::read_to_string(&manifest_path).ok()?;
+    let manifest: BackupManifest = serde_json::from_str(&raw).ok()?;
+    if manifest.format_version != 1 || manifest.app_id != "hisab" {
+        return None;
+    }
+    let created_dt = DateTime::parse_from_rfc3339(&manifest.created_at)
+        .ok()?
+        .with_timezone(&Utc);
+    let db_path = path.join("hisab.db");
+    let db_meta = regular_file(&db_path).ok()?;
+    if db_meta.len() != manifest.db_size_bytes || sha256_file(&db_path).ok()? != manifest.db_sha256
+    {
+        return None;
+    }
+    for sidecar in ["hisab.db-wal", "hisab.db-shm", "hisab.db-journal"] {
+        if path.join(sidecar).try_exists().unwrap_or(true) {
+            return None;
+        }
+    }
+    let attachments_root = path.join("attachments");
+    for att in &manifest.attachments {
+        let rel = validate_safe_rel_path(&att.relative_path).ok()?;
+        let att_file = attachments_root.join(rel);
+        let att_meta = regular_file(&att_file).ok()?;
+        if att_meta.len() != u64::try_from(att.size_bytes).ok()? {
+            return None;
+        }
+    }
+    Some((created_dt, manifest.backup_id, path.to_path_buf()))
+}
+
+/// Strictly retains the latest 3 integrity-verified regular backups (`hisab_backup_*`)
+/// inside Hisab's managed `backups_dir`. Never deletes unrelated directories, external
+/// exports, or anything while a restore is pending/active.
+pub fn apply_backup_retention(paths: &DbPaths) -> AppResult<usize> {
+    if has_active_restore_work(paths)? {
+        return Ok(0);
+    }
+    let Some(canonical_root) = validate_managed_backups_root(paths)? else {
+        return Ok(0);
+    };
+
+    let mut verified_candidates = Vec::new();
+    for entry in fs::read_dir(&paths.backups_dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("hisab_backup_") {
+            continue;
+        }
+        if let Some(verified) = verify_backup_candidate_for_retention(&p) {
+            verified_candidates.push(verified);
+        }
+    }
+
+    verified_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut removed = 0;
+    for (_, _, p) in verified_candidates.into_iter().skip(RETENTION_KEEP_COUNT) {
+        if safe_remove_managed_dir(&canonical_root, &p, "hisab_backup_") {
+            removed += 1;
         }
     }
     Ok(removed)
+}
+
+/// Strictly retains the latest 3 valid pre-restore snapshots (`pre_restore_*`) inside
+/// Hisab's managed `backups_dir`. Never runs while a restore is pending/active.
+pub fn apply_pre_restore_retention(paths: &DbPaths) -> AppResult<usize> {
+    if has_active_restore_work(paths)? {
+        return Ok(0);
+    }
+    let Some(canonical_root) = validate_managed_backups_root(paths)? else {
+        return Ok(0);
+    };
+
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(&paths.backups_dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("pre_restore_") {
+            continue;
+        }
+        // Only count valid snapshots containing a real database file before evicting older ones.
+        if regular_file(&p.join("hisab.db")).is_err() {
+            continue;
+        }
+        let order_key = parse_pre_restore_order_key(&name, &meta);
+        candidates.push((order_key, p));
+    }
+
+    candidates.sort_by(|a, b| {
+        b.0 .0
+            .cmp(&a.0 .0)
+            .then_with(|| b.0 .1.cmp(&a.0 .1))
+            .then_with(|| b.0 .2.cmp(&a.0 .2))
+    });
+    let mut removed = 0;
+    for (_, p) in candidates.into_iter().skip(RETENTION_KEEP_COUNT) {
+        if safe_remove_managed_dir(&canonical_root, &p, "pre_restore_") {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Enforces rolling 3-backup and 3-pre-restore retention in Hisab's managed backups folder.
+pub fn enforce_managed_retention(paths: &DbPaths) -> AppResult<(usize, usize)> {
+    let backups_removed = apply_backup_retention(paths)?;
+    let pre_restores_removed = apply_pre_restore_retention(paths)?;
+    Ok((backups_removed, pre_restores_removed))
 }
 
 const PENDING: &str = ".hisab-restore-pending";

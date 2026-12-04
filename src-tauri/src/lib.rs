@@ -701,6 +701,10 @@ fn cmd_create_backup(
     label: Option<String>,
     state: tauri::State<AppState>,
 ) -> Result<BackupEntry, String> {
+    let _bkp_guard = state
+        .backup_lock
+        .lock()
+        .map_err(|_| error::AppError::Internal("Backup lock poisoned".into()).to_ipc_string())?;
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
@@ -709,12 +713,23 @@ fn cmd_create_backup(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
-            backup::create_backup(
+            let entry = backup::create_backup(
                 conn,
                 &state.paths,
                 dir_path.as_deref(),
                 label.as_deref().unwrap_or("manual"),
-            )
+            )?;
+            let is_managed_dir = dir_path
+                .as_deref()
+                .map(|p| {
+                    std::fs::canonicalize(p).ok()
+                        == std::fs::canonicalize(&state.paths.backups_dir).ok()
+                })
+                .unwrap_or(true);
+            if is_managed_dir {
+                let _ = backup::apply_backup_retention(&state.paths);
+            }
+            Ok(entry)
         })
         .map_err(|e| e.to_ipc_string())
 }
@@ -793,7 +808,11 @@ fn cmd_validate_and_restore_backup(
             state.restore_from_backup_folder(&verified)
         })();
         let _ = std::fs::remove_dir_all(&stage_dir);
-        res.map_err(|e| e.to_ipc_string())?
+        let pre = res.map_err(|e| e.to_ipc_string())?;
+        if let Ok(_bkp_guard) = state.backup_lock.lock() {
+            let _ = backup::enforce_managed_retention(&state.paths);
+        }
+        pre
     } else {
         state
             .restore_from_backup_folder(&folder)

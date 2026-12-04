@@ -207,6 +207,9 @@ describe("AuthProvider session sync & backup restore", () => {
     expect(
       screen.getByText("C:\\Users\\manth\\AppData\\Local\\com.hisab.business\\backups"),
     ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Hisab automatically retains the latest 3 backups and 3 pre-restore snapshots/i),
+    ).toBeInTheDocument();
     expect(getAuthToken()).toBe("tok_live_1");
 
     // Click Restore -> opens strict confirmation modal requiring PIN + typing RESTORE
