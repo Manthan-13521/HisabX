@@ -355,6 +355,21 @@ pub fn get_expense_by_id(conn: &Connection, id: &str) -> AppResult<ExpenseRecord
 }
 
 pub fn list_expenses(conn: &Connection, filter: &ExpenseFilter) -> AppResult<ExpenseListResponse> {
+    query_expenses(conn, filter, false)
+}
+
+pub(crate) fn expenses_for_export(
+    conn: &Connection,
+    filter: &ExpenseFilter,
+) -> AppResult<ExpenseListResponse> {
+    query_expenses(conn, filter, true)
+}
+
+fn query_expenses(
+    conn: &Connection,
+    filter: &ExpenseFilter,
+    all_matches: bool,
+) -> AppResult<ExpenseListResponse> {
     let mut clauses = vec!["is_reversed = 0".to_string()];
     let mut bind_vals: Vec<SqlValue> = Vec::new();
 
@@ -404,9 +419,13 @@ pub fn list_expenses(conn: &Connection, filter: &ExpenseFilter) -> AppResult<Exp
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
 
-    let page = filter.page.unwrap_or(1).max(1);
-    let limit = filter.limit.unwrap_or(100).clamp(1, 500);
-    let offset = crate::services::calc_page_offset(page, limit)?;
+    let (limit, offset) = if all_matches {
+        (-1, 0)
+    } else {
+        let page = filter.page.unwrap_or(1).max(1);
+        let limit = filter.limit.unwrap_or(100).clamp(1, 500);
+        (limit, crate::services::calc_page_offset(page, limit)?)
+    };
     let mut page_params = bind_vals;
     let lim_idx = page_params.len() + 1;
     let off_idx = page_params.len() + 2;

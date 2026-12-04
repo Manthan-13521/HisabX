@@ -8,7 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Salted Argon2id PHC hash for first-run provisioning (m=19456, t=2, p=1).
 /// Plaintext initial credentials are never embedded in source, config, Git, or binaries.
@@ -145,6 +145,9 @@ pub fn login(
     }
 
     let ok = verify_password(&password, &password_hash)?;
+    // Earlier releases allowed the default PIN to be selected again after rotation.
+    let must_change = must_change != 0
+        || (ok && verify_password(&password, DEFAULT_BOOTSTRAP_ARGON2_HASH)?);
     password.zeroize();
 
     if !ok {
@@ -163,8 +166,9 @@ pub fn login(
     let now_str = now.to_rfc3339();
 
     conn.execute(
-        "UPDATE auth_account SET failed_attempts = 0, locked_until = NULL, last_login_at = ?1, updated_at = ?1 WHERE id = ?2",
-        params![now_str, account_id],
+        "UPDATE auth_account SET failed_attempts = 0, locked_until = NULL, last_login_at = ?1, updated_at = ?1,
+         must_change_password = ?3 WHERE id = ?2",
+        params![now_str, account_id, must_change],
     )?;
     conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?1", [&now_str])?;
     conn.execute(
@@ -181,12 +185,27 @@ pub fn login(
     Ok(AuthSessionInfo {
         token,
         username: db_username,
-        must_change_password: must_change != 0,
+        must_change_password: must_change,
         expires_at,
     })
 }
 
 pub fn require_session(conn: &Connection, token: &str) -> AppResult<String> {
+    let session = validate_session(conn, token)?;
+    if session.must_change_password {
+        return Err(AppError::Forbidden("Replace the default PIN before continuing".into()));
+    }
+    Ok(session.account_id)
+}
+
+struct ValidatedSession {
+    account_id: String,
+    username: String,
+    must_change_password: bool,
+}
+
+// Limited sessions can inspect their status and change the initial credential only.
+fn validate_session(conn: &Connection, token: &str) -> AppResult<ValidatedSession> {
     if token.trim().is_empty() {
         return Err(AppError::Unauthorized);
     }
@@ -194,17 +213,22 @@ pub fn require_session(conn: &Connection, token: &str) -> AppResult<String> {
     let now = Utc::now();
     let now_str = now.to_rfc3339();
 
-    let row: Option<(String, String)> = conn
+    let row: Option<(ValidatedSession, String)> = conn
         .query_row(
-            "SELECT s.account_id, s.expires_at
+            "SELECT s.account_id, a.username, a.must_change_password, s.expires_at
              FROM auth_sessions s
+             JOIN auth_account a ON a.id = s.account_id
              WHERE s.token_hash = ?1",
             [&token_hash],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((ValidatedSession {
+                account_id: r.get(0)?,
+                username: r.get(1)?,
+                must_change_password: r.get(2)?,
+            }, r.get(3)?)),
         )
         .optional()?;
 
-    let Some((account_id, expires_at)) = row else {
+    let Some((session, expires_at)) = row else {
         return Err(AppError::Unauthorized);
     };
 
@@ -221,7 +245,7 @@ pub fn require_session(conn: &Connection, token: &str) -> AppResult<String> {
         params![now_str, token_hash],
     )?;
 
-    Ok(account_id)
+    Ok(session)
 }
 
 pub fn logout(conn: &Connection, token: &str) -> AppResult<()> {
@@ -239,31 +263,16 @@ pub fn auth_status(
     db_integrity_error: Option<String>,
     startup_warnings: Vec<String>,
 ) -> AppResult<AuthStatusResponse> {
-    let mut authenticated = false;
-    let mut username = None;
-    let mut must_change_password = false;
-
-    if let Some(tok) = token {
-        if let Ok(account_id) = require_session(conn, tok) {
-            let row: Option<(String, i64)> = conn
-                .query_row(
-                    "SELECT username, must_change_password FROM auth_account WHERE id = ?1",
-                    [&account_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((u, must_change)) = row {
-                authenticated = true;
-                username = Some(u);
-                must_change_password = must_change != 0;
-            }
-        }
-    }
+    let session = match token.map(|token| validate_session(conn, token)) {
+        Some(Ok(session)) => Some(session),
+        Some(Err(AppError::Unauthorized)) | None => None,
+        Some(Err(error)) => return Err(error),
+    };
 
     Ok(AuthStatusResponse {
-        authenticated,
-        username,
-        must_change_password,
+        authenticated: session.is_some(),
+        must_change_password: session.as_ref().is_some_and(|s| s.must_change_password),
+        username: session.map(|s| s.username),
         db_integrity_ok,
         db_integrity_error,
         startup_warnings,
@@ -274,20 +283,19 @@ pub fn auth_status(
 pub fn change_password(
     conn: &Connection,
     token: &str,
-    mut current_password: String,
-    mut new_password: String,
+    current_password: String,
+    new_password: String,
 ) -> AppResult<()> {
-    let account_id = require_session(conn, token)?;
+    let current_password = Zeroizing::new(current_password);
+    let new_password = Zeroizing::new(new_password);
+    let session = validate_session(conn, token)?;
+    let account_id = &session.account_id;
     if new_password.len() < 6 {
-        current_password.zeroize();
-        new_password.zeroize();
         return Err(AppError::Validation(
             "New password must be at least 6 characters".into(),
         ));
     }
     if current_password == new_password {
-        current_password.zeroize();
-        new_password.zeroize();
         return Err(AppError::Validation(
             "New password must differ from current password".into(),
         ));
@@ -296,7 +304,7 @@ pub fn change_password(
     let (existing_hash, failed_attempts, locked_until): (String, i64, Option<String>) = conn
         .query_row(
             "SELECT password_hash, failed_attempts, locked_until FROM auth_account WHERE id = ?1",
-            [&account_id],
+            [account_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
 
@@ -304,8 +312,6 @@ pub fn change_password(
     if let Some(ref locked_str) = locked_until {
         if let Ok(lock_dt) = DateTime::parse_from_rfc3339(locked_str) {
             if lock_dt.with_timezone(&Utc) > now {
-                current_password.zeroize();
-                new_password.zeroize();
                 return Err(AppError::AccountLocked {
                     until: locked_str.clone(),
                 });
@@ -314,12 +320,10 @@ pub fn change_password(
     }
 
     let valid = verify_password(&current_password, &existing_hash)?;
-    current_password.zeroize();
     if !valid {
-        new_password.zeroize();
         let lock_until = record_failed_password_attempt(
             conn,
-            &account_id,
+            account_id,
             failed_attempts,
             now,
             "PASSWORD_CHANGE_FAILED",
@@ -330,27 +334,31 @@ pub fn change_password(
         return Err(AppError::Validation("Current password is incorrect".into()));
     }
 
+    if verify_password(&new_password, DEFAULT_BOOTSTRAP_ARGON2_HASH)? {
+        return Err(AppError::Validation("The default PIN cannot be reused".into()));
+    }
     let new_hash = hash_password(&new_password)?;
-    new_password.zeroize();
     let now_str = now.to_rfc3339();
 
     let hash = hash_session_token(token.trim());
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "UPDATE auth_account
          SET password_hash = ?1, must_change_password = 0, failed_attempts = 0, locked_until = NULL, updated_at = ?2
          WHERE id = ?3",
         params![new_hash, now_str, account_id],
     )?;
-    // Revoke older UI sessions on password change
-    conn.execute(
-        "DELETE FROM auth_sessions WHERE account_id = ?1 AND token_hash != ?2",
-        params![account_id, hash],
+    // Initial PIN replacement must never promote a session issued using the default PIN.
+    tx.execute(
+        "DELETE FROM auth_sessions WHERE account_id = ?1 AND (?2 OR token_hash != ?3)",
+        params![account_id, session.must_change_password, hash],
     )?;
-    conn.execute(
+    tx.execute(
         "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
          VALUES ('PASSWORD_CHANGED', 'auth_account', ?1, '{}', ?2)",
         params![account_id, now_str],
     )?;
+    tx.commit()?;
     Ok(())
 }
 

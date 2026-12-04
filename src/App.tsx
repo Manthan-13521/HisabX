@@ -2,7 +2,7 @@ import { HashRouter, Navigate, Route, Routes } from "react-router-dom";
 import { Loader2 } from "lucide-react";
 import { AuthProvider, useAuth } from "./lib/auth";
 import { AppShell } from "./components/AppShell";
-import { LoginPage } from "./pages/LoginPage";
+import { LoginPage, ReplaceDefaultPinPage } from "./pages/LoginPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { CustomersPage } from "./pages/CustomersPage";
 import { CustomerDetailPage } from "./pages/CustomerDetailPage";
@@ -19,7 +19,7 @@ import { QuickNavModal } from "./components/QuickNavModal";
 import { useState } from "react";
 
 function RootRouter() {
-  const { session, loading } = useAuth();
+  const { session, status, loading } = useAuth();
   const [calcOpen, setCalcOpen] = useState(false);
 
   if (loading) {
@@ -33,6 +33,10 @@ function RootRouter() {
 
   if (!session) {
     return <LoginPage />;
+  }
+
+  if (session.mustChangePassword || status?.mustChangePassword) {
+    return <ReplaceDefaultPinPage />;
   }
 
   return (

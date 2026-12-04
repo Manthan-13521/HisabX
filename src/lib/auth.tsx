@@ -107,16 +107,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const login = useCallback(async (username: string, password: string) => {
     const sess = await ipc.login(username, password);
     setAuthToken(sess.token);
-    setSession(sess);
-    const [s, p] = await Promise.all([
-      ipc.authStatus(sess.token),
-      ipc.getBusinessProfile(),
-    ]);
-    setStatus(s);
-    setProfile(p);
-    setTheme(p.theme);
-    resolveDomTheme(p.theme);
-  }, []);
+    try {
+      const s = await ipc.authStatus(sess.token);
+      if (!s.authenticated) throw new Error("Your session expired. Sign in again.");
+      const mustChangePassword = sess.mustChangePassword || s.mustChangePassword;
+      if (!mustChangePassword) {
+        const p = await ipc.getBusinessProfile();
+        setProfile(p);
+        setTheme(p.theme);
+        resolveDomTheme(p.theme);
+      }
+      setStatus(s);
+      setSession({ ...sess, mustChangePassword });
+    } catch (err) {
+      clearLocalSession();
+      throw err;
+    }
+  }, [clearLocalSession]);
 
   const logout = useCallback(async () => {
     if (session?.token) {

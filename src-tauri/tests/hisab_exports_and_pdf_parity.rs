@@ -299,3 +299,138 @@ fn all_pdf_and_xlsx_exports_succeed_with_expected_columns_and_totals() {
         })
         .unwrap();
 }
+
+#[test]
+fn register_downloads_cover_filtered_records_beyond_screen_page_limits() {
+    let fixture = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(fixture.path().to_path_buf()).unwrap();
+    let artifacts = state.with_conn(|conn| {
+        let customer = customers::create_customer(conn, CreateCustomerInput {
+            name: "Export boundary customer".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+            notes: None,
+            opening_balance_paise: None,
+            opening_date: None,
+        })?;
+        for i in 0..205 {
+            engine::post_sale(conn, PostSaleInput {
+                customer_id: customer.id.clone(),
+                sale_type: "sent".into(),
+                items: vec![SaleItemInput {
+                    product_id: None,
+                    name: format!("SaleMark{i:03}"),
+                    unit: "Pcs".into(),
+                    qty_milli: 1_000,
+                    price_paise: 10_000,
+                    discount_paise: 0,
+                    tax_bps: 0,
+                    hsn_code: String::new(),
+                    direct_cost_paise: Some(6_000),
+                }],
+                transportation_cost_paise: 0,
+                bill_discount_paise: 0,
+                cgst_paise: 0,
+                sgst_paise: 0,
+                igst_paise: 0,
+                paid_amount_paise: 0,
+                payment_method: None,
+                reference_no: String::new(),
+                date: Some("2026-06-01".into()),
+                receipt_attachment_id: None,
+                idempotency_key: format!("boundary-sale-{i}"),
+                notes: String::new(),
+            })?;
+            ledger::create_payment(conn, CreatePaymentInput {
+                customer_id: customer.id.clone(),
+                payment_type: "received".into(),
+                payment_method: "bank".into(),
+                amount_paise: 100,
+                reference_no: format!("PayMark{i:03}"),
+                date: Some("2026-06-01".into()),
+                notes: None,
+                receipt_attachment_id: None,
+                idempotency_key: format!("boundary-payment-{i}"),
+            })?;
+        }
+        for i in 0..505 {
+            expenses::create_expense(conn, CreateExpenseInput {
+                expense_date: Some("2026-06-01".into()),
+                category: "Transport".into(),
+                description: format!("OutlayMark{i:03}"),
+                amount_paise: 125,
+                payment_method: "cash".into(),
+                is_paid: true,
+                vendor_name: None,
+                receipt_attachment_id: None,
+                notes: None,
+                idempotency_key: Some(format!("boundary-expense-{i}")),
+            })?;
+        }
+        let mut last_worker = String::new();
+        for i in 0..205 {
+            last_worker = labour::create_labour_staff(conn, CreateLabourInput {
+                name: format!("RosterMark{i:03}"),
+                role: None,
+                phone: None,
+                wage_type: Some("DAILY".into()),
+                salary_paise: 0,
+                notes: None,
+            })?;
+        }
+
+        let tx = TransactionFilter {
+            customer_id: Some(customer.id),
+            start_date: Some("2026-06-01".into()),
+            end_date: Some("2026-06-01".into()),
+            page: Some(2),
+            limit: Some(5),
+            ..Default::default()
+        };
+        let outlay = ExpenseFilter {
+            category: Some("Transport".into()),
+            start_date: Some("2026-06-01".into()),
+            end_date: Some("2026-06-01".into()),
+            page: Some(2),
+            limit: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(ledger::list_sales_register(conn, &tx)?.data.len(), 5);
+        assert_eq!(ledger::list_payments_with_summary(conn, &tx)?.data.len(), 5);
+        assert_eq!(expenses::list_expenses(conn, &outlay)?.expenses.len(), 5);
+        Ok(vec![
+            ("sales.pdf", report_exports::export_sales_register_pdf(conn, &tx)?),
+            ("sales.xlsx", report_exports::export_sales_register_xlsx(conn, &tx)?),
+            ("payments.pdf", report_exports::export_payments_register_pdf(conn, &tx)?),
+            ("payments.xlsx", report_exports::export_payments_register_xlsx(conn, &tx)?),
+            ("expenses.pdf", report_exports::export_expenses_register_pdf(conn, &outlay)?),
+            ("expenses.xlsx", report_exports::export_expenses_register_xlsx(conn, &outlay)?),
+            ("payroll.pdf", report_exports::export_payroll_register_pdf(conn, Some("2026-06"))?),
+            ("payroll.xlsx", report_exports::export_payroll_register_xlsx(conn, Some("2026-06"))?),
+            ("worker.pdf", report_exports::export_worker_statement_pdf(conn, &last_worker)?),
+            ("worker.xlsx", report_exports::export_worker_statement_xlsx(conn, &last_worker)?),
+        ])
+    }).unwrap();
+
+    for (name, artifact) in artifacts {
+        let bytes = decode(&artifact);
+        if let Some(dir) = std::env::var_os("HISAB_EXPORT_VALIDATION_DIR") {
+            std::fs::write(Path::new(&dir).join(name), &bytes).unwrap();
+        }
+        let (marker, count) = match name {
+            "sales.pdf" => ("SaleMark", 205),
+            "payments.pdf" => ("PayMark", 205),
+            "expenses.pdf" => ("OutlayMark", 505),
+            "payroll.pdf" => ("RosterMark", 205),
+            "worker.pdf" => ("RosterMark204", 2),
+            _ => {
+                assert_valid_xlsx(&artifact);
+                continue;
+            }
+        };
+        let document = String::from_utf8_lossy(&bytes);
+        assert_eq!(document.matches(marker).count(), count, "{name} dropped or repeated data");
+    }
+}

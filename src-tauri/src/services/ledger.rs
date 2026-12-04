@@ -365,9 +365,22 @@ pub fn list_transactions(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<PaginatedResponse<TransactionRecord>> {
-    let page = filter.page.unwrap_or(1).max(1);
-    let limit = filter.limit.unwrap_or(25).clamp(1, 200);
-    let offset = crate::services::calc_page_offset(page, limit)?;
+    query_transactions(conn, filter, false)
+}
+
+fn query_transactions(
+    conn: &Connection,
+    filter: &TransactionFilter,
+    all_matches: bool,
+) -> AppResult<PaginatedResponse<TransactionRecord>> {
+    // Report downloads select the full result. The public listing stays paginated.
+    let (page, limit, offset) = if all_matches {
+        (1, -1, 0)
+    } else {
+        let page = filter.page.unwrap_or(1).max(1);
+        let limit = filter.limit.unwrap_or(25).clamp(1, 200);
+        (page, limit, crate::services::calc_page_offset(page, limit)?)
+    };
 
     let (where_sql, bind_vals) = build_transaction_where_clause(filter)?;
     let count_sql = format!(
@@ -415,7 +428,7 @@ pub fn list_transactions(
         }
     }
 
-    let total_pages = if total == 0 { 1 } else { (total + limit - 1) / limit };
+    let total_pages = if all_matches || total == 0 { 1 } else { (total + limit - 1) / limit };
     Ok(PaginatedResponse {
         data: records,
         total,
@@ -429,9 +442,24 @@ pub fn list_sales_register(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<SalesRegisterResponse> {
+    sales_register(conn, filter, false)
+}
+
+pub(crate) fn sales_register_for_export(
+    conn: &Connection,
+    filter: &TransactionFilter,
+) -> AppResult<SalesRegisterResponse> {
+    sales_register(conn, filter, true)
+}
+
+fn sales_register(
+    conn: &Connection,
+    filter: &TransactionFilter,
+    all_matches: bool,
+) -> AppResult<SalesRegisterResponse> {
     let mut sale_filter = filter.clone();
     sale_filter.category = Some("SALE".to_string());
-    let paged = list_transactions(conn, &sale_filter)?;
+    let paged = query_transactions(conn, &sale_filter, all_matches)?;
 
     let mut sum_filter = sale_filter;
     sum_filter.include_reversed = Some(false);
@@ -469,10 +497,25 @@ pub fn list_payments_with_summary(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<PaymentsPageResponse> {
+    payments_register(conn, filter, false)
+}
+
+pub(crate) fn payments_register_for_export(
+    conn: &Connection,
+    filter: &TransactionFilter,
+) -> AppResult<PaymentsPageResponse> {
+    payments_register(conn, filter, true)
+}
+
+fn payments_register(
+    conn: &Connection,
+    filter: &TransactionFilter,
+    all_matches: bool,
+) -> AppResult<PaymentsPageResponse> {
     let mut pay_filter = filter.clone();
     pay_filter.only_payments = Some(false);
     pay_filter.category = Some("PAYMENT_OR_INLINE".to_string());
-    let paged = list_transactions(conn, &pay_filter)?;
+    let paged = query_transactions(conn, &pay_filter, all_matches)?;
 
     let mut sum_filter = pay_filter;
     sum_filter.include_reversed = Some(false);

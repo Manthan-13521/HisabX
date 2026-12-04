@@ -139,15 +139,6 @@ export function AppShell({
             <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-500 font-medium border border-emerald-500/20">
               Hisab • Offline Local SQLite
             </span>
-            {status?.mustChangePassword && (
-              <NavLink
-                to="/settings"
-                className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-amber-500/10 text-amber-500 border border-amber-500/20 hover:bg-amber-500/20"
-              >
-                <AlertTriangle className="w-3.5 h-3.5" />
-                Default PIN active — change PIN in Settings
-              </NavLink>
-            )}
           </div>
           <div className="flex items-center gap-2">
             <button

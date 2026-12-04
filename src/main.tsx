@@ -25,6 +25,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
             background: "#0b1220",
             color: "#f9fafb",
             border: "1px solid #1f2937",
+            pointerEvents: "none",
           },
         }}
       />

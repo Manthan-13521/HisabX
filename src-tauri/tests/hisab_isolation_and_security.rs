@@ -4,8 +4,8 @@
 use hisab_desktop_lib::{
     auth, backup,
     error::AppError,
-    models::CreateCustomerInput,
-    services::{customers, health},
+    models::{CreateCustomerInput, CreateLabourInput},
+    services::{customers, health, labour},
     state::AppState,
     storage,
 };
@@ -17,6 +17,117 @@ const VALID_PNG: &[u8] = &[
     0x78, 0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d, 0xb4, 0, 0, 0, 0, 0x49, 0x45, 0x4e,
     0x44, 0xae, 0x42, 0x60, 0x82,
 ];
+
+#[test]
+fn backup_excludes_sessions_and_recovery_requires_fresh_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+    let (session, saved) = state
+        .with_conn(|conn| {
+            let hash = auth::hash_password("HisabPass#1")?;
+            conn.execute(
+                "UPDATE auth_account SET password_hash = ?1, must_change_password = 0 WHERE username = 'business'",
+                [hash],
+            )?;
+            let session = auth::login(conn, "business", "HisabPass#1".into())?;
+            let saved = backup::create_backup(conn, &state.paths, None, "signed_in")?;
+            auth::require_session(conn, &session.token)?;
+            Ok((session, saved))
+        })
+        .unwrap();
+    let saved_db = std::path::Path::new(&saved.path).join("hisab.db");
+    let copy = rusqlite::Connection::open_with_flags(
+        saved_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let count: i64 = copy
+        .query_row("SELECT COUNT(*) FROM auth_sessions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    drop(copy);
+
+    let previous = state
+        .restore_from_backup_folder(std::path::Path::new(&saved.path))
+        .unwrap();
+    state
+        .with_conn(|conn| {
+            assert!(matches!(
+                auth::require_session(conn, &session.token),
+                Err(AppError::Unauthorized)
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+    // Pre-restore snapshots preserve physical database state, including old sessions.
+    let staged = dir.path().join("validated-previous");
+    let import = backup::stage_pre_restore_backup(&state.paths, &previous, &staged).unwrap();
+    state.restore_from_backup_folder(&import).unwrap();
+    state
+        .with_conn(|conn| {
+            assert!(matches!(
+                auth::require_session(conn, &session.token),
+                Err(AppError::Unauthorized)
+            ));
+            let fresh = auth::login(conn, "business", "HisabPass#1".into())?;
+            auth::require_session(conn, &fresh.token)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn initial_pin_only_authorizes_replacement_and_revokes_all_initial_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+    state.with_conn(|conn| {
+        let current = "SyntheticInitialPin#1";
+        let replacement = "SyntheticReplacementPin#2";
+        // Give the bootstrap account a test-only PIN while leaving its rotation flag intact.
+        conn.execute("UPDATE auth_account SET password_hash = ?1", [auth::hash_password(current)?])?;
+        let first = auth::login(conn, "business", current.into())?;
+        let other = auth::login(conn, "business", current.into())?;
+        assert!(first.must_change_password);
+        assert!(matches!(auth::require_session(conn, &first.token), Err(AppError::Forbidden(_))));
+        let status = auth::auth_status(conn, Some(&first.token), true, None, vec![])?;
+        assert!(status.authenticated && status.must_change_password);
+
+        assert!(auth::change_password(conn, &first.token, current.into(), current.into()).is_err());
+        assert!(auth::change_password(conn, &first.token, "incorrect".into(), replacement.into()).is_err());
+        assert!(matches!(auth::require_session(conn, &first.token), Err(AppError::Forbidden(_))));
+        auth::change_password(conn, &first.token, current.into(), replacement.into())?;
+        for invalidated in [first.token, other.token] {
+            assert!(matches!(auth::require_session(conn, &invalidated), Err(AppError::Unauthorized)));
+        }
+        assert!(matches!(auth::login(conn, "business", current.into()), Err(AppError::Unauthorized)));
+        let ready = auth::login(conn, "business", replacement.into())?;
+        assert!(!ready.must_change_password);
+        auth::require_session(conn, &ready.token)?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn login_cloud_recovery_allows_empty_dataset_but_protects_payroll_data() {
+    use hisab_desktop_lib::cloud::sync::is_fresh_or_damaged_for_login_recovery;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+    assert!(is_fresh_or_damaged_for_login_recovery(&state));
+    state.with_conn(|conn| {
+        labour::create_labour_staff(conn, CreateLabourInput {
+            name: "Synthetic payroll record".into(),
+            role: None,
+            phone: None,
+            wage_type: Some("MONTHLY".into()),
+            salary_paise: 45_000,
+            notes: None,
+        })?;
+        Ok(())
+    }).unwrap();
+    assert!(!is_fresh_or_damaged_for_login_recovery(&state));
+}
 
 #[test]
 fn schema_isolation_and_zero_excluded_tables() {
@@ -73,7 +184,7 @@ fn auth_argon2_lockout_and_password_rotation() {
         .with_conn(|conn| {
             let h = auth::hash_password("HisabPass#1")?;
             conn.execute(
-                "UPDATE auth_account SET password_hash = ?1 WHERE username = 'business'",
+                "UPDATE auth_account SET password_hash = ?1, must_change_password = 0 WHERE username = 'business'",
                 [&h],
             )?;
 

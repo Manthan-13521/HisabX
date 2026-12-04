@@ -427,77 +427,18 @@ fn date_bounds(start: Option<&str>, end: Option<&str>) -> AppResult<(Option<i64>
     Ok((sms, ems))
 }
 
-pub fn get_profit_and_loss(
+pub(super) struct ExpenseAccrual {
+    pub(super) operating_expenses_paise: i64,
+    pub(super) payroll_expenses_paise: i64,
+    expense_breakdown: Vec<(String, i64)>,
+}
+
+pub(super) fn get_expense_accrual(
     conn: &Connection,
     start_date: Option<&str>,
     end_date: Option<&str>,
-) -> AppResult<ProfitAndLossReport> {
+) -> AppResult<ExpenseAccrual> {
     let (sms, ems) = date_bounds(start_date, end_date)?;
-    let mut tx_clauses = vec![
-        "is_reversed = 0".to_string(),
-        "doc_kind != 'REVERSAL'".to_string(),
-    ];
-    let mut binds: Vec<i64> = Vec::new();
-    if let Some(s) = sms {
-        binds.push(s);
-        tx_clauses.push(format!("tx_date_epoch_ms >= ?{}", binds.len()));
-    }
-    if let Some(e) = ems {
-        binds.push(e);
-        tx_clauses.push(format!("tx_date_epoch_ms < ?{}", binds.len()));
-    }
-    let tx_where = tx_clauses.join(" AND ");
-
-    let (sales_revenue_paise, freight_recovered_paise, adjustments_income_paise): (i64, i64, i64) = conn.query_row(
-        &format!(
-            "SELECT
-                COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN subtotal_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN outward_freight_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN doc_kind = 'ADJ_RECEIVABLE' THEN amount_paise WHEN doc_kind = 'ADJ_PAYABLE' THEN -amount_paise ELSE 0 END), 0)
-             FROM transactions WHERE {tx_where}"
-        ),
-        rusqlite::params_from_iter(binds.iter()),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-
-    let net_revenue_paise = sales_revenue_paise + freight_recovered_paise;
-
-    // Recorded direct costs only from sales lines with explicit direct_cost_paise
-    let mut line_clauses = vec![
-        "t.is_reversed = 0".to_string(),
-        "t.doc_kind != 'REVERSAL'".to_string(),
-        "t.category = 'SALE'".to_string(),
-        "t.transaction_type = 'sent'".to_string(),
-    ];
-    if sms.is_some() {
-        line_clauses.push("t.tx_date_epoch_ms >= ?1".to_string());
-    }
-    if ems.is_some() {
-        line_clauses.push(format!("t.tx_date_epoch_ms < ?{}", binds.len()));
-    }
-    let (recorded_direct_cost_paise, costed_lines_count, uncosted_lines_count): (i64, i64, i64) = conn.query_row(
-        &format!(
-            "SELECT
-                COALESCE(SUM(CASE WHEN ti.direct_cost_paise IS NOT NULL THEN ((ti.qty_milli * ti.direct_cost_paise) + 500) / 1000 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN ti.direct_cost_paise IS NOT NULL THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN ti.direct_cost_paise IS NULL THEN 1 ELSE 0 END), 0)
-             FROM transaction_items ti
-             JOIN transactions t ON t.id = ti.transaction_id
-             WHERE {}",
-            line_clauses.join(" AND ")
-        ),
-        rusqlite::params_from_iter(binds.iter()),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-
-    let has_complete_cost_data = uncosted_lines_count == 0;
-    let gross_profit_paise = net_revenue_paise - recorded_direct_cost_paise;
-    let gross_margin_pct = if net_revenue_paise > 0 {
-        ((gross_profit_paise as f64) / (net_revenue_paise as f64)) * 100.0
-    } else {
-        0.0
-    };
-
     // Operating expenses (accrual: both paid and unpaid non-reversed expenses)
     let mut exp_clauses = vec!["is_reversed = 0".to_string()];
     let mut exp_binds: Vec<i64> = Vec::new();
@@ -575,6 +516,90 @@ pub fn get_profit_and_loss(
     )?;
     let payroll_expenses_paise = (att_earned_paise + monthly_or_extra_payroll + pay_adjustments).max(0);
 
+    Ok(ExpenseAccrual {
+        operating_expenses_paise,
+        payroll_expenses_paise,
+        expense_breakdown,
+    })
+}
+
+pub fn get_profit_and_loss(
+    conn: &Connection,
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+) -> AppResult<ProfitAndLossReport> {
+    let (sms, ems) = date_bounds(start_date, end_date)?;
+    let mut tx_clauses = vec![
+        "is_reversed = 0".to_string(),
+        "doc_kind != 'REVERSAL'".to_string(),
+    ];
+    let mut binds: Vec<i64> = Vec::new();
+    if let Some(s) = sms {
+        binds.push(s);
+        tx_clauses.push(format!("tx_date_epoch_ms >= ?{}", binds.len()));
+    }
+    if let Some(e) = ems {
+        binds.push(e);
+        tx_clauses.push(format!("tx_date_epoch_ms < ?{}", binds.len()));
+    }
+    let tx_where = tx_clauses.join(" AND ");
+
+    let (sales_revenue_paise, freight_recovered_paise, adjustments_income_paise): (i64, i64, i64) = conn.query_row(
+        &format!(
+            "SELECT
+                COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN subtotal_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN outward_freight_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN doc_kind = 'ADJ_RECEIVABLE' THEN amount_paise WHEN doc_kind = 'ADJ_PAYABLE' THEN -amount_paise ELSE 0 END), 0)
+             FROM transactions WHERE {tx_where}"
+        ),
+        rusqlite::params_from_iter(binds.iter()),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+
+    let net_revenue_paise = sales_revenue_paise + freight_recovered_paise;
+
+    // Recorded direct costs only from sales lines with explicit direct_cost_paise
+    let mut line_clauses = vec![
+        "t.is_reversed = 0".to_string(),
+        "t.doc_kind != 'REVERSAL'".to_string(),
+        "t.category = 'SALE'".to_string(),
+        "t.transaction_type = 'sent'".to_string(),
+    ];
+    if sms.is_some() {
+        line_clauses.push("t.tx_date_epoch_ms >= ?1".to_string());
+    }
+    if ems.is_some() {
+        line_clauses.push(format!("t.tx_date_epoch_ms < ?{}", binds.len()));
+    }
+    let (recorded_direct_cost_paise, costed_lines_count, uncosted_lines_count): (i64, i64, i64) = conn.query_row(
+        &format!(
+            "SELECT
+                COALESCE(SUM(CASE WHEN ti.direct_cost_paise IS NOT NULL THEN ((ti.qty_milli * ti.direct_cost_paise) + 500) / 1000 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN ti.direct_cost_paise IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN ti.direct_cost_paise IS NULL THEN 1 ELSE 0 END), 0)
+             FROM transaction_items ti
+             JOIN transactions t ON t.id = ti.transaction_id
+             WHERE {}",
+            line_clauses.join(" AND ")
+        ),
+        rusqlite::params_from_iter(binds.iter()),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+
+    let has_complete_cost_data = uncosted_lines_count == 0;
+    let gross_profit_paise = net_revenue_paise - recorded_direct_cost_paise;
+    let gross_margin_pct = if net_revenue_paise > 0 {
+        ((gross_profit_paise as f64) / (net_revenue_paise as f64)) * 100.0
+    } else {
+        0.0
+    };
+
+    let ExpenseAccrual {
+        operating_expenses_paise,
+        payroll_expenses_paise,
+        expense_breakdown,
+    } = get_expense_accrual(conn, start_date, end_date)?;
+
     let net_profit_paise = gross_profit_paise + adjustments_income_paise - operating_expenses_paise - payroll_expenses_paise;
     let profit_margin_pct = if net_revenue_paise > 0 {
         ((net_profit_paise as f64) / (net_revenue_paise as f64)) * 100.0
@@ -598,6 +623,88 @@ pub fn get_profit_and_loss(
         net_profit_paise,
         profit_margin_pct,
         expense_breakdown,
+    })
+}
+
+pub(super) struct CashDisbursements {
+    expense_payments_paise: i64,
+    payroll_payments_paise: i64,
+    payroll_advances_paise: i64,
+}
+
+impl CashDisbursements {
+    pub(super) fn total(&self) -> i64 {
+        self.expense_payments_paise + self.payroll_payments_paise + self.payroll_advances_paise
+    }
+}
+
+pub(super) fn get_cash_disbursements(
+    conn: &Connection,
+    start_ms: Option<i64>,
+    end_exclusive_ms: Option<i64>,
+) -> AppResult<CashDisbursements> {
+    // Only PAID expenses affect Cash Flow!
+    let mut exp_clauses = vec!["is_reversed = 0".to_string(), "is_paid = 1".to_string()];
+    let mut exp_binds: Vec<i64> = Vec::new();
+    if let Some(s) = start_ms {
+        exp_binds.push(s);
+        exp_clauses.push(format!("expense_date_epoch_ms >= ?{}", exp_binds.len()));
+    }
+    if let Some(e) = end_exclusive_ms {
+        exp_binds.push(e);
+        exp_clauses.push(format!("expense_date_epoch_ms < ?{}", exp_binds.len()));
+    }
+    let expense_payments_paise: i64 = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(amount_paise), 0) FROM expenses WHERE {}",
+            exp_clauses.join(" AND ")
+        ),
+        rusqlite::params_from_iter(exp_binds.iter()),
+        |r| r.get(0),
+    )?;
+
+    let mut lp_clauses = vec!["is_reversed = 0".to_string()];
+    let mut lp_binds: Vec<i64> = Vec::new();
+    if let Some(s) = start_ms {
+        lp_binds.push(s);
+        lp_clauses.push(format!("payment_date_epoch_ms >= ?{}", lp_binds.len()));
+    }
+    if let Some(e) = end_exclusive_ms {
+        lp_binds.push(e);
+        lp_clauses.push(format!("payment_date_epoch_ms < ?{}", lp_binds.len()));
+    }
+    let payroll_payments_paise: i64 = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(net_paid_paise), 0) FROM labour_payments WHERE {}",
+            lp_clauses.join(" AND ")
+        ),
+        rusqlite::params_from_iter(lp_binds.iter()),
+        |r| r.get(0),
+    )?;
+
+    let mut adv_clauses = vec!["is_reversed = 0".to_string()];
+    let mut adv_binds: Vec<i64> = Vec::new();
+    if let Some(s) = start_ms {
+        adv_binds.push(s);
+        adv_clauses.push(format!("entry_date_epoch_ms >= ?{}", adv_binds.len()));
+    }
+    if let Some(e) = end_exclusive_ms {
+        adv_binds.push(e);
+        adv_clauses.push(format!("entry_date_epoch_ms < ?{}", adv_binds.len()));
+    }
+    let payroll_advances_paise: i64 = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_advance_entries WHERE {}",
+            adv_clauses.join(" AND ")
+        ),
+        rusqlite::params_from_iter(adv_binds.iter()),
+        |r| r.get(0),
+    )?;
+
+    Ok(CashDisbursements {
+        expense_payments_paise,
+        payroll_payments_paise,
+        payroll_advances_paise,
     })
 }
 
@@ -640,63 +747,7 @@ pub fn get_cash_flow(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
 
-    // Only PAID expenses affect Cash Flow!
-    let mut exp_clauses = vec!["is_reversed = 0".to_string(), "is_paid = 1".to_string()];
-    let mut exp_binds: Vec<i64> = Vec::new();
-    if let Some(s) = sms {
-        exp_binds.push(s);
-        exp_clauses.push(format!("expense_date_epoch_ms >= ?{}", exp_binds.len()));
-    }
-    if let Some(e) = ems {
-        exp_binds.push(e);
-        exp_clauses.push(format!("expense_date_epoch_ms < ?{}", exp_binds.len()));
-    }
-    let expense_payments_paise: i64 = conn.query_row(
-        &format!(
-            "SELECT COALESCE(SUM(amount_paise), 0) FROM expenses WHERE {}",
-            exp_clauses.join(" AND ")
-        ),
-        rusqlite::params_from_iter(exp_binds.iter()),
-        |r| r.get(0),
-    )?;
-
-    let mut lp_clauses = vec!["is_reversed = 0".to_string()];
-    let mut lp_binds: Vec<i64> = Vec::new();
-    if let Some(s) = sms {
-        lp_binds.push(s);
-        lp_clauses.push(format!("payment_date_epoch_ms >= ?{}", lp_binds.len()));
-    }
-    if let Some(e) = ems {
-        lp_binds.push(e);
-        lp_clauses.push(format!("payment_date_epoch_ms < ?{}", lp_binds.len()));
-    }
-    let payroll_payments_paise: i64 = conn.query_row(
-        &format!(
-            "SELECT COALESCE(SUM(net_paid_paise), 0) FROM labour_payments WHERE {}",
-            lp_clauses.join(" AND ")
-        ),
-        rusqlite::params_from_iter(lp_binds.iter()),
-        |r| r.get(0),
-    )?;
-
-    let mut adv_clauses = vec!["is_reversed = 0".to_string()];
-    let mut adv_binds: Vec<i64> = Vec::new();
-    if let Some(s) = sms {
-        adv_binds.push(s);
-        adv_clauses.push(format!("entry_date_epoch_ms >= ?{}", adv_binds.len()));
-    }
-    if let Some(e) = ems {
-        adv_binds.push(e);
-        adv_clauses.push(format!("entry_date_epoch_ms < ?{}", adv_binds.len()));
-    }
-    let payroll_advances_paise: i64 = conn.query_row(
-        &format!(
-            "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_advance_entries WHERE {}",
-            adv_clauses.join(" AND ")
-        ),
-        rusqlite::params_from_iter(adv_binds.iter()),
-        |r| r.get(0),
-    )?;
+    let disbursements = get_cash_disbursements(conn, sms, ems)?;
 
     // Method breakdown for incoming receipts
     let mut pm_stmt = conn.prepare(&format!(
@@ -723,7 +774,7 @@ pub fn get_cash_flow(
 
     let total_cash_in_paise = customer_payments_received_paise + sale_inline_payments_received_paise;
     let total_cash_out_paise =
-        customer_payments_given_paise + received_goods_inline_paid_paise + expense_payments_paise + payroll_payments_paise + payroll_advances_paise;
+        customer_payments_given_paise + received_goods_inline_paid_paise + disbursements.total();
     let net_cash_flow_paise = total_cash_in_paise - total_cash_out_paise;
 
     Ok(CashFlowReport {
@@ -732,9 +783,9 @@ pub fn get_cash_flow(
         total_cash_in_paise,
         customer_payments_given_paise,
         received_goods_inline_paid_paise,
-        expense_payments_paise,
-        payroll_payments_paise,
-        payroll_advances_paise,
+        expense_payments_paise: disbursements.expense_payments_paise,
+        payroll_payments_paise: disbursements.payroll_payments_paise,
+        payroll_advances_paise: disbursements.payroll_advances_paise,
         total_cash_out_paise,
         net_cash_flow_paise,
         methods_breakdown,

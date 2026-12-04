@@ -72,6 +72,7 @@ struct MockCloudServerState {
     r2_fail_mode: Option<String>,    // "auth_expired", "network_500", "corrupt_size"
     drive_refresh_should_fail: bool,
     r2_require_sigv4: bool,
+    list_page_size: Option<usize>,
 }
 
 struct MockCloudServer {
@@ -290,7 +291,14 @@ fn handle_http_connection(
                     "createdTime": f.created_time,
                 }));
             }
-            let out = json!({ "files": list });
+            let offset = query.get("pageToken")
+                .and_then(|value| value.strip_prefix("page+"))
+                .and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+            let limit = if wants_folder { usize::MAX } else { st.list_page_size.unwrap_or(usize::MAX) };
+            let end = offset.saturating_add(limit).min(list.len());
+            let token = (end < list.len()).then(|| format!("page+{end}"));
+            let page: Vec<_> = list.into_iter().skip(offset).take(limit).collect();
+            let out = json!({ "files": page, "nextPageToken": token });
             write_http_response(
                 stream,
                 200,
@@ -481,18 +489,25 @@ fn handle_http_connection(
 
     if method == "GET" && key_part.is_empty() && query.get("list-type").map(String::as_str) == Some("2") {
         let prefix = query.get("prefix").cloned().unwrap_or_default();
+        let objects: Vec<_> = st.r2_objects.values().filter(|obj| obj.key.starts_with(&prefix)).collect();
+        let offset = query.get("continuation-token")
+            .and_then(|value| value.strip_prefix("page+"))
+            .and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+        let limit = st.list_page_size.unwrap_or(usize::MAX);
+        let end = offset.saturating_add(limit).min(objects.len());
         let mut contents_xml = String::new();
-        for obj in st.r2_objects.values() {
-            if obj.key.starts_with(&prefix) {
-                contents_xml.push_str(&format!(
-                    "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{}</LastModified></Contents>",
-                    obj.key,
-                    obj.bytes.len(),
-                    obj.last_modified
-                ));
-            }
+        for obj in objects.iter().skip(offset).take(limit) {
+            contents_xml.push_str(&format!(
+                "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{}</LastModified></Contents>",
+                obj.key, obj.bytes.len(), obj.last_modified
+            ));
         }
-        let xml = format!("<ListBucketResult>{contents_xml}</ListBucketResult>");
+        let next = if end < objects.len() {
+            format!("<IsTruncated>true</IsTruncated><NextContinuationToken>page+{end}</NextContinuationToken>")
+        } else {
+            "<IsTruncated>false</IsTruncated>".into()
+        };
+        let xml = format!("<ListBucketResult>{contents_xml}{next}</ListBucketResult>");
         write_http_response(stream, 200, "OK", &[("Content-Type", "application/xml".into())], xml.as_bytes());
         return;
     }
@@ -667,6 +682,7 @@ fn portable_encryption_rejects_wrong_password_and_tampered_ciphertext() {
 fn ten_consecutive_dual_cloud_backups_keep_strictly_two_per_provider_and_preserve_unrelated() {
     let mut initial = MockCloudServerState::default();
     initial.r2_require_sigv4 = true;
+    initial.list_page_size = Some(1);
     // Unrelated user file in Google Drive + unrelated object & another business's backup in R2
     initial.drive_files.insert(
         "unrelated_doc".into(),

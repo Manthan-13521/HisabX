@@ -56,6 +56,25 @@ pub fn get_labour_list(
     page: Option<i64>,
     limit: Option<i64>,
 ) -> AppResult<LabourListResponse> {
+    query_labour(conn, search, date_override, month_override, Some((page, limit)), None)
+}
+
+pub(crate) fn labour_for_export(
+    conn: &Connection,
+    month: Option<&str>,
+    worker_id: Option<&str>,
+) -> AppResult<LabourListResponse> {
+    query_labour(conn, None, None, month, None, worker_id)
+}
+
+fn query_labour(
+    conn: &Connection,
+    search: Option<&str>,
+    date_override: Option<&str>,
+    month_override: Option<&str>,
+    pagination: Option<(Option<i64>, Option<i64>)>,
+    worker_id: Option<&str>,
+) -> AppResult<LabourListResponse> {
     let today_str = match date_override.map(str::trim).filter(|s| !s.is_empty()) {
         Some(d) => {
             parse_date_key(d)?;
@@ -69,9 +88,13 @@ pub fn get_labour_list(
     };
     let month_like = format!("{month_key}-%");
 
-    let page = page.unwrap_or(1).max(1);
-    let limit = limit.unwrap_or(50).clamp(1, 200);
-    let offset = crate::services::calc_page_offset(page, limit)?;
+    let (page, limit, offset) = if let Some((page, limit)) = pagination {
+        let page = page.unwrap_or(1).max(1);
+        let limit = limit.unwrap_or(50).clamp(1, 200);
+        (page, limit, crate::services::calc_page_offset(page, limit)?)
+    } else {
+        (1, -1, 0)
+    };
 
     let mut clauses = vec!["is_active = 1".to_string()];
     let mut bind_vals: Vec<SqlValue> = Vec::new();
@@ -82,6 +105,10 @@ pub fn get_labour_list(
         clauses.push(format!("(name_lower LIKE ?{p1} OR LOWER(role) LIKE ?{p2} OR phone LIKE ?{p1})"));
         bind_vals.push(SqlValue::Text(pat.clone()));
         bind_vals.push(SqlValue::Text(pat));
+    }
+    if let Some(id) = worker_id {
+        clauses.push(format!("id = ?{}", bind_vals.len() + 1));
+        bind_vals.push(SqlValue::Text(id.to_owned()));
     }
     let where_sql = format!("WHERE {}", clauses.join(" AND "));
 
@@ -329,7 +356,7 @@ pub fn get_labour_list(
         });
     }
 
-    let total_pages = if total == 0 { 1 } else { (total + limit - 1) / limit };
+    let total_pages = if pagination.is_none() || total == 0 { 1 } else { (total + limit - 1) / limit };
     Ok(LabourListResponse {
         staff,
         summary,

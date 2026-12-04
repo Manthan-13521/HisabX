@@ -1271,23 +1271,21 @@ pub fn is_fresh_or_damaged_for_login_recovery(state: &AppState) -> bool {
     }
     state
         .with_conn(|conn| {
-            let counts: i64 = conn.query_row(
-                "SELECT
-                    (SELECT COUNT(*) FROM customers) +
-                    (SELECT COUNT(*) FROM transactions) +
-                    (SELECT COUNT(*) FROM expenses) +
-                    (SELECT COUNT(*) FROM invoices)",
+            let can_recover = conn.query_row(
+                "SELECT must_change_password = 1
+                    AND NOT EXISTS (SELECT 1 FROM customers)
+                    AND NOT EXISTS (SELECT 1 FROM transactions)
+                    AND NOT EXISTS (SELECT 1 FROM expenses)
+                    AND NOT EXISTS (SELECT 1 FROM invoices)
+                    AND NOT EXISTS (SELECT 1 FROM labour_staff)
+                    AND NOT EXISTS (SELECT 1 FROM product_catalog)
+                    AND NOT EXISTS (SELECT 1 FROM attachments WHERE status = 'COMMITTED')
+                    AND NOT EXISTS (SELECT 1 FROM journal_entries)
+                 FROM auth_account WHERE username = 'business'",
                 [],
                 |r| r.get(0),
             )?;
-            let must_change: i64 = conn
-                .query_row(
-                    "SELECT must_change_password FROM auth_account WHERE username = 'business'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(1);
-            Ok(counts == 0 && must_change == 1)
+            Ok(can_recover)
         })
         .unwrap_or(false)
 }

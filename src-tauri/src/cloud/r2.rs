@@ -17,7 +17,7 @@ use quick_xml::Reader;
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -54,6 +54,7 @@ impl R2Config {
         };
         let parsed = Url::parse(&base)
             .map_err(|e| AppError::Validation(format!("Invalid Cloudflare R2 endpoint URL: {e}")))?;
+        crate::cloud::ensure_isolated_cloud_url_allowed(parsed.as_str(), "Cloudflare R2")?;
         Ok(parsed)
     }
 
@@ -288,85 +289,138 @@ struct ParsedObjectEntry {
     last_modified: String,
 }
 
-fn parse_list_objects_xml(xml: &str) -> AppResult<Vec<ParsedObjectEntry>> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-    let mut out = Vec::new();
-    let mut cur: Option<ParsedObjectEntry> = None;
-    let mut cur_tag = String::new();
+fn r2_xml_error(error: impl std::fmt::Display) -> AppError {
+    AppError::Storage(format!("Invalid XML response from Cloudflare R2: {error}"))
+}
 
+fn read_r2_scalar(reader: &mut Reader<&[u8]>, element: &str) -> AppResult<String> {
+    let mut value = String::new();
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if name == "Contents" {
-                    cur = Some(ParsedObjectEntry::default());
+        match reader.read_event().map_err(r2_xml_error)? {
+            Event::Text(text) => value.push_str(text.as_ref()),
+            Event::CData(text) => value.push_str(text.as_ref()),
+            Event::GeneralRef(reference) => {
+                if let Some(character) = reference.resolve_char_ref().map_err(r2_xml_error)? {
+                    value.push(character);
                 } else {
-                    cur_tag = name;
+                    let text = quick_xml::escape::resolve_xml_entity(reference.as_ref())
+                        .ok_or_else(|| r2_xml_error("unsupported entity reference"))?;
+                    value.push_str(text);
                 }
             }
-            Ok(Event::Text(e)) => {
-                if let Some(ref mut item) = cur {
-                    let txt = e
-                        .unescape()
-                        .map_err(|err| AppError::Storage(format!("XML parse error: {err}")))?
-                        .to_string();
-                    match cur_tag.as_str() {
-                        "Key" => item.key = txt,
-                        "Size" => item.size = txt.parse::<u64>().unwrap_or(0),
-                        "LastModified" => item.last_modified = txt,
+            Event::Comment(_) => {}
+            Event::End(end) if end.name().as_ref() == element => return Ok(value),
+            _ => return Err(r2_xml_error(format!("expected text in {element}"))),
+        }
+    }
+}
+
+fn parse_list_objects_xml(xml: &str) -> AppResult<(Vec<ParsedObjectEntry>, Option<String>)> {
+    let mut reader = Reader::from_str(xml);
+    let mut out = Vec::new();
+    let mut current: Option<ParsedObjectEntry> = None;
+    let mut truncated = false;
+    let mut next = None;
+    loop {
+        match reader.read_event().map_err(r2_xml_error)? {
+            Event::Start(start) => {
+                let name = start.name();
+                let name = name.as_ref();
+                if let Some(item) = current.as_mut() {
+                    match name {
+                        "Key" => item.key = read_r2_scalar(&mut reader, "Key")?,
+                        "Size" => {
+                            let size = read_r2_scalar(&mut reader, "Size")?;
+                            item.size = size.trim().parse().map_err(r2_xml_error)?;
+                        }
+                        "LastModified" => {
+                            item.last_modified = read_r2_scalar(&mut reader, "LastModified")?.trim().into();
+                        }
+                        _ => {
+                            reader.read_to_end(start.name()).map_err(r2_xml_error)?;
+                        }
+                    }
+                } else {
+                    match name {
+                        "Contents" => current = Some(ParsedObjectEntry::default()),
+                        "IsTruncated" => {
+                            truncated = read_r2_scalar(&mut reader, "IsTruncated")?
+                                .trim().parse().map_err(r2_xml_error)?;
+                        }
+                        "NextContinuationToken" => next = Some(read_r2_scalar(&mut reader, "NextContinuationToken")?),
                         _ => {}
                     }
                 }
             }
-            Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if name == "Contents" {
-                    if let Some(item) = cur.take() {
-                        if !item.key.is_empty() {
-                            out.push(item);
-                        }
-                    }
+            Event::End(end) if end.name().as_ref() == "Contents" => {
+                if let Some(item) = current.take().filter(|item| !item.key.is_empty()) {
+                    out.push(item);
                 }
-                cur_tag.clear();
             }
-            Ok(Event::Eof) => break,
-            Err(e) => {
-                return Err(AppError::Storage(format!(
-                    "Invalid XML response from Cloudflare R2: {e}"
-                )));
+            Event::End(end) if end.name().as_ref() == "ListBucketResult" => {
+                let token = if truncated {
+                    Some(next.filter(|token| !token.trim().is_empty())
+                        .ok_or_else(|| r2_xml_error("missing continuation token"))?)
+                } else {
+                    None
+                };
+                return Ok((out, token));
             }
+            Event::Eof => return Err(r2_xml_error("incomplete object listing")),
             _ => {}
         }
-        buf.clear();
     }
-    Ok(out)
 }
 
 fn parse_upload_id_xml(xml: &str) -> AppResult<String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-    let mut in_upload_id = false;
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                in_upload_id = e.name().as_ref() == b"UploadId";
+        match reader.read_event().map_err(r2_xml_error)? {
+            Event::Start(start) if start.name().as_ref() == "UploadId" => {
+                let value = read_r2_scalar(&mut reader, "UploadId")?;
+                if !value.trim().is_empty() {
+                    return Ok(value);
+                }
+                break;
             }
-            Ok(Event::Text(e)) if in_upload_id => {
-                return Ok(e.unescape().unwrap_or_default().to_string());
-            }
-            Ok(Event::End(_)) => in_upload_id = false,
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(AppError::Storage(format!("XML parse error: {e}"))),
+            Event::Eof => break,
             _ => {}
         }
-        buf.clear();
     }
     Err(AppError::Storage(
         "R2 CreateMultipartUpload omitted UploadId".into(),
     ))
+}
+
+#[cfg(test)]
+mod xml_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_r2_object_keys_and_upload_ids_without_losing_text() {
+        let (objects, next) = parse_list_objects_xml(
+            "<ListBucketResult><Contents><Key>a &amp; b&#x2F;c</Key><Size>42</Size>\
+             <LastModified>2026-12-04T00:00:00Z</LastModified><Owner><ID>ignored</ID></Owner>\
+             </Contents><Contents><Key>next</Key><Size>0</Size></Contents></ListBucketResult>",
+        ).unwrap();
+        assert_eq!(next, None);
+        assert_eq!(objects.len(), 2);
+        assert_eq!(objects[0].key, "a & b/c");
+        assert_eq!(objects[0].size, 42);
+        assert_eq!(objects[0].last_modified, "2026-12-04T00:00:00Z");
+        assert_eq!(objects[1].key, "next");
+
+        let upload = "<InitiateMultipartUploadResult><UploadId>ab&#43;c&amp;d=</UploadId></InitiateMultipartUploadResult>";
+        assert_eq!(parse_upload_id_xml(upload).unwrap(), "ab+c&d=");
+    }
+
+    #[test]
+    fn rejects_invalid_r2_scalar_fields() {
+        assert!(parse_upload_id_xml("<UploadId>incomplete").is_err());
+        assert!(parse_upload_id_xml("<UploadId> </UploadId>").is_err());
+        assert!(parse_list_objects_xml("<ListBucketResult><Contents><Key>a</Key><Size>unknown</Size></Contents></ListBucketResult>").is_err());
+        assert!(parse_list_objects_xml("<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>").is_err());
+    }
 }
 
 fn head_r2_object_metadata(
@@ -590,20 +644,30 @@ pub fn list_managed_backups(
     query.insert("max-keys".into(), "100".into());
     query.insert("prefix".into(), prefix);
 
-    let resp = signed_r2_request(&client, cfg, "GET", &path, &query, &BTreeMap::new(), &[])?
-        .send()
-        .map_err(|e| AppError::Storage(format!("R2 ListObjectsV2 failed: {e}")))?;
-    if !resp.status().is_success() {
-        let s = resp.status();
-        let b = resp.text().unwrap_or_default();
-        return Err(map_r2_error(s, &b));
+    let mut entries = Vec::new();
+    let mut seen_tokens = HashSet::new();
+    loop {
+        let resp = signed_r2_request(&client, cfg, "GET", &path, &query, &BTreeMap::new(), &[])?
+            .send()
+            .map_err(|e| AppError::Storage(format!("R2 ListObjectsV2 failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            return Err(map_r2_error(status, &resp.text().unwrap_or_default()));
+        }
+        let xml = resp.text().map_err(r2_xml_error)?;
+        let (page, next) = parse_list_objects_xml(&xml)?;
+        entries.extend(page);
+        let Some(next) = next else { break };
+        if !seen_tokens.insert(next.clone()) {
+            return Err(r2_xml_error("repeated continuation token"));
+        }
+        query.insert("continuation-token".into(), next);
     }
-    let xml = resp.text().unwrap_or_default();
-    let entries = parse_list_objects_xml(&xml)?;
 
     let mut out = Vec::new();
+    let mut seen_keys = HashSet::new();
     for entry in entries {
-        if !entry.key.ends_with(".hisab.enc") || entry.size == 0 {
+        if !entry.key.ends_with(".hisab.enc") || entry.size == 0 || !seen_keys.insert(entry.key.clone()) {
             continue;
         }
         let Some((len, meta)) = head_r2_object_metadata(&client, cfg, &entry.key)? else {
@@ -676,26 +740,56 @@ pub fn download_verified_backup(
     if let Some(parent) = dest_enc_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut out = File::create(dest_enc_path)?;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = resp
-            .read(&mut buf)
-            .map_err(|e| AppError::Storage(format!("R2 download interrupted: {e}")))?;
-        if n == 0 {
-            break;
+    if let Some(expected_len) = resp.content_length() {
+        if backup.ciphertext_size_bytes > 0 && expected_len != backup.ciphertext_size_bytes {
+            return Err(AppError::Validation(format!(
+                "Cloudflare R2 backup size mismatch: expected {} bytes, server advertised {} bytes",
+                backup.ciphertext_size_bytes, expected_len
+            )));
         }
-        out.write_all(&buf[..n])?;
     }
-    out.sync_all()?;
+    let part_path = dest_enc_path.with_extension("part");
+    let dl_res: AppResult<()> = (|| {
+        let mut out = File::create(&part_path)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut downloaded_bytes: u64 = 0;
+        loop {
+            let n = resp
+                .read(&mut buf)
+                .map_err(|e| AppError::Storage(format!("R2 download interrupted: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            downloaded_bytes = downloaded_bytes.saturating_add(n as u64);
+        }
+        out.sync_all()?;
 
-    let got_sha = crate::storage::sha256_file(dest_enc_path)?;
-    if !backup.ciphertext_sha256.is_empty() && !got_sha.eq_ignore_ascii_case(&backup.ciphertext_sha256) {
-        return Err(AppError::Validation(
-            "Downloaded Cloudflare R2 backup failed SHA-256 verification".into(),
-        ));
+        if backup.ciphertext_size_bytes > 0 && downloaded_bytes != backup.ciphertext_size_bytes {
+            return Err(AppError::Storage(format!(
+                "Cloudflare R2 download truncated: expected {} bytes, got {} bytes",
+                backup.ciphertext_size_bytes, downloaded_bytes
+            )));
+        }
+
+        let got_sha = crate::storage::sha256_file(&part_path)?;
+        if !backup.ciphertext_sha256.is_empty()
+            && !got_sha.eq_ignore_ascii_case(&backup.ciphertext_sha256)
+        {
+            return Err(AppError::Validation(
+                "Downloaded Cloudflare R2 backup failed SHA-256 verification".into(),
+            ));
+        }
+        if dest_enc_path.exists() {
+            let _ = fs::remove_file(dest_enc_path);
+        }
+        fs::rename(&part_path, dest_enc_path)?;
+        Ok(())
+    })();
+    if dl_res.is_err() {
+        let _ = fs::remove_file(&part_path);
     }
-    Ok(())
+    dl_res
 }
 
 /// Permanently deletes an eligible Hisab-managed backup object from Cloudflare R2,

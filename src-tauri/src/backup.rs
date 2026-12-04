@@ -138,6 +138,7 @@ pub fn create_backup(
                 let backup = rusqlite::backup::Backup::new(conn, &mut dst_conn)?;
                 backup.run_to_completion(200, std::time::Duration::from_millis(2), None)?;
             }
+            dst_conn.execute("DELETE FROM auth_sessions", [])?;
             verify_db_integrity(&dst_conn)?;
             committed_backup_attachments(&dst_conn)?
         };
@@ -668,6 +669,39 @@ pub fn enforce_managed_retention(paths: &DbPaths) -> AppResult<(usize, usize)> {
     Ok((backups_removed, pre_restores_removed))
 }
 
+/// Safely removes orphaned `.staging_*` backup folders left inside Hisab's managed
+/// `backups_dir` after a crash or forced termination. Must only be called when
+/// no active backup or restore process holds the dataset.
+pub fn cleanup_orphaned_staging_dirs(paths: &DbPaths) -> AppResult<usize> {
+    if has_active_restore_work(paths)? {
+        return Ok(0);
+    }
+    let Some(canonical_root) = validate_managed_backups_root(paths)? else {
+        return Ok(0);
+    };
+
+    let mut removed = 0;
+    for entry in fs::read_dir(&paths.backups_dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(".staging_") {
+            continue;
+        }
+        if safe_remove_managed_dir(&canonical_root, &p, ".staging_") {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 const PENDING: &str = ".hisab-restore-pending";
 const INSTALL: &str = ".hisab-restore-install";
 const MANIFEST_LIMIT: u64 = 5 * 1024 * 1024;
@@ -897,6 +931,8 @@ pub fn validate_and_restore_backup(paths: &DbPaths, folder: &Path) -> AppResult<
             if version != crate::db::SCHEMA_VERSION {
                 return Err(AppError::Validation("Backup schema is newer than this Hisab release".into()));
             }
+            // Restoring a snapshot must require a fresh sign-in, including for legacy backups.
+            conn.execute("DELETE FROM auth_sessions", [])?;
         }
         File::options().write(true).open(&db)?.sync_all()?;
         manifest.db_size_bytes = regular_file(&db)?.len();

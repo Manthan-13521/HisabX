@@ -20,6 +20,31 @@ use sha2::{Digest, Sha256};
 
 pub const CLOUD_RETENTION_KEEP_COUNT: usize = 2;
 
+pub(crate) fn ensure_isolated_cloud_url_allowed(
+    url_str: &str,
+    provider_label: &str,
+) -> AppResult<()> {
+    if !crate::state::is_fail_closed_isolation_enabled()
+        || crate::state::env_truthy("HISAB_ALLOW_LIVE_CLOUD")
+    {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(url_str).map_err(|e| {
+        AppError::Validation(format!("Invalid {provider_label} endpoint URL: {e}"))
+    })?;
+    let host = parsed.host_str().unwrap_or_default();
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]";
+    if !is_loopback {
+        return Err(AppError::PreconditionFailed(format!(
+            "Fail-closed isolation blocked outbound {provider_label} endpoint ({url_str}); set HISAB_ALLOW_LIVE_CLOUD=1 or a loopback mock endpoint"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CloudProviderKind {

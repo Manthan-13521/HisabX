@@ -11,7 +11,7 @@
 use crate::error::{AppError, AppResult};
 use crate::storage::sha256_file;
 use aes_gcm::{
-    aead::{Aead, KeyInit, Payload},
+    aead::{AeadInPlace, KeyInit},
     Aes256Gcm, Nonce,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -151,7 +151,7 @@ pub fn encrypt_backup_folder_to_file(
     }
     let manifest_sha256 = sha256_file(&manifest_path)?;
 
-    let tar_gz_bytes = {
+    let mut buffer = {
         let gz = GzEncoder::new(Vec::new(), Compression::default());
         let mut tar_builder = tar::Builder::new(gz);
         tar_builder.follow_symlinks(false);
@@ -160,14 +160,14 @@ pub fn encrypt_backup_folder_to_file(
         gz_finished.finish()?
     };
 
-    if tar_gz_bytes.len() > MAX_ARCHIVE_PLAINTEXT_BYTES {
+    if buffer.len() > MAX_ARCHIVE_PLAINTEXT_BYTES {
         return Err(AppError::Validation(
             "Compressed backup exceeds 1 GiB cloud archive limit".into(),
         ));
     }
 
-    let plaintext_sha256 = sha256_bytes(&tar_gz_bytes);
-    let plaintext_size_bytes = tar_gz_bytes.len() as u64;
+    let plaintext_sha256 = sha256_bytes(&buffer);
+    let plaintext_size_bytes = buffer.len() as u64;
 
     let mut salt = [0u8; 16];
     let mut nonce_bytes = [0u8; 12];
@@ -206,16 +206,9 @@ pub fn encrypt_backup_folder_to_file(
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| AppError::Internal(format!("Cipher init failed: {e}")))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let ciphertext_res = cipher.encrypt(
-        nonce,
-        Payload {
-            msg: &tar_gz_bytes,
-            aad: &header_json,
-        },
-    );
+    let enc_res = cipher.encrypt_in_place(nonce, &header_json, &mut buffer);
     key.zeroize();
-    let ciphertext = ciphertext_res
-        .map_err(|e| AppError::Internal(format!("Encryption failed: {e}")))?;
+    enc_res.map_err(|e| AppError::Internal(format!("Encryption failed: {e}")))?;
 
     if let Some(parent) = out_enc_path.parent() {
         fs::create_dir_all(parent)?;
@@ -228,9 +221,10 @@ pub fn encrypt_backup_folder_to_file(
             .map_err(|_| AppError::Internal("Header too large".into()))?;
         f.write_all(&header_len.to_le_bytes())?;
         f.write_all(&header_json)?;
-        f.write_all(&ciphertext)?;
+        f.write_all(&buffer)?;
         f.sync_all()?;
     }
+    drop(buffer);
     fs::rename(&tmp_path, out_enc_path)?;
 
     let ciphertext_size_bytes = fs::metadata(out_enc_path)?.len();
@@ -245,20 +239,33 @@ pub fn encrypt_backup_folder_to_file(
 
 /// Reads the unencrypted metadata header cleanly without decrypting (for verifying ownership/header).
 pub fn read_encrypted_archive_header(enc_path: &Path) -> AppResult<(EncryptedArchiveHeader, Vec<u8>, Vec<u8>)> {
-    let bytes = fs::read(enc_path)?;
-    if bytes.len() < 12 || &bytes[..8] != MAGIC {
+    const TAG_BYTES: usize = 16;
+    let max_ciphertext = MAX_ARCHIVE_PLAINTEXT_BYTES + TAG_BYTES;
+    let mut input = File::open(enc_path)?;
+    let file_len = input.metadata()?.len();
+    if file_len > (12 + MAX_HEADER_BYTES + max_ciphertext) as u64 {
+        return Err(AppError::Validation("Encrypted backup exceeds the 1 GiB archive limit".into()));
+    }
+    let mut prefix = [0; 12];
+    if file_len < 12 {
         return Err(AppError::Validation(
             "Selected file is not a valid Hisab encrypted cloud backup".into(),
         ));
     }
-    let header_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    if header_len == 0 || header_len > MAX_HEADER_BYTES || bytes.len() < 12 + header_len + 16 {
+    input.read_exact(&mut prefix)?;
+    if &prefix[..8] != MAGIC {
+        return Err(AppError::Validation(
+            "Selected file is not a valid Hisab encrypted cloud backup".into(),
+        ));
+    }
+    let header_len = u32::from_le_bytes(prefix[8..12].try_into().unwrap()) as usize;
+    if header_len == 0 || header_len > MAX_HEADER_BYTES || file_len < (12 + header_len + TAG_BYTES) as u64 {
         return Err(AppError::Validation(
             "Corrupted encrypted backup header or truncated ciphertext".into(),
         ));
     }
-    let header_bytes = bytes[12..12 + header_len].to_vec();
-    let ciphertext = bytes[12 + header_len..].to_vec();
+    let mut header_bytes = vec![0; header_len];
+    input.read_exact(&mut header_bytes)?;
     let header: EncryptedArchiveHeader = serde_json::from_slice(&header_bytes)
         .map_err(|e| AppError::Validation(format!("Invalid encrypted backup header JSON: {e}")))?;
     if header.format_version != 1 || header.app_id != "hisab" {
@@ -271,6 +278,19 @@ pub fn read_encrypted_archive_header(enc_path: &Path) -> AppResult<(EncryptedArc
             "Unsupported cryptographic parameters in encrypted backup".into(),
         ));
     }
+    let remaining = file_len - (12 + header_len) as u64;
+    if remaining > max_ciphertext as u64 ||
+        header.plaintext_size_bytes.checked_add(TAG_BYTES as u64) != Some(remaining)
+    {
+        return Err(AppError::Validation(
+            "Encrypted backup payload length is invalid or exceeds the archive limit".into(),
+        ));
+    }
+    let mut ciphertext = Vec::new();
+    input.take(remaining + 1).read_to_end(&mut ciphertext)?;
+    if ciphertext.len() as u64 != remaining {
+        return Err(AppError::Validation("Encrypted backup changed while reading".into()));
+    }
     Ok((header, header_bytes, ciphertext))
 }
 
@@ -281,7 +301,7 @@ pub fn decrypt_backup_file_to_folder(
     recovery_password: &str,
     dest_backup_dir: &Path,
 ) -> AppResult<EncryptedArchiveHeader> {
-    let (header, header_bytes, ciphertext) = read_encrypted_archive_header(enc_path)?;
+    let (header, header_bytes, mut buffer) = read_encrypted_archive_header(enc_path)?;
     let salt = B64
         .decode(&header.salt_b64)
         .map_err(|_| AppError::Validation("Corrupted salt in encrypted backup".into()))?;
@@ -303,22 +323,16 @@ pub fn decrypt_backup_file_to_folder(
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| AppError::Internal(format!("Cipher init failed: {e}")))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let plaintext_res = cipher.decrypt(
-        nonce,
-        Payload {
-            msg: &ciphertext,
-            aad: &header_bytes,
-        },
-    );
+    let dec_res = cipher.decrypt_in_place(nonce, &header_bytes, &mut buffer);
     key.zeroize();
-    let tar_gz_bytes = plaintext_res.map_err(|_| {
+    dec_res.map_err(|_| {
         AppError::Validation(
             "Decryption failed — incorrect recovery password or corrupted backup file".into(),
         )
     })?;
 
-    if tar_gz_bytes.len() as u64 != header.plaintext_size_bytes
-        || sha256_bytes(&tar_gz_bytes) != header.plaintext_sha256
+    if buffer.len() as u64 != header.plaintext_size_bytes
+        || sha256_bytes(&buffer) != header.plaintext_sha256
     {
         return Err(AppError::Validation(
             "Decrypted backup integrity checksum mismatch".into(),
@@ -330,49 +344,57 @@ pub fn decrypt_backup_file_to_folder(
     }
     fs::create_dir_all(dest_backup_dir)?;
 
-    let gz = GzDecoder::new(&tar_gz_bytes[..]);
-    let mut archive = tar::Archive::new(gz);
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
-            return Err(AppError::Validation(
-                "Symlinks are rejected inside encrypted backup archives".into(),
-            ));
-        }
-        let rel = entry.path()?.into_owned();
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-        {
-            return Err(AppError::Validation(format!(
-                "Unsafe path inside cloud backup archive: {}",
-                rel.display()
-            )));
-        }
-        let target_path = dest_backup_dir.join(&rel);
-        if entry_type.is_dir() {
-            fs::create_dir_all(&target_path)?;
-        } else if entry_type.is_file() {
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent)?;
+    let unpack_res: AppResult<()> = (|| {
+        let gz = GzDecoder::new(&buffer[..]);
+        let mut archive = tar::Archive::new(gz);
+        for entry_res in archive.entries()? {
+            let mut entry = entry_res?;
+            let entry_type = entry.header().entry_type();
+            if entry_type.is_symlink() || entry_type.is_hard_link() {
+                return Err(AppError::Validation(
+                    "Symlinks are rejected inside encrypted backup archives".into(),
+                ));
             }
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf)?;
-            let mut out = File::create(&target_path)?;
-            out.write_all(&buf)?;
-            out.sync_all()?;
+            let rel = entry.path()?.into_owned();
+            if rel.is_absolute()
+                || rel.components().any(|c| {
+                    matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))
+                })
+            {
+                return Err(AppError::Validation(format!(
+                    "Unsafe path inside cloud backup archive: {}",
+                    rel.display()
+                )));
+            }
+            let target_path = dest_backup_dir.join(&rel);
+            if entry_type.is_dir() {
+                fs::create_dir_all(&target_path)?;
+            } else if entry_type.is_file() {
+                if let Some(parent) = target_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out = File::create(&target_path)?;
+                std::io::copy(&mut entry, &mut out)?;
+                out.sync_all()?;
+            }
         }
+        Ok(())
+    })();
+    drop(buffer);
+    if let Err(err) = unpack_res {
+        let _ = fs::remove_dir_all(dest_backup_dir);
+        return Err(err);
     }
 
     let extracted_manifest = dest_backup_dir.join("manifest.json");
     if !extracted_manifest.is_file() || !dest_backup_dir.join("hisab.db").is_file() {
+        let _ = fs::remove_dir_all(dest_backup_dir);
         return Err(AppError::Validation(
             "Extracted cloud backup is missing manifest.json or hisab.db".into(),
         ));
     }
     if sha256_file(&extracted_manifest)? != header.manifest_sha256 {
+        let _ = fs::remove_dir_all(dest_backup_dir);
         return Err(AppError::Validation(
             "Extracted manifest checksum mismatch".into(),
         ));

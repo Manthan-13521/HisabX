@@ -18,7 +18,7 @@ use reqwest::blocking::Client;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -55,6 +55,13 @@ impl GoogleDriveEndpoints {
             }
         }
     }
+
+    pub fn resolve_checked(override_base: &str) -> AppResult<Self> {
+        let ep = Self::resolve(override_base);
+        crate::cloud::ensure_isolated_cloud_url_allowed(&ep.api_base, "Google Drive API")?;
+        crate::cloud::ensure_isolated_cloud_url_allowed(&ep.token_url, "Google Drive OAuth")?;
+        Ok(ep)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -90,8 +97,13 @@ struct DriveFileItem {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DriveFileListResp {
+    #[serde(default)]
     files: Vec<DriveFileItem>,
+    next_page_token: Option<String>,
+    #[serde(default)]
+    incomplete_search: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,7 +203,7 @@ pub fn run_oauth_pkce_flow(
     let state_token = URL_SAFE_NO_PAD.encode(state_raw);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
 
-    let endpoints = GoogleDriveEndpoints::resolve(endpoint_override);
+    let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let mut auth_url = Url::parse(&endpoints.auth_url)
         .map_err(|e| AppError::Validation(format!("Invalid Google auth URL: {e}")))?;
     auth_url
@@ -340,7 +352,7 @@ pub fn ensure_valid_access_token(
         ));
     }
 
-    let endpoints = GoogleDriveEndpoints::resolve(endpoint_override);
+    let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client_secret = secrets.get_secret(SECRET_GOOGLE_CLIENT_SECRET)?;
     let mut form = vec![
         ("client_id", client_id.trim().to_string()),
@@ -411,7 +423,7 @@ pub fn get_quota_and_user(
     endpoint_override: &str,
 ) -> AppResult<GoogleQuotaInfo> {
     let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
-    let endpoints = GoogleDriveEndpoints::resolve(endpoint_override);
+    let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = http_client()?;
     let url = format!(
         "{}/drive/v3/about?fields=user(emailAddress,displayName),storageQuota(limit,usage)",
@@ -466,7 +478,7 @@ pub fn ensure_hisab_folder(
     existing_folder_id: Option<&str>,
 ) -> AppResult<String> {
     let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
-    let endpoints = GoogleDriveEndpoints::resolve(endpoint_override);
+    let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = http_client()?;
 
     if let Some(fid) = existing_folder_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -575,7 +587,7 @@ pub fn upload_and_verify_backup(
     dataset_fingerprint: &str,
 ) -> AppResult<CloudRemoteBackup> {
     let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
-    let endpoints = GoogleDriveEndpoints::resolve(endpoint_override);
+    let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = http_client()?;
     let payload_bytes = fs::read(enc_file_path)?;
     let expected_size = payload_bytes.len() as u64;
@@ -725,8 +737,8 @@ pub fn list_managed_backups(
     folder_id: Option<&str>,
     business_id_filter: Option<&str>,
 ) -> AppResult<Vec<CloudRemoteBackup>> {
-    let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
-    let endpoints = GoogleDriveEndpoints::resolve(endpoint_override);
+    let mut token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
+    let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = http_client()?;
 
     let mut q = String::from("appProperties has { key='hisabAppId' and value='hisab' } and trashed = false");
@@ -738,34 +750,47 @@ pub fn list_managed_backups(
         .map_err(|e| AppError::Internal(e.to_string()))?;
     url.query_pairs_mut()
         .append_pair("q", &q)
-        .append_pair("fields", "files(id,name,size,sha256Checksum,trashed,appProperties,createdTime)")
+        .append_pair("fields", "nextPageToken,incompleteSearch,files(id,name,size,sha256Checksum,trashed,appProperties,createdTime)")
         .append_pair("pageSize", "100");
 
-    let mut resp = client
-        .get(url.clone())
-        .bearer_auth(&token)
-        .send()
-        .map_err(|e| AppError::Storage(format!("Drive list backups failed: {e}")))?;
-    if resp.status() == StatusCode::UNAUTHORIZED {
-        let refreshed = ensure_valid_access_token(secrets, client_id, endpoint_override, true)?;
-        resp = client
-            .get(url)
-            .bearer_auth(&refreshed)
-            .send()
-            .map_err(|e| AppError::Storage(format!("Drive list backups failed: {e}")))?;
-    }
-    if !resp.status().is_success() {
-        let s = resp.status();
-        let b = resp.text().unwrap_or_default();
-        return Err(map_drive_http_error(s, &b));
-    }
+    let mut items = Vec::new();
+    let mut next_token: Option<String> = None;
+    let mut seen_tokens = HashSet::new();
+    loop {
+        let mut page_url = url.clone();
+        if let Some(page_token) = &next_token {
+            page_url.query_pairs_mut().append_pair("pageToken", page_token);
+        }
+        let fetch = |token: &str| {
+            client.get(page_url.clone()).bearer_auth(token).send()
+                .map_err(|err| AppError::Storage(format!("Drive list backups failed: {err}")))
+        };
+        let mut resp = fetch(&token)?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            token = ensure_valid_access_token(secrets, client_id, endpoint_override, true)?;
+            resp = fetch(&token)?;
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            return Err(map_drive_http_error(status, &resp.text().unwrap_or_default()));
+        }
 
-    let parsed: DriveFileListResp = resp
-        .json()
-        .map_err(|e| AppError::Storage(format!("Invalid Drive file list JSON: {e}")))?;
+        let page: DriveFileListResp = resp.json()
+            .map_err(|err| AppError::Storage(format!("Invalid Drive file list JSON: {err}")))?;
+        if page.incomplete_search {
+            return Err(AppError::Storage("Drive returned an incomplete backup listing".into()));
+        }
+        items.extend(page.files);
+        let Some(next) = page.next_page_token.filter(|token| !token.is_empty()) else { break };
+        if !seen_tokens.insert(next.clone()) {
+            return Err(AppError::Storage("Drive returned a repeated backup page token".into()));
+        }
+        next_token = Some(next);
+    }
 
     let mut out = Vec::new();
-    for item in parsed.files {
+    let mut seen_ids = HashSet::new();
+    for item in items {
         if item.trashed.unwrap_or(false) {
             continue;
         }
@@ -799,7 +824,7 @@ pub fn list_managed_backups(
             .as_deref()
             .map(|r| r.eq_ignore_ascii_case(&sha))
             .unwrap_or(true);
-        if size == 0 || !sha_matches {
+        if size == 0 || !sha_matches || !seen_ids.insert(item.id.clone()) {
             continue;
         }
         out.push(CloudRemoteBackup {
@@ -837,7 +862,7 @@ pub fn download_verified_backup(
     dest_enc_path: &Path,
 ) -> AppResult<()> {
     let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
-    let endpoints = GoogleDriveEndpoints::resolve(endpoint_override);
+    let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = http_client()?;
     let dl_url = format!(
         "{}/drive/v3/files/{}?alt=media",
@@ -856,26 +881,56 @@ pub fn download_verified_backup(
     if let Some(parent) = dest_enc_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut out = File::create(dest_enc_path)?;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = resp
-            .read(&mut buf)
-            .map_err(|e| AppError::Storage(format!("Drive download read interrupted: {e}")))?;
-        if n == 0 {
-            break;
+    if let Some(expected_len) = resp.content_length() {
+        if backup.ciphertext_size_bytes > 0 && expected_len != backup.ciphertext_size_bytes {
+            return Err(AppError::Validation(format!(
+                "Google Drive backup size mismatch: expected {} bytes, server advertised {} bytes",
+                backup.ciphertext_size_bytes, expected_len
+            )));
         }
-        out.write_all(&buf[..n])?;
     }
-    out.sync_all()?;
+    let part_path = dest_enc_path.with_extension("part");
+    let dl_res: AppResult<()> = (|| {
+        let mut out = File::create(&part_path)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut downloaded_bytes: u64 = 0;
+        loop {
+            let n = resp
+                .read(&mut buf)
+                .map_err(|e| AppError::Storage(format!("Drive download read interrupted: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            downloaded_bytes = downloaded_bytes.saturating_add(n as u64);
+        }
+        out.sync_all()?;
 
-    let got_sha = crate::storage::sha256_file(dest_enc_path)?;
-    if !backup.ciphertext_sha256.is_empty() && !got_sha.eq_ignore_ascii_case(&backup.ciphertext_sha256) {
-        return Err(AppError::Validation(
-            "Downloaded Google Drive backup failed SHA-256 verification".into(),
-        ));
+        if backup.ciphertext_size_bytes > 0 && downloaded_bytes != backup.ciphertext_size_bytes {
+            return Err(AppError::Storage(format!(
+                "Google Drive download truncated: expected {} bytes, got {} bytes",
+                backup.ciphertext_size_bytes, downloaded_bytes
+            )));
+        }
+
+        let got_sha = crate::storage::sha256_file(&part_path)?;
+        if !backup.ciphertext_sha256.is_empty()
+            && !got_sha.eq_ignore_ascii_case(&backup.ciphertext_sha256)
+        {
+            return Err(AppError::Validation(
+                "Downloaded Google Drive backup failed SHA-256 verification".into(),
+            ));
+        }
+        if dest_enc_path.exists() {
+            let _ = fs::remove_file(dest_enc_path);
+        }
+        fs::rename(&part_path, dest_enc_path)?;
+        Ok(())
+    })();
+    if dl_res.is_err() {
+        let _ = fs::remove_file(&part_path);
     }
-    Ok(())
+    dl_res
 }
 
 /// Permanently deletes an eligible Hisab-managed backup file from Google Drive
@@ -888,7 +943,7 @@ pub fn delete_managed_backup_permanently(
     expected_business_id: &str,
 ) -> AppResult<()> {
     let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
-    let endpoints = GoogleDriveEndpoints::resolve(endpoint_override);
+    let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = http_client()?;
 
     // Verify ownership metadata directly from Drive right before deleting

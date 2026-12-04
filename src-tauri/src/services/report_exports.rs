@@ -9,11 +9,11 @@ use crate::models::{
 };
 use crate::services::analytics::get_analysis;
 use crate::services::business::get_business_profile;
-use crate::services::expenses::list_expenses;
+use crate::services::expenses::expenses_for_export;
 use crate::services::labour::{
-    get_labour_list, list_labour_advance_entries, list_labour_payments,
+    labour_for_export, list_labour_advance_entries, list_labour_payments,
 };
-use crate::services::ledger::{list_payments_with_summary, list_sales_register};
+use crate::services::ledger::{payments_register_for_export, sales_register_for_export};
 use crate::services::pdf::{text_width, PdfFont};
 use crate::services::report_layout::{display_date, Column, ReportPdf, ReportTable, LEFT};
 use crate::services::{ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms};
@@ -390,6 +390,13 @@ fn render_xlsx_report(filename: String, sheets: Vec<XlsxSheetSpec>) -> AppResult
     let date_fmt = Format::new().set_num_format("yyyy-mm-dd");
 
     for sheet in sheets {
+        let used_rows = 4 + sheet.rows.len().max(1) + usize::from(sheet.totals.is_some() && !sheet.rows.is_empty());
+        if used_rows > 1_048_576 {
+            return Err(AppError::Validation(format!(
+                "Excel sheet '{}' exceeds 1,048,576 rows. Select a shorter date range and export again.",
+                sheet.name
+            )));
+        }
         let ws = wb.add_worksheet();
         let clean_name: String = sheet
             .name
@@ -477,11 +484,8 @@ pub fn export_sales_register_pdf(
     filter: &TransactionFilter,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let mut f = filter.clone();
-    f.page = Some(1);
-    f.limit = Some(10_000);
-    let reg = list_sales_register(conn, &f)?;
-    let cust_lbl = customer_label_opt(conn, f.customer_id.as_deref())?;
+    let reg = sales_register_for_export(conn, filter)?;
+    let cust_lbl = customer_label_opt(conn, filter.customer_id.as_deref())?;
 
     let mut pdf_rows = Vec::new();
     for tx in &reg.data {
@@ -526,7 +530,7 @@ pub fn export_sales_register_pdf(
         }
     }
 
-    let period = format_period_label(f.start_date.as_deref(), f.end_date.as_deref());
+    let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     Ok(render_pdf_report(PdfReportSpec {
         filename: format!("hisab_sales_register_{}.pdf", Utc::now().format("%Y%m%d")),
         biz_name: biz.name,
@@ -573,11 +577,8 @@ pub fn export_sales_register_xlsx(
     filter: &TransactionFilter,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let mut f = filter.clone();
-    f.page = Some(1);
-    f.limit = Some(10_000);
-    let reg = list_sales_register(conn, &f)?;
-    let cust_lbl = customer_label_opt(conn, f.customer_id.as_deref())?;
+    let reg = sales_register_for_export(conn, filter)?;
+    let cust_lbl = customer_label_opt(conn, filter.customer_id.as_deref())?;
 
     let mut x_rows = Vec::new();
     for tx in &reg.data {
@@ -619,7 +620,7 @@ pub fn export_sales_register_xlsx(
         }
     }
 
-    let period = format_period_label(f.start_date.as_deref(), f.end_date.as_deref());
+    let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     render_xlsx_report(
         format!("hisab_sales_register_{}.xlsx", Utc::now().format("%Y%m%d")),
         vec![XlsxSheetSpec {
@@ -665,11 +666,8 @@ pub fn export_payments_register_pdf(
     filter: &TransactionFilter,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let mut f = filter.clone();
-    f.page = Some(1);
-    f.limit = Some(10_000);
-    let resp = list_payments_with_summary(conn, &f)?;
-    let cust_lbl = customer_label_opt(conn, f.customer_id.as_deref())?;
+    let resp = payments_register_for_export(conn, filter)?;
+    let cust_lbl = customer_label_opt(conn, filter.customer_id.as_deref())?;
 
     let mut rows = Vec::with_capacity(resp.data.len());
     for tx in &resp.data {
@@ -702,7 +700,7 @@ pub fn export_payments_register_pdf(
         ]);
     }
 
-    let period = format_period_label(f.start_date.as_deref(), f.end_date.as_deref());
+    let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     Ok(render_pdf_report(PdfReportSpec {
         filename: format!("hisab_payments_register_{}.pdf", Utc::now().format("%Y%m%d")),
         biz_name: biz.name,
@@ -746,11 +744,8 @@ pub fn export_payments_register_xlsx(
     filter: &TransactionFilter,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let mut f = filter.clone();
-    f.page = Some(1);
-    f.limit = Some(10_000);
-    let resp = list_payments_with_summary(conn, &f)?;
-    let cust_lbl = customer_label_opt(conn, f.customer_id.as_deref())?;
+    let resp = payments_register_for_export(conn, filter)?;
+    let cust_lbl = customer_label_opt(conn, filter.customer_id.as_deref())?;
 
     let mut rows = Vec::with_capacity(resp.data.len());
     for tx in &resp.data {
@@ -779,7 +774,7 @@ pub fn export_payments_register_xlsx(
             XlsxCell::InrPaise(amt),
         ]);
     }
-    let period = format_period_label(f.start_date.as_deref(), f.end_date.as_deref());
+    let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     render_xlsx_report(
         format!("hisab_payments_register_{}.xlsx", Utc::now().format("%Y%m%d")),
         vec![XlsxSheetSpec {
@@ -830,10 +825,7 @@ pub fn export_expenses_register_pdf(
     filter: &ExpenseFilter,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let mut f = filter.clone();
-    f.page = Some(1);
-    f.limit = Some(10_000);
-    let resp = list_expenses(conn, &f)?;
+    let resp = expenses_for_export(conn, filter)?;
 
     let mut rows = Vec::with_capacity(resp.expenses.len());
     for e in &resp.expenses {
@@ -848,7 +840,7 @@ pub fn export_expenses_register_pdf(
         ]);
     }
 
-    let period = format_period_label(f.start_date.as_deref(), f.end_date.as_deref());
+    let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     Ok(render_pdf_report(PdfReportSpec {
         filename: format!("hisab_expenses_register_{}.pdf", Utc::now().format("%Y%m%d")),
         biz_name: biz.name,
@@ -894,10 +886,7 @@ pub fn export_expenses_register_xlsx(
     filter: &ExpenseFilter,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let mut f = filter.clone();
-    f.page = Some(1);
-    f.limit = Some(10_000);
-    let resp = list_expenses(conn, &f)?;
+    let resp = expenses_for_export(conn, filter)?;
 
     let mut rows = Vec::with_capacity(resp.expenses.len());
     for e in &resp.expenses {
@@ -912,7 +901,7 @@ pub fn export_expenses_register_xlsx(
             XlsxCell::Text(e.notes.clone()),
         ]);
     }
-    let period = format_period_label(f.start_date.as_deref(), f.end_date.as_deref());
+    let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     render_xlsx_report(
         format!("hisab_expenses_register_{}.xlsx", Utc::now().format("%Y%m%d")),
         vec![XlsxSheetSpec {
@@ -964,7 +953,7 @@ pub fn export_payroll_register_pdf(
     month: Option<&str>,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let list = get_labour_list(conn, None, None, month, Some(1), Some(200))?;
+    let list = labour_for_export(conn, month, None)?;
     let payments = list_labour_payments(conn, None, month)?;
 
     let mut staff_rows = Vec::with_capacity(list.staff.len());
@@ -1065,7 +1054,7 @@ pub fn export_payroll_register_xlsx(
     month: Option<&str>,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let list = get_labour_list(conn, None, None, month, Some(1), Some(200))?;
+    let list = labour_for_export(conn, month, None)?;
     let payments = list_labour_payments(conn, None, month)?;
     let period_lbl = month
         .map(str::trim)
@@ -1185,7 +1174,7 @@ pub fn export_worker_statement_pdf(
     labour_id: &str,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let list = get_labour_list(conn, None, None, None, Some(1), Some(200))?;
+    let list = labour_for_export(conn, None, Some(labour_id))?;
     let worker = list
         .staff
         .into_iter()
@@ -1282,7 +1271,7 @@ pub fn export_worker_statement_xlsx(
     labour_id: &str,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let list = get_labour_list(conn, None, None, None, Some(1), Some(200))?;
+    let list = labour_for_export(conn, None, Some(labour_id))?;
     let worker = list
         .staff
         .into_iter()

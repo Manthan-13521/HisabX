@@ -5,7 +5,9 @@ use crate::models::{
     AnalysisResponse, CustomerBalancePoint, DashboardStatsResponse, DateRangeFilter,
     ExpenseFilter, ProductStatPoint, TransactionFilter, TrendPoint,
 };
-use crate::services::accounting::{get_cash_flow, get_profit_and_loss};
+use crate::services::accounting::{
+    get_cash_disbursements, get_cash_flow, get_expense_accrual, get_profit_and_loss,
+};
 use crate::services::expenses::list_expenses;
 use crate::services::labour::get_labour_list;
 use crate::services::ledger::list_transactions;
@@ -84,8 +86,10 @@ pub fn get_dashboard_stats(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    let pnl = get_profit_and_loss(conn, filter.start_date.as_deref(), filter.end_date.as_deref())?;
-    let cf = get_cash_flow(conn, filter.start_date.as_deref(), filter.end_date.as_deref())?;
+    let expenses = get_expense_accrual(conn, filter.start_date.as_deref(), filter.end_date.as_deref())?;
+    let other_cash_disbursements = get_cash_disbursements(conn, sms, ems)?.total();
+    let net_cash_movement_paise =
+        payments_received_paise - (payments_given_paise + other_cash_disbursements);
 
     let recent_transactions = list_transactions(
         conn,
@@ -107,9 +111,9 @@ pub fn get_dashboard_stats(
         payments_given_paise,
         total_receivables_paise,
         total_payables_paise,
-        business_expenses_paise: pnl.operating_expenses_paise,
-        payroll_expenses_paise: pnl.payroll_expenses_paise,
-        net_cash_movement_paise: cf.net_cash_flow_paise,
+        business_expenses_paise: expenses.operating_expenses_paise,
+        payroll_expenses_paise: expenses.payroll_expenses_paise,
+        net_cash_movement_paise,
         recent_transactions,
     })
 }
@@ -130,17 +134,24 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
+    // Stream transaction rows once to avoid random table reads for each customer's index range.
+    // This section retains lifetime balances even when the other analysis sections are filtered.
     let mut cust_stmt = conn.prepare(
-        "SELECT c.id, c.name, c.business_name, c.phone, c.current_due_paise,
-                COALESCE(SUM(CASE WHEN t.is_reversed = 0 AND t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN t.is_reversed = 0 AND t.category = 'SALE' AND t.transaction_type = 'received' THEN t.amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN t.is_reversed = 0 AND t.category = 'PAYMENT' AND t.transaction_type = 'received' THEN t.amount_paise
-                                  WHEN t.is_reversed = 0 AND t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.paid_amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN t.is_reversed = 0 AND t.category = 'PAYMENT' AND t.transaction_type IN ('paid', 'sent') THEN t.amount_paise
-                                  WHEN t.is_reversed = 0 AND t.category = 'SALE' AND t.transaction_type = 'received' THEN t.paid_amount_paise ELSE 0 END), 0)
-         FROM customers c
-         LEFT JOIN transactions t ON t.customer_id = c.id
-         GROUP BY c.id
+        "WITH totals AS (
+            SELECT customer_id,
+                SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN amount_paise ELSE 0 END) AS sent,
+                SUM(CASE WHEN category = 'SALE' AND transaction_type = 'received' THEN amount_paise ELSE 0 END) AS received,
+                SUM(CASE WHEN category = 'PAYMENT' AND transaction_type = 'received' THEN amount_paise
+                         WHEN category = 'SALE' AND transaction_type = 'sent' THEN paid_amount_paise ELSE 0 END) AS paid_in,
+                SUM(CASE WHEN category = 'PAYMENT' AND transaction_type IN ('paid', 'sent') THEN amount_paise
+                         WHEN category = 'SALE' AND transaction_type = 'received' THEN paid_amount_paise ELSE 0 END) AS paid_out
+            FROM transactions NOT INDEXED
+            WHERE is_reversed = 0 AND category IN ('SALE', 'PAYMENT')
+            GROUP BY customer_id
+         )
+         SELECT c.id, c.name, c.business_name, c.phone, c.current_due_paise,
+                COALESCE(t.sent, 0), COALESCE(t.received, 0), COALESCE(t.paid_in, 0), COALESCE(t.paid_out, 0)
+         FROM customers c LEFT JOIN totals t ON t.customer_id = c.id
          ORDER BY ABS(c.current_due_paise) DESC, c.name_lower ASC",
     )?;
     let customer_balances: Vec<CustomerBalancePoint> = cust_stmt
@@ -176,8 +187,9 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
 
     let products_received_total_paise: i64 = conn.query_row(
         &format!(
-            "SELECT COALESCE(SUM(CASE WHEN t.category = 'SALE' AND t.transaction_type = 'received' THEN t.amount_paise ELSE 0 END), 0)
-             FROM transactions t WHERE {tx_where}"
+            "SELECT COALESCE(SUM(t.amount_paise), 0)
+             FROM transactions t
+             WHERE {tx_where} AND t.category = 'SALE' AND t.transaction_type = 'received'"
         ),
         rusqlite::params_from_iter(binds.iter()),
         |r| r.get(0),

@@ -5,6 +5,67 @@ import { CloudRecoveryModal } from "../components/CloudRecoveryModal";
 import { useAuth } from "../lib/auth";
 import { ipc, parseIpcError } from "../lib/ipc";
 
+export function ReplaceDefaultPinPage() {
+  const { logout } = useAuth();
+  const [currentPin, setCurrentPin] = useState("");
+  const [newPin, setNewPin] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting) return;
+    if (newPin !== confirmation) {
+      setError("The new PIN entries must match.");
+      return;
+    }
+    setError(null);
+    setSubmitting(true);
+    try {
+      await ipc.changePassword(currentPin, newPin);
+      await logout();
+      toast.success("PIN updated. Sign in with your new PIN.");
+    } catch (err) {
+      setError(parseIpcError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <main className="min-h-screen flex items-center justify-center bg-background p-4">
+      <form onSubmit={submit} className="w-full max-w-md bg-surface border border-border rounded-3xl p-8 shadow-2xl space-y-4">
+        <h1 className="text-2xl font-bold text-foreground">Replace the default PIN</h1>
+        <p className="text-sm text-muted">Choose a new PIN or password of at least 6 characters, then sign in again.</p>
+        <label className="block text-sm text-muted">
+          Current PIN
+          <input type="password" autoComplete="current-password" required value={currentPin}
+            onChange={(event) => setCurrentPin(event.target.value)} className="mt-1 w-full px-3 py-2 rounded-xl bg-input border border-input-border text-foreground" />
+        </label>
+        <label className="block text-sm text-muted">
+          New PIN or password
+          <input type="password" autoComplete="new-password" required minLength={6} value={newPin}
+            onChange={(event) => setNewPin(event.target.value)} className="mt-1 w-full px-3 py-2 rounded-xl bg-input border border-input-border text-foreground" />
+        </label>
+        <label className="block text-sm text-muted">
+          Confirm new PIN or password
+          <input type="password" autoComplete="new-password" required value={confirmation}
+            onChange={(event) => setConfirmation(event.target.value)} className="mt-1 w-full px-3 py-2 rounded-xl bg-input border border-input-border text-foreground" />
+        </label>
+        {error && <p role="alert" className="text-sm text-rose-400">{error}</p>}
+        <div className="flex justify-end gap-3">
+          <button type="button" disabled={submitting} onClick={() => void logout().catch((err) => setError(parseIpcError(err)))}
+            className="px-3 py-2 text-sm text-muted disabled:opacity-50">Sign out</button>
+          <button type="submit" disabled={submitting} className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold disabled:opacity-50">
+            {submitting ? "Updating…" : "Update PIN"}
+          </button>
+        </div>
+      </form>
+    </main>
+  );
+}
+
 export function LoginPage() {
   const { status, login, refreshStatus } = useAuth();
   const [username, setUsername] = useState("business");

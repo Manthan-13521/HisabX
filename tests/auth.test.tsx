@@ -7,6 +7,7 @@ import { AuthProvider, useAuth } from "../src/lib/auth";
 import { ipc, getAuthToken, setAuthToken } from "../src/lib/ipc";
 import { SettingsPage } from "../src/pages/SettingsPage";
 import { LoginPage } from "../src/pages/LoginPage";
+import App from "../src/App";
 
 const invokeMock = vi.fn();
 
@@ -86,6 +87,48 @@ describe("AuthProvider session sync & backup restore", () => {
   afterEach(() => {
     cleanup();
     setAuthToken(null);
+  });
+
+  it("requires default PIN replacement before loading business routes", async () => {
+    let signedIn = false;
+    let rotated = false;
+    invokeMock.mockImplementation((cmd: string, args: Record<string, unknown> = {}) => {
+      switch (cmd) {
+        case "cmd_auth_status":
+          return Promise.resolve({ authenticated: signedIn, mustChangePassword: signedIn && !rotated, dbIntegrityOk: true, startupWarnings: [] });
+        case "cmd_login":
+          signedIn = true;
+          return Promise.resolve({ token: "rotation-only", username: "business", mustChangePassword: true });
+        case "cmd_change_password":
+          expect(args).toEqual({ token: "rotation-only", currentPassword: "initial-test-pin", newPassword: "new-test-pin" });
+          signedIn = false;
+          rotated = true;
+          return Promise.resolve();
+        case "cmd_logout":
+          return Promise.resolve();
+        default:
+          return Promise.reject(new Error(`Unexpected IPC during PIN replacement: ${cmd}`));
+      }
+    });
+
+    render(<QueryClientProvider client={new QueryClient()}><App /></QueryClientProvider>);
+    fireEvent.change(await screen.findByPlaceholderText("Enter password"), { target: { value: "initial-test-pin" } });
+    fireEvent.click(screen.getByRole("button", { name: /Unlock Hisab Vault/i }));
+    expect(await screen.findByRole("heading", { name: "Replace the default PIN" })).toBeInTheDocument();
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).not.toContain("cmd_get_business_profile");
+
+    fireEvent.change(screen.getByLabelText("Current PIN"), { target: { value: "initial-test-pin" } });
+    fireEvent.change(screen.getByLabelText("New PIN or password", { exact: true }), { target: { value: "new-test-pin" } });
+    const confirmation = screen.getByLabelText("Confirm new PIN or password");
+    fireEvent.change(confirmation, { target: { value: "different-test-pin" } });
+    fireEvent.click(screen.getByRole("button", { name: "Update PIN" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("must match");
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).not.toContain("cmd_change_password");
+
+    fireEvent.change(confirmation, { target: { value: "new-test-pin" } });
+    fireEvent.click(screen.getByRole("button", { name: "Update PIN" }));
+    expect(await screen.findByRole("button", { name: /Unlock Hisab Vault/i })).toBeInTheDocument();
+    expect(getAuthToken()).toBe("");
   });
 
   it("clears stale session and returns to LoginPage after backup restore invalidates old DB sessions", async () => {

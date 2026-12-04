@@ -1,6 +1,6 @@
 use crate::auth::DEFAULT_BOOTSTRAP_ARGON2_HASH;
 use crate::backup;
-use crate::cloud::secrets::{OsKeyringStore, SecretStore};
+use crate::cloud::secrets::{MemorySecretStore, OsKeyringStore, SecretStore};
 use crate::dataset_lock::DatasetLock;
 use crate::db::{open_connection, open_existing_connection, run_migrations, seed_defaults, DbPaths};
 use crate::error::{AppError, AppResult};
@@ -8,8 +8,149 @@ use crate::storage::reconcile_attachments;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+pub(crate) fn env_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
+pub fn is_fail_closed_isolation_enabled() -> bool {
+    env_truthy("HISAB_FORBID_DEFAULT_DATA_DIR") || env_truthy("HISAB_FAIL_CLOSED_ISOLATION")
+}
+
+fn default_os_business_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for home_var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(home_var) {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                let h = PathBuf::from(trimmed);
+                dirs.push(h.join("Library").join("Application Support").join("com.hisab.business"));
+                dirs.push(h.join("AppData").join("Local").join("com.hisab.business"));
+                dirs.push(h.join("AppData").join("Roaming").join("com.hisab.business"));
+                dirs.push(h.join(".local").join("share").join("com.hisab.business"));
+            }
+        }
+    }
+    for base_var in ["LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME"] {
+        if let Ok(base) = std::env::var(base_var) {
+            let trimmed = base.trim();
+            if !trimmed.is_empty() {
+                dirs.push(PathBuf::from(trimmed).join("com.hisab.business"));
+            }
+        }
+    }
+    dirs
+}
+
+fn normalize_path_with_ancestors(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !current.exists() {
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        if !current.pop() {
+            break;
+        }
+    }
+    let mut resolved = fs::canonicalize(&current).unwrap_or(current);
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    let mut cleaned = PathBuf::new();
+    for comp in resolved.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cleaned.pop();
+            }
+            _ => cleaned.push(comp.as_os_str()),
+        }
+    }
+    cleaned
+}
+
+fn path_matches_or_inside(candidate: &Path, forbidden: &Path) -> bool {
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        let c = candidate.to_string_lossy().to_ascii_lowercase();
+        let f = forbidden.to_string_lossy().to_ascii_lowercase();
+        let f_trim = f.trim_end_matches(['/', '\\']);
+        let c_trim = c.trim_end_matches(['/', '\\']);
+        if c_trim == f_trim {
+            return true;
+        }
+        c_trim.starts_with(&format!("{f_trim}/")) || c_trim.starts_with(&format!("{f_trim}\\"))
+    } else {
+        candidate == forbidden || candidate.starts_with(forbidden)
+    }
+}
+
+pub fn ensure_isolated_data_dir(
+    data_dir: &Path,
+    runtime_default_dir: Option<&Path>,
+) -> AppResult<()> {
+    if !is_fail_closed_isolation_enabled() {
+        return Ok(());
+    }
+    if data_dir.as_os_str().is_empty() {
+        return Err(AppError::PreconditionFailed(
+            "Fail-closed isolation active: resolved data directory is empty".into(),
+        ));
+    }
+    let normalized_target = normalize_path_with_ancestors(data_dir);
+    let mut forbidden_roots = default_os_business_dirs();
+    if let Some(def) = runtime_default_dir {
+        forbidden_roots.push(def.to_path_buf());
+    }
+    for root in forbidden_roots {
+        let norm_root = normalize_path_with_ancestors(&root);
+        if path_matches_or_inside(&normalized_target, &norm_root)
+            || path_matches_or_inside(data_dir, &root)
+        {
+            return Err(AppError::PreconditionFailed(format!(
+                "Fail-closed isolation blocked access to default OS business data directory: {}",
+                data_dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn build_isolated_secret_store(data_dir: &Path) -> AppResult<Arc<dyn SecretStore>> {
+    let backend = std::env::var("HISAB_SECRET_BACKEND").unwrap_or_default();
+    if backend.trim().eq_ignore_ascii_case("memory") {
+        return Ok(Arc::new(MemorySecretStore::new()));
+    }
+    let explicit_ns = std::env::var("HISAB_KEYRING_NAMESPACE").unwrap_or_default();
+    let trimmed_ns = explicit_ns.trim();
+    if is_fail_closed_isolation_enabled() && !env_truthy("HISAB_ALLOW_DEFAULT_KEYRING") {
+        if trimmed_ns.is_empty()
+            || trimmed_ns.eq_ignore_ascii_case("default")
+            || trimmed_ns.eq_ignore_ascii_case("com.hisab.business")
+        {
+            return Err(AppError::PreconditionFailed(
+                "Fail-closed isolation active: specify HISAB_SECRET_BACKEND=memory or a non-default HISAB_KEYRING_NAMESPACE".into(),
+            ));
+        }
+    }
+    let ns = if !trimmed_ns.is_empty() {
+        trimmed_ns.to_string()
+    } else {
+        data_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "default".into())
+    };
+    Ok(Arc::new(OsKeyringStore::new(ns)))
+}
 
 fn has_recovery_artifacts(paths: &DbPaths, initialized_marker: &Path) -> AppResult<bool> {
     if initialized_marker.try_exists()?
@@ -54,17 +195,16 @@ pub struct AppState {
 
 impl AppState {
     pub fn initialize(data_dir: PathBuf) -> AppResult<Self> {
-        let ns = data_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "default".into());
-        Self::initialize_with_secrets(data_dir, Arc::new(OsKeyringStore::new(ns)))
+        ensure_isolated_data_dir(&data_dir, None)?;
+        let secrets = build_isolated_secret_store(&data_dir)?;
+        Self::initialize_with_secrets(data_dir, secrets)
     }
 
     pub fn initialize_with_secrets(
         data_dir: PathBuf,
         secrets: Arc<dyn SecretStore>,
     ) -> AppResult<Self> {
+        ensure_isolated_data_dir(&data_dir, None)?;
         let mut dataset_lock = DatasetLock::shared(&data_dir)?;
         if backup::restore_pending(&data_dir)? {
             dataset_lock.release()?;
@@ -123,15 +263,40 @@ impl AppState {
             Err(e) => return Err(e),
         }
 
-        // Best-effort cleanup of interrupted cloud upload/restore temporary staging folders
-        if let Ok(entries) = fs::read_dir(&paths.data_dir) {
-            for e in entries.flatten() {
-                let n = e.file_name().to_string_lossy().to_string();
-                if n.starts_with(".cloud-staging-") || n.starts_with(".cloud-restore-stage-") {
-                    let _ = fs::remove_dir_all(e.path());
+        let cleanup_exclusive = match dataset_lock.release() {
+            Ok(()) => match DatasetLock::exclusive(&paths.data_dir) {
+                Ok(ex) => {
+                    if let Ok(cleaned) = backup::cleanup_orphaned_staging_dirs(&paths) {
+                        if cleaned > 0 {
+                            tracing::info!(
+                                "Removed {cleaned} orphaned backup staging directory(ies) at startup"
+                            );
+                        }
+                    }
+                    if let Ok(entries) = fs::read_dir(&paths.data_dir) {
+                        for e in entries.flatten() {
+                            let p = e.path();
+                            let Ok(meta) = fs::symlink_metadata(&p) else {
+                                continue;
+                            };
+                            if meta.file_type().is_symlink() || !meta.is_dir() {
+                                continue;
+                            }
+                            let n = e.file_name().to_string_lossy().to_string();
+                            if n.starts_with(".cloud-staging-") || n.starts_with(".cloud-restore-stage-")
+                            {
+                                let _ = fs::remove_dir_all(&p);
+                            }
+                        }
+                    }
+                    let _ = ex.release();
+                    DatasetLock::shared(&paths.data_dir)?
                 }
-            }
-        }
+                Err(_) => DatasetLock::shared(&paths.data_dir)?,
+            },
+            Err(e) => return Err(e),
+        };
+        dataset_lock = cleanup_exclusive;
 
         Ok(Self {
             paths,

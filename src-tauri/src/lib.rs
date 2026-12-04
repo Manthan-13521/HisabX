@@ -1363,13 +1363,22 @@ pub fn run() {
 
     tauri::Builder::default()
         .setup(|app| {
-            let data_dir = match std::env::var("HISAB_DATA_DIR") {
-                Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
-                _ => app
-                    .path()
-                    .app_local_data_dir()
-                    .map_err(|e| format!("Failed to resolve local data dir: {e}"))?,
+            let runtime_default_dir = app.path().app_local_data_dir().ok();
+            let env_data_dir = std::env::var("HISAB_DATA_DIR").ok();
+            let data_dir = match env_data_dir {
+                Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+                _ if state::is_fail_closed_isolation_enabled() => {
+                    return Err(
+                        "Fail-closed isolation active: HISAB_DATA_DIR must be explicitly set and non-empty"
+                            .into(),
+                    );
+                }
+                _ => runtime_default_dir
+                    .clone()
+                    .ok_or_else(|| "Failed to resolve local data dir".to_string())?,
             };
+            state::ensure_isolated_data_dir(&data_dir, runtime_default_dir.as_deref())
+                .map_err(|e| format!("Failed isolation check: {e}"))?;
             let state = AppState::initialize(data_dir)
                 .map_err(|e| format!("Failed to initialize backend state: {e}"))?;
             app.manage(state);
