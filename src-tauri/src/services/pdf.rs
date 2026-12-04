@@ -173,6 +173,190 @@ impl PdfLayer {
     pub(crate) fn write_right(&mut self, font: PdfFont, size: f32, right: f32, y: f32, text: &str) {
         self.write_text(font, size, right - text_width(font, size, text), y, text);
     }
+
+    pub(crate) fn write_text_rgb(
+        &mut self,
+        font: PdfFont,
+        size: f32,
+        x_mm: f32,
+        y_mm: f32,
+        rgb: [f32; 3],
+        text: &str,
+    ) {
+        let safe = sanitize_pdf_text(text);
+        let bytes: Vec<u8> = safe.chars().map(|ch| ch as u8).collect();
+        self.content
+            .save_state()
+            .set_fill_rgb(rgb[0], rgb[1], rgb[2])
+            .begin_text()
+            .set_font(font.resource_name(), size)
+            .next_line(x_mm * MM_TO_PT, y_mm * MM_TO_PT)
+            .show(Str(&bytes))
+            .end_text()
+            .restore_state();
+    }
+
+    pub(crate) fn write_right_rgb(
+        &mut self,
+        font: PdfFont,
+        size: f32,
+        right_mm: f32,
+        y_mm: f32,
+        rgb: [f32; 3],
+        text: &str,
+    ) {
+        self.write_text_rgb(font, size, right_mm - text_width(font, size, text), y_mm, rgb, text);
+    }
+
+    pub(crate) fn draw_line_rgb(
+        &mut self,
+        x1_mm: f32,
+        y1_mm: f32,
+        x2_mm: f32,
+        y2_mm: f32,
+        line_width_pt: f32,
+        rgb: [f32; 3],
+    ) {
+        self.content
+            .save_state()
+            .set_stroke_rgb(rgb[0], rgb[1], rgb[2])
+            .set_line_width(line_width_pt)
+            .move_to(x1_mm * MM_TO_PT, y1_mm * MM_TO_PT)
+            .line_to(x2_mm * MM_TO_PT, y2_mm * MM_TO_PT)
+            .stroke()
+            .restore_state();
+    }
+
+    pub(crate) fn fill_rect_rgb(
+        &mut self,
+        x_mm: f32,
+        y_mm: f32,
+        w_mm: f32,
+        h_mm: f32,
+        rgb: [f32; 3],
+    ) {
+        self.content
+            .save_state()
+            .set_fill_rgb(rgb[0], rgb[1], rgb[2])
+            .rect(
+                x_mm * MM_TO_PT,
+                y_mm * MM_TO_PT,
+                w_mm * MM_TO_PT,
+                h_mm * MM_TO_PT,
+            )
+            .fill_nonzero()
+            .restore_state();
+    }
+
+    fn path_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r_top: f32, r_bot: f32) {
+        const K: f32 = 0.552_284_8;
+        let x0 = x * MM_TO_PT;
+        let y0 = y * MM_TO_PT;
+        let x1 = (x + w) * MM_TO_PT;
+        let y1 = (y + h) * MM_TO_PT;
+        let rt = r_top.min(w * 0.5).min(h * 0.5) * MM_TO_PT;
+        let rb = r_bot.min(w * 0.5).min(h * 0.5) * MM_TO_PT;
+
+        self.content.move_to(x0 + rb, y0);
+        self.content.line_to(x1 - rb, y0);
+        if rb > 0.0 {
+            self.content.cubic_to(x1 - rb * (1.0 - K), y0, x1, y0 + rb * (1.0 - K), x1, y0 + rb);
+        }
+        self.content.line_to(x1, y1 - rt);
+        if rt > 0.0 {
+            self.content.cubic_to(x1, y1 - rt * (1.0 - K), x1 - rt * (1.0 - K), y1, x1 - rt, y1);
+        }
+        self.content.line_to(x0 + rt, y1);
+        if rt > 0.0 {
+            self.content.cubic_to(x0 + rt * (1.0 - K), y1, x0, y1 - rt * (1.0 - K), x0, y1 - rt);
+        }
+        self.content.line_to(x0, y0 + rb);
+        if rb > 0.0 {
+            self.content.cubic_to(x0, y0 + rb * (1.0 - K), x0 + rb * (1.0 - K), y0, x0 + rb, y0);
+        }
+        self.content.close_path();
+    }
+
+    pub(crate) fn fill_round_rect_rgb(
+        &mut self,
+        x_mm: f32,
+        y_mm: f32,
+        w_mm: f32,
+        h_mm: f32,
+        r_mm: f32,
+        rgb: [f32; 3],
+    ) {
+        self.content.save_state().set_fill_rgb(rgb[0], rgb[1], rgb[2]);
+        self.path_round_rect(x_mm, y_mm, w_mm, h_mm, r_mm, r_mm);
+        self.content.fill_nonzero().restore_state();
+    }
+
+    pub(crate) fn fill_top_round_rect_rgb(
+        &mut self,
+        x_mm: f32,
+        y_mm: f32,
+        w_mm: f32,
+        h_mm: f32,
+        r_mm: f32,
+        rgb: [f32; 3],
+    ) {
+        self.content.save_state().set_fill_rgb(rgb[0], rgb[1], rgb[2]);
+        self.path_round_rect(x_mm, y_mm, w_mm, h_mm, r_mm, 0.0);
+        self.content.fill_nonzero().restore_state();
+    }
+
+    pub(crate) fn stroke_round_rect_rgb(
+        &mut self,
+        x_mm: f32,
+        y_mm: f32,
+        w_mm: f32,
+        h_mm: f32,
+        r_mm: f32,
+        line_width_pt: f32,
+        rgb: [f32; 3],
+    ) {
+        self.content
+            .save_state()
+            .set_stroke_rgb(rgb[0], rgb[1], rgb[2])
+            .set_line_width(line_width_pt);
+        self.path_round_rect(x_mm, y_mm, w_mm, h_mm, r_mm, r_mm);
+        self.content.stroke().restore_state();
+    }
+
+    pub(crate) fn fill_circle_rgb(&mut self, cx_mm: f32, cy_mm: f32, r_mm: f32, rgb: [f32; 3]) {
+        self.fill_round_rect_rgb(cx_mm - r_mm, cy_mm - r_mm, r_mm * 2.0, r_mm * 2.0, r_mm, rgb);
+    }
+
+    pub(crate) fn stroke_circle_rgb(
+        &mut self,
+        cx_mm: f32,
+        cy_mm: f32,
+        r_mm: f32,
+        line_width_pt: f32,
+        rgb: [f32; 3],
+    ) {
+        self.stroke_round_rect_rgb(
+            cx_mm - r_mm,
+            cy_mm - r_mm,
+            r_mm * 2.0,
+            r_mm * 2.0,
+            r_mm,
+            line_width_pt,
+            rgb,
+        );
+    }
+
+    pub(crate) fn fill_polygon_rgb(&mut self, pts_mm: &[(f32, f32)], rgb: [f32; 3]) {
+        if pts_mm.is_empty() {
+            return;
+        }
+        self.content.save_state().set_fill_rgb(rgb[0], rgb[1], rgb[2]);
+        self.content.move_to(pts_mm[0].0 * MM_TO_PT, pts_mm[0].1 * MM_TO_PT);
+        for &(x, y) in &pts_mm[1..] {
+            self.content.line_to(x * MM_TO_PT, y * MM_TO_PT);
+        }
+        self.content.close_path().fill_nonzero().restore_state();
+    }
 }
 
 pub struct PdfDoc {

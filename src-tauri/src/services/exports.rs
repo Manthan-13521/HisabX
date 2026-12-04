@@ -9,7 +9,7 @@ use crate::models::{
 use crate::services::business::get_business_profile;
 use crate::services::customers::{build_customer_where_clause, create_customer_in_tx, get_customer_by_id};
 use crate::services::ledger::{build_transaction_where_clause, get_transaction_by_id};
-use crate::services::pdf::{wrap_text, PdfFont, PdfLayer};
+use crate::services::pdf::{text_width, wrap_text, PdfDoc, PdfFont, PdfLayer};
 use crate::services::report_layout::{display_date, period_label, Column, ReportPdf, ReportTable, LEFT};
 use crate::services::{
     calc_line_amount_paise, calc_tax_paise, format_inr_plain,
@@ -865,32 +865,88 @@ fn generate_invoice_pdf_internal(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn invoice_text(
-    layer: &mut PdfLayer,
-    x: f32,
-    mut y: f32,
-    width: f32,
-    right: bool,
-    lines: &[(PdfFont, f32, String)],
-) -> f32 {
-    for (font, size, text) in lines {
-        for line in wrap_text(*font, *size, width, text) {
-            if right {
-                layer.write_right(*font, *size, x + width, y, &line);
-            } else {
-                layer.write_text(*font, *size, x, y, &line);
-            }
-            y -= *size / 2.85 + 1.1;
-        }
+fn extract_business_initials(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() >= 2 {
+        let a = words[0].chars().next().unwrap_or('H').to_ascii_uppercase();
+        let b = words[1].chars().next().unwrap_or('B').to_ascii_uppercase();
+        format!("{a}{b}")
+    } else if let Some(first) = words.first() {
+        let chars: Vec<char> = first.chars().take(2).collect();
+        chars.into_iter().collect::<String>().to_ascii_uppercase()
+    } else {
+        "HB".to_string()
     }
-    y
 }
 
-fn invoice_lines_height(lines: &[(PdfFont, f32, String)], width: f32) -> f32 {
-    lines
-        .iter()
-        .map(|(font, size, text)| wrap_text(*font, *size, width, text).len() as f32 * (size / 2.85 + 1.1))
-        .sum()
+fn format_short_invoice_date(iso_date: &str) -> String {
+    chrono::NaiveDate::parse_from_str(iso_date, "%Y-%m-%d")
+        .map(|d| d.format("%d/%m/%y").to_string())
+        .unwrap_or_else(|_| display_date(iso_date))
+}
+
+fn draw_vector_rupee(layer: &mut PdfLayer, cx: f32, cy: f32, scale: f32, rgb: [f32; 3]) {
+    // Clean geometric ₹ symbol strokes in mm around (cx, cy)
+    let lw = 0.75 * scale;
+    let x0 = cx - 1.45 * scale;
+    let x1 = cx + 1.45 * scale;
+    layer.draw_line_rgb(x0, cy + 1.65 * scale, x1, cy + 1.65 * scale, lw, rgb);
+    layer.draw_line_rgb(x0, cy + 0.65 * scale, x1, cy + 0.65 * scale, lw, rgb);
+    layer.draw_line_rgb(cx + 0.55 * scale, cy + 1.65 * scale, cx + 0.55 * scale, cy + 0.1 * scale, lw, rgb);
+    layer.draw_line_rgb(cx + 0.55 * scale, cy + 0.1 * scale, x0 + 0.15 * scale, cy - 0.35 * scale, lw, rgb);
+    layer.draw_line_rgb(x0 + 0.15 * scale, cy - 0.35 * scale, cx + 1.15 * scale, cy - 1.85 * scale, lw, rgb);
+}
+
+fn draw_vector_bank_icon(layer: &mut PdfLayer, cx: f32, cy: f32, rgb: [f32; 3]) {
+    // Bank building pediment + roof bar + 3 columns + double base step
+    layer.fill_polygon_rgb(
+        &[(cx, cy + 5.6), (cx - 6.2, cy + 2.2), (cx + 6.2, cy + 2.2)],
+        rgb,
+    );
+    layer.fill_rect_rgb(cx - 5.6, cy + 1.1, 11.2, 0.85, rgb);
+    for dx in [-4.0f32, 0.0, 4.0] {
+        layer.fill_rect_rgb(cx + dx - 0.75, cy - 3.6, 1.5, 4.4, rgb);
+    }
+    layer.fill_rect_rgb(cx - 5.6, cy - 4.7, 11.2, 0.9, rgb);
+    layer.fill_rect_rgb(cx - 6.4, cy - 5.9, 12.8, 0.95, rgb);
+}
+
+fn draw_vector_watermark_doc(layer: &mut PdfLayer, x: f32, y: f32, stroke: [f32; 3], muted: [f32; 3]) {
+    layer.stroke_round_rect_rgb(x, y, 13.5, 16.5, 1.2, 0.55, stroke);
+    layer.draw_line_rgb(x + 2.5, y + 12.8, x + 9.2, y + 12.8, 0.55, stroke);
+    layer.draw_line_rgb(x + 2.5, y + 10.2, x + 10.5, y + 10.2, 0.55, stroke);
+    layer.draw_line_rgb(x + 2.5, y + 7.6, x + 7.2, y + 7.6, 0.55, stroke);
+    layer.draw_line_rgb(x + 2.5, y + 5.0, x + 6.2, y + 5.0, 0.55, stroke);
+    layer.fill_circle_rgb(x + 12.0, y + 3.2, 3.6, [0.96, 0.97, 0.985]);
+    layer.stroke_circle_rgb(x + 12.0, y + 3.2, 3.6, 0.55, stroke);
+    draw_vector_rupee(layer, x + 12.0, y + 3.2, 0.85, muted);
+}
+
+fn draw_mini_icon(layer: &mut PdfLayer, kind: &str, cx: f32, cy: f32, rgb: [f32; 3]) {
+    match kind {
+        "pin" => {
+            layer.stroke_circle_rgb(cx, cy + 0.45, 0.9, 0.5, rgb);
+            layer.draw_line_rgb(cx - 0.65, cy - 0.2, cx, cy - 1.15, 0.5, rgb);
+            layer.draw_line_rgb(cx + 0.65, cy - 0.2, cx, cy - 1.15, 0.5, rgb);
+        }
+        "phone" => {
+            layer.stroke_round_rect_rgb(cx - 0.95, cy - 0.95, 1.9, 1.9, 0.45, 0.5, rgb);
+            layer.draw_line_rgb(cx - 0.4, cy + 0.4, cx + 0.4, cy - 0.4, 0.55, rgb);
+        }
+        "gst" => {
+            layer.stroke_round_rect_rgb(cx - 1.0, cy - 1.0, 2.0, 1.45, 0.3, 0.5, rgb);
+            layer.draw_line_rgb(cx - 0.5, cy + 0.45, cx - 0.5, cy + 0.95, 0.5, rgb);
+            layer.draw_line_rgb(cx + 0.5, cy + 0.45, cx + 0.5, cy + 0.95, 0.5, rgb);
+            layer.draw_line_rgb(cx - 0.5, cy + 0.95, cx + 0.5, cy + 0.95, 0.5, rgb);
+        }
+        _ => {
+            layer.stroke_round_rect_rgb(cx - 1.0, cy - 1.0, 2.0, 1.9, 0.35, 0.5, rgb);
+            layer.draw_line_rgb(cx - 1.0, cy + 0.25, cx + 1.0, cy + 0.25, 0.45, rgb);
+        }
+    }
 }
 
 fn render_invoice_pdf_bytes(
@@ -907,236 +963,451 @@ fn render_invoice_pdf_bytes(
     igst_paise: i64,
     grand_total_paise: i64,
 ) -> Vec<u8> {
-    let bold = PdfFont::Bold;
-    let regular = PdfFont::Regular;
-    let date = display_date(inv_date);
+    const NAVY: [f32; 3] = [0.067, 0.098, 0.165]; // #11192A
+    const SLATE_TEXT: [f32; 3] = [0.278, 0.333, 0.412]; // #475569
+    const MUTED: [f32; 3] = [0.580, 0.639, 0.722]; // #94A3B8
+    const BORDER: [f32; 3] = [0.808, 0.839, 0.882]; // #CED6E1
+    const ICE_BG: [f32; 3] = [0.922, 0.941, 0.973]; // #EBF0F8
+    const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
+
+    const RIGHT: f32 = 196.0;
+    const WIDTH: f32 = RIGHT - LEFT; // 182mm
+
     let title_label = if input.is_gst_invoice {
         "TAX INVOICE"
     } else {
-        "BILL OF SUPPLY / INVOICE"
+        "BILL OF SUPPLY"
     };
-    let doc_title = if input.is_gst_invoice {
-        "Tax Invoice"
-    } else {
-        "Bill of Supply"
-    };
-    let reference = format!("{} | {date}", input.invoice_number);
-    let mut report = ReportPdf::new(&biz.name, doc_title, &reference, false);
-    let right = report.right;
-    let top = report.y - 6.0;
-    let description = if input.bdesc.trim().is_empty() {
-        &biz.invoice_description
-    } else {
-        &input.bdesc
-    };
-    let optional = |label: &str, value: &str| {
-        (!value.trim().is_empty()).then(|| (regular, 11.0, format!("{label}{value}")))
-    };
+    let mut doc = PdfDoc::a4(format!("{} {}", title_label, input.invoice_number), false);
+    let mut layer = PdfLayer::new();
 
-    let mut sender = vec![(bold, 23.0, biz.name.clone())];
-    sender.extend(
-        [
-            optional("", description),
-            optional("", &biz.address),
-            optional("Phone: ", &biz.phone),
-            if input.is_gst_invoice {
-                optional("GSTIN: ", &biz.gst_number)
-            } else {
-                None
-            },
-        ]
-        .into_iter()
-        .flatten(),
-    );
-    let metadata = vec![
-        (bold, if input.is_gst_invoice { 25.0 } else { 19.0 }, title_label.to_owned()),
-        (bold, 11.0, format!("Invoice No: {}", input.invoice_number)),
-        (regular, 11.0, format!("Date: {date}")),
-        (
-            regular,
-            10.5,
-            if input.is_gst_invoice {
-                "Type: GST Invoice".to_owned()
-            } else {
-                "Type: Non-GST Invoice".to_owned()
-            },
-        ),
+    // ── 1. Top Header (Hexagon Logo + Business Info + Invoice Title/Meta) ──
+    let hex_cx = 23.0f32;
+    let hex_cy = 272.5f32;
+    let hex_pts = [
+        (hex_cx, hex_cy + 10.2),
+        (hex_cx + 8.8, hex_cy + 5.1),
+        (hex_cx + 8.8, hex_cy - 5.1),
+        (hex_cx, hex_cy - 10.2),
+        (hex_cx - 8.8, hex_cy - 5.1),
+        (hex_cx - 8.8, hex_cy + 5.1),
     ];
+    layer.fill_polygon_rgb(&hex_pts, NAVY);
+    let initials = extract_business_initials(&biz.name);
+    let init_w = text_width(PdfFont::Bold, 14.5, &initials);
+    layer.write_text_rgb(PdfFont::Bold, 14.5, hex_cx - init_w / 2.0, hex_cy - 1.8, WHITE, &initials);
 
-    let sender_y = invoice_text(&mut report.layer, LEFT, top, 106.0, false, &sender);
-    let meta_y = invoice_text(&mut report.layer, right - 68.0, top, 68.0, true, &metadata);
-    report.y = sender_y.min(meta_y) - 3.0;
-    report.rule();
+    let bx = 37.5f32;
+    let biz_title = biz.name.trim();
+    let biz_title_lines = wrap_text(PdfFont::Bold, 15.0, 86.0, &biz_title.to_uppercase());
+    let mut by = 277.5f32;
+    for ln in &biz_title_lines {
+        layer.write_text_rgb(PdfFont::Bold, 15.0, bx, by, NAVY, ln);
+        by -= 5.8;
+    }
+    by -= 0.8;
+    if !biz.address.trim().is_empty() {
+        draw_mini_icon(&mut layer, "pin", bx + 1.2, by + 1.0, SLATE_TEXT);
+        for ln in wrap_text(PdfFont::Regular, 8.8, 80.0, biz.address.trim()) {
+            layer.write_text_rgb(PdfFont::Regular, 8.8, bx + 4.2, by, SLATE_TEXT, &ln);
+            by -= 4.2;
+        }
+    }
+    if !biz.phone.trim().is_empty() {
+        draw_mini_icon(&mut layer, "phone", bx + 1.2, by + 1.0, SLATE_TEXT);
+        layer.write_text_rgb(PdfFont::Regular, 8.8, bx + 4.2, by, SLATE_TEXT, biz.phone.trim());
+        by -= 4.2;
+    }
+    if input.is_gst_invoice && !biz.gst_number.trim().is_empty() {
+        draw_mini_icon(&mut layer, "gst", bx + 1.2, by + 1.0, SLATE_TEXT);
+        layer.write_text_rgb(
+            PdfFont::Regular,
+            8.8,
+            bx + 4.2,
+            by,
+            SLATE_TEXT,
+            &format!("GST No. {}", biz.gst_number.trim()),
+        );
+        by -= 4.2;
+    }
 
-    report.y -= 4.0;
-    report.paragraph(bold, 10.0, "BILLED TO");
+    // Right Title + Short Slate Accent Rule + Metadata
+    let heading_size = if input.is_gst_invoice { 21.0 } else { 18.0 };
+    layer.write_right_rgb(PdfFont::Bold, heading_size, RIGHT, 276.5, NAVY, title_label);
+    layer.fill_rect_rgb(RIGHT - 16.0, 271.2, 16.0, 0.85, MUTED);
+
+    let short_date = format_short_invoice_date(inv_date);
+    let meta_x = 143.0f32;
+    draw_mini_icon(&mut layer, "cal", meta_x + 1.2, 265.2, SLATE_TEXT);
+    layer.write_text_rgb(PdfFont::Regular, 8.8, meta_x + 4.2, 264.2, SLATE_TEXT, "Invoice No.");
+    layer.write_text_rgb(PdfFont::Regular, 8.8, 167.5, 264.2, SLATE_TEXT, ":");
+    layer.write_text_rgb(PdfFont::Bold, 8.8, 170.5, 264.2, NAVY, &input.invoice_number);
+
+    draw_mini_icon(&mut layer, "cal", meta_x + 1.2, 259.6, SLATE_TEXT);
+    layer.write_text_rgb(PdfFont::Regular, 8.8, meta_x + 4.2, 258.6, SLATE_TEXT, "Invoice Date");
+    layer.write_text_rgb(PdfFont::Regular, 8.8, 167.5, 258.6, SLATE_TEXT, ":");
+    layer.write_text_rgb(PdfFont::Regular, 8.8, 170.5, 258.6, SLATE_TEXT, &short_date);
+
+    let divider_y = by.min(252.5) - 2.0;
+    layer.draw_line_rgb(LEFT, divider_y, RIGHT, divider_y, 1.15, NAVY);
+
+    // ── 2. BILLED TO Pill + Customer Details + Document Watermark ──
+    let pill_y = divider_y - 12.0;
+    layer.fill_round_rect_rgb(LEFT, pill_y, 35.0, 6.8, 3.4, ICE_BG);
+    layer.fill_circle_rgb(LEFT + 4.2, pill_y + 3.4, 2.2, NAVY);
+    layer.fill_circle_rgb(LEFT + 4.2, pill_y + 4.0, 0.72, WHITE);
+    layer.fill_round_rect_rgb(LEFT + 3.0, pill_y + 2.1, 2.4, 1.0, 0.5, WHITE);
+    layer.write_text_rgb(PdfFont::Bold, 8.5, LEFT + 8.5, pill_y + 2.3, NAVY, "BILLED TO");
+
+    draw_vector_watermark_doc(&mut layer, RIGHT - 19.0, pill_y - 12.0, BORDER, MUTED);
+
+    let mut cy = pill_y - 6.2;
     let bill_title = if input.customer_business_name.trim().is_empty() {
         input.customer_name.clone()
     } else {
         format!("{} ({})", input.customer_business_name, input.customer_name)
     };
-    report.paragraph(bold, 15.0, &bill_title);
-    for (_, size, text) in [
-        optional("", &input.customer_addr1),
-        optional("", &input.customer_addr2),
-        if input.is_gst_invoice {
-            optional("Customer GSTIN: ", &input.customer_gst)
+    for ln in wrap_text(PdfFont::Bold, 11.0, 125.0, &bill_title) {
+        layer.write_text_rgb(PdfFont::Bold, 11.0, LEFT, cy, NAVY, &ln);
+        cy -= 4.6;
+    }
+    for detail in [
+        input.customer_addr1.trim().to_string(),
+        input.customer_addr2.trim().to_string(),
+        if input.is_gst_invoice && !input.customer_gst.trim().is_empty() {
+            format!("GSTIN: {}", input.customer_gst.trim())
         } else {
-            None
+            String::new()
         },
-    ]
-    .into_iter()
-    .flatten()
-    {
-        report.paragraph(regular, size, &text);
-    }
-    report.y -= 7.0;
-
-    let mut bank: Vec<_> = [
-        optional("Bank: ", &input.bank_name),
-        optional("Branch: ", &input.bank_branch),
-        optional("Account No: ", &input.bank_account),
-        optional("IFSC: ", &input.bank_ifsc),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !bank.is_empty() {
-        bank.insert(0, (bold, 12.0, "Bank Details".to_owned()));
-    }
-    if let Some(ref terms) = input.terms {
-        if !terms.trim().is_empty() {
-            bank.push((bold, 10.0, "Terms".to_owned()));
-            bank.push((regular, 9.5, terms.trim().to_owned()));
+    ] {
+        if !detail.is_empty() {
+            for ln in wrap_text(PdfFont::Regular, 9.0, 125.0, &detail) {
+                layer.write_text_rgb(PdfFont::Regular, 9.0, LEFT, cy, SLATE_TEXT, &ln);
+                cy -= 4.0;
+            }
         }
     }
-    let sign = [
-        (bold, 11.0, format!("For {}", biz.name)),
-        (regular, 10.0, "Authorised Signatory".to_owned()),
-    ];
-    let footer_height =
-        invoice_lines_height(&bank, 101.0).max(8.0 + invoice_lines_height(&sign, 65.0));
 
+    // ── 3. Rounded Bordered Item Grid Table (with min 7 visual rows) ──
+    let is_gst = input.is_gst_invoice;
+    let col_widths: Vec<f32> = if is_gst {
+        vec![12.0, 72.0, 22.0, 18.0, 28.0, 30.0]
+    } else {
+        vec![12.0, 94.0, 18.0, 28.0, 30.0]
+    };
+    let col_headers: Vec<&str> = if is_gst {
+        vec!["#", "DESCRIPTION OF GOODS / SERVICES", "HSN", "QTY", "UNIT RATE (Rs.)", "AMOUNT (Rs.)"]
+    } else {
+        vec!["#", "DESCRIPTION OF GOODS / SERVICES", "QTY", "UNIT RATE (Rs.)", "AMOUNT (Rs.)"]
+    };
+    let hdr_h = 8.8f32;
+    let row_h = 8.2f32;
+
+    let draw_grid_header = |l: &mut PdfLayer, top_y: f32| {
+        l.fill_top_round_rect_rgb(LEFT, top_y - hdr_h, WIDTH, hdr_h, 2.0, NAVY);
+        let mut cx = LEFT;
+        for (idx, (&label, &w)) in col_headers.iter().zip(&col_widths).enumerate() {
+            if idx == 0 {
+                let tw = text_width(PdfFont::Bold, 8.0, label);
+                l.write_text_rgb(PdfFont::Bold, 8.0, cx + (w - tw) / 2.0, top_y - 5.4, WHITE, label);
+            } else if idx >= col_widths.len() - 2 {
+                l.write_right_rgb(PdfFont::Bold, 8.0, cx + w - 3.0, top_y - 5.4, WHITE, label);
+            } else if idx == 2 && is_gst {
+                let tw = text_width(PdfFont::Bold, 8.0, label);
+                l.write_text_rgb(PdfFont::Bold, 8.0, cx + (w - tw) / 2.0, top_y - 5.4, WHITE, label);
+            } else if label == "QTY" {
+                let tw = text_width(PdfFont::Bold, 8.0, label);
+                l.write_text_rgb(PdfFont::Bold, 8.0, cx + (w - tw) / 2.0, top_y - 5.4, WHITE, label);
+            } else {
+                l.write_text_rgb(PdfFont::Bold, 8.0, cx + 3.0, top_y - 5.4, WHITE, label);
+            }
+            cx += w;
+        }
+    };
+
+    let mut table_top = (cy - 4.0).min(pill_y - 18.0);
+    draw_grid_header(&mut layer, table_top);
+    let mut cur_y = table_top - hdr_h;
+
+    let display_row_count = input.products.len().max(7);
+    let mut page_table_top = table_top;
+    let mut rows_drawn_on_page = 0usize;
+
+    for row_idx in 0..display_row_count {
+        let mut this_row_h = row_h;
+        let desc_lines: Vec<String> = if let Some(item) = input.products.get(row_idx) {
+            let lines = wrap_text(PdfFont::Regular, 9.0, col_widths[1] - 6.0, &item.desc);
+            this_row_h = row_h.max(lines.len() as f32 * 4.2 + 3.6);
+            lines
+        } else {
+            Vec::new()
+        };
+
+        // Leave generous room on the final page for totals + bank card + footer banner
+        let min_y_guard = if row_idx + 1 == display_row_count { 98.0 } else { 22.0 };
+        if cur_y - this_row_h < min_y_guard && rows_drawn_on_page > 0 {
+            // Close rounded outer box + column verticals on current page
+            let tbl_h = page_table_top - cur_y;
+            let mut vx = LEFT;
+            for w in &col_widths[..col_widths.len() - 1] {
+                vx += w;
+                layer.draw_line_rgb(vx, page_table_top - hdr_h, vx, cur_y, 0.45, BORDER);
+            }
+            layer.stroke_round_rect_rgb(LEFT, cur_y, WIDTH, tbl_h, 2.0, 0.6, BORDER);
+
+            layer = doc.finish_page_and_next(layer);
+            table_top = 280.0;
+            page_table_top = table_top;
+            draw_grid_header(&mut layer, table_top);
+            cur_y = table_top - hdr_h;
+            rows_drawn_on_page = 0;
+        }
+
+        if let Some((item, amt)) = input.products.get(row_idx).zip(line_subtotals.get(row_idx)) {
+            let text_y = cur_y - 5.2;
+            let num_s = (row_idx + 1).to_string();
+            let nw = text_width(PdfFont::Regular, 9.0, &num_s);
+            layer.write_text_rgb(
+                PdfFont::Regular,
+                9.0,
+                LEFT + (col_widths[0] - nw) / 2.0,
+                text_y,
+                SLATE_TEXT,
+                &num_s,
+            );
+            for (li, dln) in desc_lines.iter().enumerate() {
+                layer.write_text_rgb(
+                    PdfFont::Regular,
+                    9.0,
+                    LEFT + col_widths[0] + 3.0,
+                    text_y - li as f32 * 4.2,
+                    NAVY,
+                    dln,
+                );
+            }
+
+            let mut cx = LEFT + col_widths[0] + col_widths[1];
+            if is_gst {
+                let hsn_w = text_width(PdfFont::Regular, 8.8, &item.hsn);
+                layer.write_text_rgb(
+                    PdfFont::Regular,
+                    8.8,
+                    cx + (col_widths[2] - hsn_w) / 2.0,
+                    text_y,
+                    SLATE_TEXT,
+                    &item.hsn,
+                );
+                cx += col_widths[2];
+            }
+            let qty_col_w = if is_gst { col_widths[3] } else { col_widths[2] };
+            let qty_s = if item.unit.trim().is_empty() {
+                format!("{:.2}", item.qty_milli as f64 / 1000.0)
+            } else {
+                format!("{:.2} {}", item.qty_milli as f64 / 1000.0, item.unit.trim())
+            };
+            let qw = text_width(PdfFont::Regular, 8.8, &qty_s);
+            layer.write_text_rgb(
+                PdfFont::Regular,
+                8.8,
+                cx + (qty_col_w - qw) / 2.0,
+                text_y,
+                NAVY,
+                &qty_s,
+            );
+            cx += qty_col_w;
+
+            let rate_col_w = col_widths[col_widths.len() - 2];
+            let rate_s = format_inr_plain(item.rate_paise).replace("Rs. ", "");
+            layer.write_right_rgb(PdfFont::Regular, 9.0, cx + rate_col_w - 3.0, text_y, NAVY, &rate_s);
+            cx += rate_col_w;
+
+            let amt_col_w = col_widths[col_widths.len() - 1];
+            let amt_s = format_inr_plain(*amt).replace("Rs. ", "");
+            layer.write_right_rgb(PdfFont::Bold, 9.0, cx + amt_col_w - 3.0, text_y, NAVY, &amt_s);
+        }
+
+        cur_y -= this_row_h;
+        if row_idx + 1 < display_row_count {
+            layer.draw_line_rgb(LEFT, cur_y, RIGHT, cur_y, 0.45, BORDER);
+        }
+        rows_drawn_on_page += 1;
+    }
+
+    // Finish outer rounded border + vertical column lines for final table segment
+    let tbl_h = page_table_top - cur_y;
+    let mut vx = LEFT;
+    for w in &col_widths[..col_widths.len() - 1] {
+        vx += w;
+        layer.draw_line_rgb(vx, page_table_top - hdr_h, vx, cur_y, 0.45, BORDER);
+    }
+    layer.stroke_round_rect_rgb(LEFT, cur_y, WIDTH, tbl_h, 2.0, 0.6, BORDER);
+
+    // ── 4. Amount in Words Card (Left) + Subtotal & Dark TOTAL AMOUNT Bar (Right) ──
+    let block_top = cur_y - 6.0;
     let words = number_to_words_indian(grand_total_paise);
-    let words_lines = wrap_text(regular, 11.0, 94.0, &words);
-    let mut amounts: Vec<(String, i64)> = vec![("Subtotal:".to_owned(), subtotal_paise)];
+    let words_lines = wrap_text(PdfFont::Regular, 8.5, 68.0, &words);
+    let words_box_h = (words_lines.len() as f32 * 4.1 + 10.5).max(17.5);
+    let words_box_bot = block_top - words_box_h;
+    layer.stroke_round_rect_rgb(LEFT, words_box_bot, 98.0, words_box_h, 2.4, 0.6, BORDER);
+    let badge_cx = LEFT + 9.2;
+    let badge_cy = words_box_bot + words_box_h / 2.0;
+    layer.fill_circle_rgb(badge_cx, badge_cy, 4.4, NAVY);
+    draw_vector_rupee(&mut layer, badge_cx, badge_cy, 1.0, WHITE);
+    layer.write_text_rgb(
+        PdfFont::Bold,
+        8.2,
+        LEFT + 17.0,
+        block_top - 6.0,
+        NAVY,
+        "AMOUNT IN WORDS",
+    );
+    for (li, wln) in words_lines.iter().enumerate() {
+        layer.write_text_rgb(
+            PdfFont::Regular,
+            8.5,
+            LEFT + 17.0,
+            block_top - 11.2 - li as f32 * 4.1,
+            SLATE_TEXT,
+            wln,
+        );
+    }
+
+    // Totals right column
+    let tot_x = RIGHT - 74.0;
+    let tot_w = 74.0f32;
+    let mut ty = block_top - 4.0;
+    let mut charge_rows: Vec<(String, String)> = vec![("Subtotal".to_owned(), format_inr_plain(subtotal_paise))];
     if input.discount_paise > 0 {
-        amounts.push(("Discount:".to_owned(), -input.discount_paise));
+        charge_rows.push(("Discount".to_owned(), format!("-{}", format_inr_plain(input.discount_paise))));
     }
     if input.transportation_cost_paise > 0 {
-        amounts.push(("Transport:".to_owned(), input.transportation_cost_paise));
+        charge_rows.push(("Transport".to_owned(), format_inr_plain(input.transportation_cost_paise)));
     }
     if cgst_paise > 0 {
-        amounts.push((format!("CGST ({:.2}%):", cgst_bps as f64 / 100.0), cgst_paise));
+        charge_rows.push((format!("CGST ({:.2}%)", cgst_bps as f64 / 100.0), format_inr_plain(cgst_paise)));
     }
     if sgst_paise > 0 {
-        amounts.push((format!("SGST ({:.2}%):", sgst_bps as f64 / 100.0), sgst_paise));
+        charge_rows.push((format!("SGST ({:.2}%)", sgst_bps as f64 / 100.0), format_inr_plain(sgst_paise)));
     }
     if igst_paise > 0 {
-        amounts.push((format!("IGST ({:.2}%):", igst_bps as f64 / 100.0), igst_paise));
+        charge_rows.push((format!("IGST ({:.2}%)", igst_bps as f64 / 100.0), format_inr_plain(igst_paise)));
     }
-    let paid_extra = if input.paid_amount_paise > 0 { 6.0 } else { 0.0 };
-    let summary_height =
-        (9.0 + paid_extra + 5.3 * amounts.len() as f32).max(words_lines.len() as f32 * 5.0);
-
-    if input.is_gst_invoice {
-        let columns = [
-            Column::number("#", 9.0),
-            Column::text("Description of goods / services", 73.0),
-            Column::text("HSN", 21.0),
-            Column::number("Qty", 21.0),
-            Column::number("Unit rate (Rs.)", 28.0),
-            Column::number("Amount (Rs.)", 30.0).emphasized(),
-        ];
-        let mut table = ReportTable::new("", &columns);
-        for (index, (item, amount)) in input.products.iter().zip(line_subtotals).enumerate() {
-            if index + 1 == input.products.len() {
-                report.reserve(34.0 + summary_height + footer_height);
-            }
-            let qty_label = if item.unit.trim().is_empty() {
-                format!("{:.2}", item.qty_milli as f64 / 1000.0)
-            } else {
-                format!("{:.2} {}", item.qty_milli as f64 / 1000.0, item.unit.trim())
-            };
-            table.row(
-                &mut report,
-                &[
-                    (index + 1).to_string(),
-                    item.desc.clone(),
-                    item.hsn.clone(),
-                    qty_label,
-                    format_inr_plain(item.rate_paise).replace("Rs. ", ""),
-                    format_inr_plain(*amount).replace("Rs. ", ""),
-                ],
-                false,
-            );
-        }
-    } else {
-        let columns = [
-            Column::number("#", 9.0),
-            Column::text("Description of goods / services", 92.0),
-            Column::number("Qty", 23.0),
-            Column::number("Unit rate (Rs.)", 28.0),
-            Column::number("Amount (Rs.)", 30.0).emphasized(),
-        ];
-        let mut table = ReportTable::new("", &columns);
-        for (index, (item, amount)) in input.products.iter().zip(line_subtotals).enumerate() {
-            if index + 1 == input.products.len() {
-                report.reserve(34.0 + summary_height + footer_height);
-            }
-            let qty_label = if item.unit.trim().is_empty() {
-                format!("{:.2}", item.qty_milli as f64 / 1000.0)
-            } else {
-                format!("{:.2} {}", item.qty_milli as f64 / 1000.0, item.unit.trim())
-            };
-            table.row(
-                &mut report,
-                &[
-                    (index + 1).to_string(),
-                    item.desc.clone(),
-                    qty_label,
-                    format_inr_plain(item.rate_paise).replace("Rs. ", ""),
-                    format_inr_plain(*amount).replace("Rs. ", ""),
-                ],
-                false,
-            );
-        }
+    for (lbl, val) in &charge_rows {
+        layer.write_text_rgb(PdfFont::Bold, 9.0, tot_x + 2.0, ty, NAVY, lbl);
+        layer.write_right_rgb(PdfFont::Regular, 9.0, RIGHT - 2.0, ty, NAVY, val);
+        ty -= 5.2;
     }
-    report.y -= 8.0;
-
-    report.reserve(summary_height + footer_height + 16.0);
-    let start = report.y;
-    let mut words_y = start;
-    report.layer.write_text(bold, 11.0, LEFT, words_y, "Amount in Words:");
-    for line in words_lines {
-        words_y -= 5.0;
-        report.layer.write_text(regular, 11.0, LEFT, words_y, &line);
-    }
-
-    let mut totals_y = start;
-    let totals_left = right - 81.0;
-    for (label, amount) in amounts {
-        report.layer.write_text(regular, 11.0, totals_left + 3.0, totals_y, &label);
-        report.layer.write_right(regular, 11.0, right - 3.0, totals_y, &format_inr_plain(amount));
-        totals_y -= 5.3;
-    }
-    report.layer.fill_gray(totals_left, totals_y - 6.0, 81.0, 9.0, 0.91);
-    report.layer.draw_line(totals_left, totals_y + 3.0, right, totals_y + 3.0);
-    report.layer.write_text(bold, 12.0, totals_left + 3.0, totals_y - 1.0, "Grand Total:");
-    report.layer.write_right(bold, 12.0, right - 3.0, totals_y - 1.0, &format_inr_plain(grand_total_paise));
+    let bar_h = 9.5f32;
+    let bar_bot = ty - 6.5;
+    layer.fill_round_rect_rgb(tot_x, bar_bot, tot_w, bar_h, 2.0, NAVY);
+    layer.write_text_rgb(PdfFont::Bold, 9.5, tot_x + 3.5, bar_bot + 3.3, WHITE, "TOTAL AMOUNT");
+    layer.write_right_rgb(
+        PdfFont::Bold,
+        10.2,
+        RIGHT - 3.5,
+        bar_bot + 3.2,
+        WHITE,
+        &format_inr_plain(grand_total_paise),
+    );
     if input.paid_amount_paise > 0 {
-        totals_y -= 10.0;
-        report.layer.write_text(regular, 10.5, totals_left + 3.0, totals_y, "Paid:");
-        report.layer.write_right(regular, 10.5, right - 3.0, totals_y, &format_inr_plain(input.paid_amount_paise));
+        layer.write_text_rgb(PdfFont::Regular, 8.5, tot_x + 2.0, bar_bot - 4.8, SLATE_TEXT, "Paid");
+        layer.write_right_rgb(
+            PdfFont::Bold,
+            8.5,
+            RIGHT - 2.0,
+            bar_bot - 4.8,
+            NAVY,
+            &format_inr_plain(input.paid_amount_paise),
+        );
     }
 
-    report.y = (totals_y - 7.0).min(words_y) - 9.0;
-    report.reserve(footer_height + 6.0);
-    report.rule();
-    invoice_text(&mut report.layer, LEFT, report.y, 101.0, false, &bank);
-    report.layer.draw_line(right - 62.0, report.y - 3.0, right, report.y - 3.0);
-    invoice_text(&mut report.layer, right - 65.0, report.y - 8.0, 65.0, true, &sign);
-    report.finish()
+    // ── 5. Soft Ice-Blue Bank Details Card + Dark Footer Pill ──
+    let footer_y = 11.0f32;
+    let footer_h = 13.5f32;
+    let bank_y = footer_y + footer_h + 4.5;
+    let bank_h = 26.0f32;
+
+    layer.fill_round_rect_rgb(LEFT, bank_y, WIDTH, bank_h, 2.8, ICE_BG);
+    draw_vector_bank_icon(&mut layer, LEFT + 14.5, bank_y + bank_h / 2.0, NAVY);
+
+    let bkx = LEFT + 33.0;
+    let mut bky = bank_y + bank_h - 6.2;
+    layer.write_text_rgb(PdfFont::Bold, 8.5, bkx, bky, NAVY, "BANK DETAILS");
+    bky -= 4.8;
+    let bank_name_val = if input.bank_name.trim().is_empty() {
+        "N/A".to_string()
+    } else if input.bank_branch.trim().is_empty() {
+        input.bank_name.trim().to_string()
+    } else {
+        format!("{} ({})", input.bank_name.trim(), input.bank_branch.trim())
+    };
+    let bank_ac_val = if input.bank_account.trim().is_empty() {
+        "N/A".to_string()
+    } else {
+        input.bank_account.trim().to_string()
+    };
+    let bank_ifsc_val = if input.bank_ifsc.trim().is_empty() {
+        "N/A".to_string()
+    } else {
+        input.bank_ifsc.trim().to_string()
+    };
+
+    for (k, v) in [
+        ("Bank Name", bank_name_val.as_str()),
+        ("A/C No.", bank_ac_val.as_str()),
+        ("IFSC Code", bank_ifsc_val.as_str()),
+        ("A/C Holder Name", biz.name.trim()),
+    ] {
+        layer.write_text_rgb(PdfFont::Bold, 8.0, bkx, bky, NAVY, k);
+        layer.write_text_rgb(PdfFont::Regular, 8.0, bkx + 24.5, bky, SLATE_TEXT, ":");
+        let truncated: String = v.chars().take(54).collect();
+        layer.write_text_rgb(PdfFont::Regular, 8.0, bkx + 27.5, bky, SLATE_TEXT, &truncated);
+        bky -= 4.2;
+    }
+
+    // Authorised Signatory cleanly on right side inside bank panel
+    layer.write_right_rgb(
+        PdfFont::Bold,
+        8.5,
+        RIGHT - 5.0,
+        bank_y + bank_h - 6.2,
+        NAVY,
+        &format!("For {}", biz.name.trim()),
+    );
+    layer.draw_line_rgb(RIGHT - 48.0, bank_y + 7.5, RIGHT - 5.0, bank_y + 7.5, 0.45, BORDER);
+    layer.write_right_rgb(PdfFont::Regular, 7.8, RIGHT - 5.0, bank_y + 3.8, SLATE_TEXT, "Authorised Signatory");
+
+    // Dark Footer Banner
+    layer.fill_round_rect_rgb(LEFT, footer_y, WIDTH, footer_h, 2.8, NAVY);
+    layer.fill_circle_rgb(LEFT + 10.0, footer_y + footer_h / 2.0, 4.2, WHITE);
+    layer.stroke_round_rect_rgb(LEFT + 8.0, footer_y + footer_h / 2.0 - 1.3, 4.0, 2.6, 0.4, 0.65, NAVY);
+    layer.write_text_rgb(
+        PdfFont::Regular,
+        8.8,
+        LEFT + 18.0,
+        footer_y + 7.8,
+        WHITE,
+        "Generated with Hisab Desktop",
+    );
+    layer.write_text_rgb(
+        PdfFont::Regular,
+        8.5,
+        LEFT + 18.0,
+        footer_y + 3.4,
+        MUTED,
+        "Business Accounting & Billing Software",
+    );
+    layer.draw_line_rgb(RIGHT - 58.0, footer_y + 3.0, RIGHT - 58.0, footer_y + footer_h - 3.0, 0.45, SLATE_TEXT);
+    layer.fill_circle_rgb(RIGHT - 48.5, footer_y + footer_h / 2.0, 3.8, WHITE);
+    draw_mini_icon(&mut layer, "phone", RIGHT - 48.5, footer_y + footer_h / 2.0, NAVY);
+    let phone_right = if biz.phone.trim().is_empty() {
+        "Hisab Offline"
+    } else {
+        biz.phone.trim()
+    };
+    layer.write_right_rgb(PdfFont::Bold, 11.0, RIGHT - 6.0, footer_y + 5.2, WHITE, phone_right);
+
+    doc.finish(layer)
 }
 
 pub fn list_invoices(conn: &Connection, limit: i64) -> AppResult<Vec<InvoiceRecord>> {
