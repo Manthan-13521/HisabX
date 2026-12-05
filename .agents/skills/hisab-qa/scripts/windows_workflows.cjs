@@ -10,7 +10,7 @@ const {chromium} = require(path.join(root,'playwright-core'));
 const runId = process.env.HISAB_QA_RUN_ID;
 assert.match(runId || '', /^[a-zA-Z0-9_-]{1,64}$/, 'Set a unique HISAB_QA_RUN_ID');
 const data = path.join(root, 'hisab-qa-data-'+runId);
-const executable = path.join(root, 'release-acceptance', 'hisab-desktop.exe');
+const executable = process.env.HISAB_QA_EXECUTABLE || path.join(root, 'release-acceptance', 'hisab-desktop.exe');
 const artifactDir = path.join(root, 'hisab-qa-artifacts-'+runId);
 const mainDb = path.join(data,'data','hisab.db');
 const report = {appSha256: createHash('sha256').update(fs.readFileSync(executable)).digest('hex'), cases:[], routes:{}, browserErrors:[]};
@@ -18,8 +18,8 @@ assert.match(process.env.HISAB_QA_EXPECTED_SHA256 || '', /^[a-f0-9]{64}$/);
 assert.equal(report.appSha256,process.env.HISAB_QA_EXPECTED_SHA256,'Application hash mismatch');
 const port = 9564;
 const phase=process.env.HISAB_QA_PHASE || 'full';
-assert.ok(['full','supplier'].includes(phase));
-const customer = phase==='supplier'?'QA Fan Supplier':'Campaign Electricals';
+assert.ok(['full','supplier','monitoring','holds','smoke','eligible'].includes(phase));
+const customer = phase==='supplier'?'QA Fan Supplier':phase==='eligible'?'QA Settled Cleanup Party':'Campaign Electricals';
 const pin = 'CampaignDemo#42';
 const initialPin = 'SyntheticQABootstrap#1';
 const initialHash = '$argon2id$v=19$m=19456,t=2,p=1$//nA7tgKaGj/PxCwNjTfYQ$Z8rrG0vLbh037Lut7JVCk7Ge0znVpV2UVb6RHv7n6sk';
@@ -77,7 +77,10 @@ function auditSnapshot() {
     assert.equal(Object.values(db.prepare('PRAGMA integrity_check').get())[0],'ok');
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
     const memory=desktop&&desktop.exitCode===null?ps(`Get-Process -Id ${desktop.pid} -ErrorAction Stop | Select-Object WorkingSet64,PrivateMemorySize64,HandleCount | ConvertTo-Json -Compress`):null;
-    return {tables,memory};
+    const files={};
+    const walk=dir=>{if(!fs.existsSync(dir))return;for(const e of fs.readdirSync(dir,{withFileTypes:true})) {const file=path.join(dir,e.name);assert.ok(!e.isSymbolicLink(),'Unexpected symlink in test files');if(e.isDirectory())walk(file);else if(e.isFile())files[path.relative(data,file)]=createHash('sha256').update(fs.readFileSync(file)).digest('hex')}};
+    walk(path.join(data,'attachments'));walk(path.join(data,'backups'));
+    return {tables,memory,files};
   } finally {db.close()}
 }
 
@@ -99,7 +102,7 @@ async function run(name, action) {
     if (page) await page.screenshot({path:path.join(root,`hisab-qa-${runId}-failure-${report.cases.length}.png`),timeout:2000}).catch(()=>{});
     return false;
   } finally {
-    fs.writeFileSync(path.join(root,'hisab-qa-progress-'+runId+'-'+phase+'.json'),JSON.stringify(report,null,2));
+    fs.writeFileSync(path.join(root,'hisab-qa-progress-'+runId+'-'+phase+(process.env.HISAB_QA_ATTEMPT||'')+'.json'),JSON.stringify(report,null,2));
   }
 }
 
@@ -204,7 +207,148 @@ async function supplierPhase() {
   });
 }
 
+async function monitoringPhase() {
+  assert.ok(fs.existsSync(mainDb),'Requires completed synthetic full phase');
+  await launch();
+  report.ipcHook=await page.evaluate(()=>{
+    const host=window.__TAURI_INTERNALS__;
+    const d=host&&Object.getOwnPropertyDescriptor(host,'invoke');
+    if(!d||(!d.writable&&!d.set))return {available:false,reason:'invoke property is not writable'};
+    const original=host.invoke;
+    window.__hisabQaIpc=[];
+    host.invoke=async function(cmd,...args){
+      const t=performance.now();
+      try {const result=await original.call(this,cmd,...args);window.__hisabQaIpc.push({command:cmd,status:'resolved',elapsedMs:performance.now()-t});return result}
+      catch(error){window.__hisabQaIpc.push({command:cmd,status:'rejected',elapsedMs:performance.now()-t});throw error}
+    };
+    return {available:host.invoke!==original};
+  });
+  await login();
+  const stable=snap=>Object.fromEntries(Object.entries(snap.tables).filter(([name])=>name!=='auth_sessions'));
+  report.actions=[];
+  const act=async(label,fn)=>{
+    const before=auditSnapshot();await fn();const after=auditSnapshot();
+    assert.deepEqual(stable(after),stable(before),label+' changed persistent business records');
+    report.actions.push({label,before,after});
+  };
+  await run('partial payment cancellation and empty submission have no business side effects',async()=>{
+    await act('open customer',()=>openCustomer());
+    await act('open payment',()=>button('Add Payment').click());
+    const d=page.getByRole('dialog');
+    await act('fill payment',()=>d.locator('#pay-amt').fill('999.99'));
+    await act('cancel payment',()=>button('Cancel',d).click());
+    await d.waitFor({state:'hidden'});
+    await act('reopen payment',()=>button('Add Payment').click());
+    await act('submit empty payment',()=>button('Save Payment',page.getByRole('dialog')).click());
+    assert.ok(await page.getByRole('dialog').isVisible());
+    await act('cancel invalid payment',()=>button('Cancel',page.getByRole('dialog')).click());
+  });
+  await run('100 dashboard and analysis navigations preserve all business tables',async()=>{
+    report.resourceSamples=[];
+    for(let i=0;i<100;i++) {
+      await act('navigation-'+i,()=>go(i%2?'dashboard':'analytics',i%2?'Dashboard':'Business Analysis'));
+      report.resourceSamples.push({iteration:i,memory:auditSnapshot().memory});
+    }
+    report.resourceLimit='Finite workload samples; not proof of absence of long-term leaks';
+  });
+  if(report.ipcHook.available) {
+    report.ipcEvents=await page.evaluate(()=>window.__hisabQaIpc);
+    assert.ok(report.ipcEvents.some(e=>e.command==='cmd_get_analysis'),'IPC hook did not observe real analysis command');
+  }
+}
+
+async function holdsPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  report.fileEvents=[];
+  const watcher=fs.watch(data,{recursive:true,persistent:false},(event,name)=>report.fileEvents.push({event,path:String(name)}));
+  watcher.on('error',error=>{report.fileMonitorError=String(error)});
+  const customerState=()=>{const db=new DatabaseSync(mainDb,{readOnly:true});try{return {...db.prepare('SELECT id,legal_hold,current_due_paise FROM customers WHERE name=?').get(customer)}}finally{db.close()}};
+  if(process.env.HISAB_QA_ONLY!=='zero') await run('legal hold blocks reset while preserving exact protected record hashes',async()=>{
+    await openCustomer(); const before=dbSnapshot();
+    await button('Manage Records').click();
+    const d=page.getByRole('dialog');
+    await d.getByPlaceholder('Hold reason (optional)').fill('Synthetic QA protection');
+    await button('Enable Hold',d).click(); await toast('Legal Hold enabled');
+    assert.equal(customerState().legal_hold,1);
+    await button('Preview Impact',d).click();
+    await d.getByText('Blocked',{exact:true}).waitFor();
+    assert.deepEqual(dbSnapshot(),before);
+    report.protectedTables=auditSnapshot().tables;
+    await button('Release Hold',d).click();await toast('Legal Hold removed');
+    assert.equal(customerState().legal_hold,0);
+    assert.deepEqual(dbSnapshot(),before);
+    await page.keyboard.press('Escape');
+  });
+  await run('fresh-zero reset rejects outstanding party without record changes',async()=>{
+    await openCustomer();const before=auditSnapshot();
+    await button('Manage Records').click();const d=page.getByRole('dialog');
+    await d.getByRole('button',{name:/B\. Fresh Start/}).click();
+    await button('Preview Impact',d).click();await d.getByText('Blocked',{exact:true}).waitFor();
+    const after=auditSnapshot();for(const [name,value] of Object.entries(before.tables)){if(!['auth_sessions','data_cleanup_previews'].includes(name))assert.deepEqual(after.tables[name],value,name)}
+    assert.equal(after.tables.data_cleanup_previews.count,before.tables.data_cleanup_previews.count+1);
+    await page.keyboard.press('Escape');
+  });
+}
+
+async function eligiblePhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  const setup=await run('create settled historical party using UI payments',async()=>{
+    const existing=dbSnapshot().customers.find(c=>c.name===customer);
+    if(!existing)await addCustomer(customer);await openCustomer();
+    for(const type of ['received','paid']) {
+      const probe=new DatabaseSync(mainDb,{readOnly:true});let prior;
+      try{prior=probe.prepare('SELECT t.* FROM transactions t JOIN customers c ON c.id=t.customer_id WHERE c.name=? AND t.transaction_type=?').all(customer,type)}finally{probe.close()}
+      if(prior.length){assert.equal(prior.length,1);assert.equal(prior[0].amount_paise,1051);assert.ok(prior[0].tx_date.startsWith('2016-03-31'));continue}
+
+      await button('Add Payment').click();const d=page.getByRole('dialog');
+      await d.locator('#pay-type').selectOption(type);
+      await d.locator('#pay-amt').fill('10.51');await d.locator('#pay-date').fill('2016-03-31');
+      await button('Save Payment',d).click();
+      await Promise.race([d.waitFor({state:'hidden'}),button('Confirm Separate Payment',d).waitFor()]);
+      if(await d.isVisible())await button('Confirm Separate Payment',d).click();
+      await d.waitFor({state:'hidden'});
+    }
+    assert.equal(dbSnapshot().customers.find(c=>c.name===customer).current_due_paise,0);
+  });if(!setup)return;
+  await run('settled reset removes exactly eligible IDs and preserves unrelated rows',async()=>{
+    const db=new DatabaseSync(mainDb,{readOnly:true});let rows,id,eligible;
+    try {
+      id=db.prepare('SELECT id FROM customers WHERE name=?').get(customer).id;
+      rows=db.prepare('SELECT * FROM transactions ORDER BY id').all();
+      eligible=rows.filter(r=>r.customer_id===id);assert.equal(eligible.length,2);
+      assert.ok(eligible.every(r=>r.tx_date.startsWith('2016-03-31')));
+      await require('node:sqlite').backup(db,path.join(artifactDir,'eligible-before.db'));
+    }finally{db.close()}
+    const before=dbSnapshot();await openCustomer();await button('Manage Records').click();
+    const d=page.getByRole('dialog');await d.getByRole('button',{name:/B\. Fresh Start/}).click();
+    await button('Preview Impact',d).click();const execute=button('Execute Permanent Cleanup',d);await execute.waitFor();
+    assert.ok(await execute.isDisabled());await d.getByRole('checkbox').check();
+    await d.getByPlaceholder('Owner PIN / Password *',{exact:true}).fill(pin);
+    await d.getByPlaceholder('Type DELETE PERMANENTLY *',{exact:true}).fill('DELETE PERMANENTLY');
+    await execute.click();await d.waitFor({state:'hidden'});
+    const after=dbSnapshot();assert.deepEqual(after.customers,before.customers);
+    const check=new DatabaseSync(mainDb,{readOnly:true});
+    try {const actual=check.prepare('SELECT * FROM transactions ORDER BY id').all();assert.deepEqual(actual,rows.filter(r=>r.customer_id!==id));}finally{check.close()}
+    const sum=rs=>rs.reduce((a,r)=>[a[0]+r.debit_paise,a[1]+r.credit_paise],[0,0]);
+    assert.deepEqual(sum(after.journal),sum(before.journal));
+    assert.deepEqual(after.receipts,before.receipts);assert.deepEqual(after.invoices,before.invoices);
+    report.deletion={eligibleIds:eligible.map(r=>r.id),protectedIds:rows.filter(r=>r.customer_id!==id).map(r=>r.id)};
+  });
+}
+
 async function main() {
+  if(phase==='eligible') return eligiblePhase();
+  if(phase==='smoke') {
+    assert.ok(fs.existsSync(mainDb));await launch();await login();
+    await run('rebuilt payload opens preserved database and all main pages',async()=>{
+      const before=dbSnapshot();
+      for(const [route,label] of [['customers','Customers'],['sales','Sales & Product Transactions'],['payments','Payments'],['labour','Payroll & Attendance'],['analytics','Business Analysis'],['settings','Business Settings'],['dashboard','Dashboard']])await go(route,label);
+      assert.deepEqual(dbSnapshot(),before);
+    });return;
+  }
+
+  if(phase==='holds') return holdsPhase();
+  if(phase==='monitoring') return monitoringPhase();
   if(phase==='supplier') return supplierPhase();
   assert.equal(fs.existsSync(data), false, 'Require a fresh isolated campaign directory');
   fs.mkdirSync(artifactDir);
@@ -518,6 +662,6 @@ async function main() {
 }
 main().catch(error=>{report.fatal=String(error)}).finally(async()=>{
   try{await close()}catch(error){report.cleanupError=String(error)}
-  fs.writeFileSync(path.join(root,'hisab-qa-results-'+runId+'-'+phase+'.json'),JSON.stringify(report,null,2));
+  fs.writeFileSync(path.join(root,'hisab-qa-results-'+runId+'-'+phase+(process.env.HISAB_QA_ATTEMPT||'')+'.json'),JSON.stringify(report,null,2));
   process.exitCode=report.fatal||report.cleanupError||report.cases.some(c=>c.status==='FAIL')?1:0;
 });
