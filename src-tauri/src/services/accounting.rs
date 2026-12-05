@@ -440,11 +440,8 @@ fn consolidate_candidate_journals_in_tx(
             idempotency_key, consolidation_key, created_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 0, NULL, ?7, ?8, ?8, ?9)",
     )?;
-    let mut st_find_dr = tx.prepare_cached(
-        "SELECT id FROM journal_lines WHERE entry_id = ?1 AND account_id = ?2 AND debit_paise > 0 LIMIT 1",
-    )?;
-    let mut st_find_cr = tx.prepare_cached(
-        "SELECT id FROM journal_lines WHERE entry_id = ?1 AND account_id = ?2 AND credit_paise > 0 LIMIT 1",
+    let mut st_existing_lines = tx.prepare_cached(
+        "SELECT id, account_id, debit_paise FROM journal_lines WHERE entry_id = ?1",
     )?;
     let mut st_upd_dr = tx.prepare_cached("UPDATE journal_lines SET debit_paise = debit_paise + ?1 WHERE id = ?2")?;
     let mut st_upd_cr = tx.prepare_cached("UPDATE journal_lines SET credit_paise = credit_paise + ?1 WHERE id = ?2")?;
@@ -457,7 +454,17 @@ fn consolidate_candidate_journals_in_tx(
         let cons_key = format!("CONS:{}:{}:{}", edate, stype, comp);
         let existing_id: Option<String> = st_find_cons.query_row([&cons_key], |r| r.get(0)).optional()?;
 
+        let mut existing_lines = BTreeMap::new();
         let cons_entry_id = if let Some(eid) = existing_id {
+            // Load this entry's few lines once. Filtering by account here can make SQLite
+            // scan all lines in that account for every consolidated journal.
+            let rows = st_existing_lines.query_map([&eid], |row| {
+                Ok(((row.get::<_, String>(1)?, row.get::<_, i64>(2)? > 0), row.get::<_, String>(0)?))
+            })?;
+            for row in rows {
+                let (key, id) = row?;
+                existing_lines.entry(key).or_insert(id);
+            }
             eid
         } else {
             let entry_no = next_entry_no;
@@ -484,22 +491,17 @@ fn consolidate_candidate_journals_in_tx(
         touched_journals += 1;
 
         for (acc_id, (dr_add, cr_add)) in g.acc_totals {
-            if dr_add > 0 {
-                let existing_dr: Option<String> =
-                    st_find_dr.query_row(params![cons_entry_id, acc_id], |r| r.get(0)).optional()?;
-                if let Some(lid) = existing_dr {
-                    st_upd_dr.execute(params![dr_add, lid])?;
-                } else {
-                    st_ins_line.execute(params![Uuid::new_v4().to_string(), cons_entry_id, acc_id, dr_add, 0])?;
+            for (is_debit, amount) in [(true, dr_add), (false, cr_add)] {
+                if amount == 0 {
+                    continue;
                 }
-            }
-            if cr_add > 0 {
-                let existing_cr: Option<String> =
-                    st_find_cr.query_row(params![cons_entry_id, acc_id], |r| r.get(0)).optional()?;
-                if let Some(lid) = existing_cr {
-                    st_upd_cr.execute(params![cr_add, lid])?;
+                let key = (acc_id.clone(), is_debit);
+                if let Some(id) = existing_lines.get(&key) {
+                    let update = if is_debit { &mut st_upd_dr } else { &mut st_upd_cr };
+                    update.execute(params![amount, id])?;
                 } else {
-                    st_ins_line.execute(params![Uuid::new_v4().to_string(), cons_entry_id, acc_id, 0, cr_add])?;
+                    let (dr, cr) = if is_debit { (amount, 0) } else { (0, amount) };
+                    st_ins_line.execute(params![Uuid::new_v4().to_string(), cons_entry_id, acc_id, dr, cr])?;
                 }
             }
         }

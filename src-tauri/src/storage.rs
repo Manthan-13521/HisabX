@@ -651,7 +651,7 @@ pub fn find_duplicate_payment_candidates(
              FROM transactions t
              JOIN customers c ON c.id = t.customer_id
              WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
-               AND LOWER(t.reference_no) = LOWER(?1)
+               AND t.reference_no != '' AND LOWER(t.reference_no) = LOWER(?1)
              LIMIT 5",
         )?;
         for r in st

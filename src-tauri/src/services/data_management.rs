@@ -15,7 +15,7 @@ use crate::services::housekeeping::{
     dir_size_bytes, measure_temp_bytes, run_automatic_housekeeping,
 };
 use crate::services::labour::{compute_attendance_day_earned, compute_worker_ledger_totals};
-use crate::services::retention_policy::get_retention_policy_snapshot;
+use crate::services::retention_policy::{get_retention_policy_snapshot, RetentionPolicySnapshot};
 use crate::services::{ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms, parse_date_key};
 use crate::state::AppState;
 use chrono::{Duration, Utc};
@@ -257,6 +257,26 @@ fn protected_gst_tx_ids(conn: &Connection) -> AppResult<HashSet<String>> {
     Ok(set)
 }
 
+fn party_has_retained_invoice(conn: &Connection, party_id: &str, policy: &RetentionPolicySnapshot) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invoices WHERE customer_id = ?1
+         AND ((is_gst_invoice = 1 AND invoice_date >= ?2) OR invoice_date >= ?3))",
+        params![party_id, policy.effective_statutory_cutoff_date, policy.companies_act_earliest_deletable_date],
+        |row| row.get(0),
+    )?)
+}
+
+fn worker_has_retained_payroll(conn: &Connection, worker_id: &str, cutoff: &str) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM labour_payments WHERE labour_id = ?1 AND payment_date >= ?2)
+          OR EXISTS(SELECT 1 FROM labour_advance_entries WHERE staff_id = ?1 AND entry_date >= ?2)
+          OR EXISTS(SELECT 1 FROM labour_attendance WHERE labour_id = ?1 AND att_date >= ?2)
+          OR EXISTS(SELECT 1 FROM labour_monthly_summaries WHERE labour_id = ?1 AND year_month >= substr(?2, 1, 7))",
+        params![worker_id, cutoff],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn get_cleanup_generation(conn: &Connection) -> i64 {
     conn.query_row(
         "SELECT value FROM app_metadata WHERE key = 'cleanup_generation'",
@@ -269,31 +289,35 @@ pub fn get_cleanup_generation(conn: &Connection) -> i64 {
 }
 
 fn compute_snapshot_hash(conn: &Connection) -> AppResult<String> {
-    let (tx_cnt, tx_sum): (i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(amount_paise), 0) FROM transactions",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let (exp_cnt, exp_sum): (i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(amount_paise), 0) FROM expenses",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let (cust_cnt, cust_due_sum, hold_cnt): (i64, i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(current_due_paise), 0), COALESCE(SUM(legal_hold), 0) FROM customers",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    let inv_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM invoices", [], |r| r.get(0))?;
-    let closed_cnt: i64 =
-        conn.query_row("SELECT COUNT(*) FROM closed_financial_periods", [], |r| r.get(0))?;
-    let gen = get_cleanup_generation(conn);
-
-    let payload = format!(
-        "{tx_cnt}:{tx_sum}:{exp_cnt}:{exp_sum}:{cust_cnt}:{cust_due_sum}:{hold_cnt}:{inv_cnt}:{closed_cnt}:{gen}"
-    );
     let mut hasher = Sha256::new();
-    hasher.update(payload.as_bytes());
+    hasher.update(get_cleanup_generation(conn).to_le_bytes());
+    let policy = get_retention_policy_snapshot(conn)?;
+    hasher.update(policy.effective_statutory_cutoff_date.as_deref().unwrap_or_default().as_bytes());
+    hasher.update(policy.companies_act_earliest_deletable_date.as_deref().unwrap_or_default().as_bytes());
+    // A delete preview authorizes the state the owner saw, including edits that leave
+    // row counts and total balances unchanged. Length delimit fields for stable hashing.
+    for sql in [
+        "SELECT json_array(entity_type, gst_registration_type) FROM business_profile WHERE id=1",
+        "SELECT json_array(id, updated_at, tx_date, category, doc_kind, is_reversed, reversal_of_tx_id, receipt_attachment_id) FROM transactions ORDER BY rowid",
+        "SELECT json_array(id, updated_at, expense_date, is_reversed, receipt_attachment_id) FROM expenses ORDER BY rowid",
+        "SELECT json_array(id, updated_at, current_due_paise, legal_hold) FROM customers ORDER BY rowid",
+        "SELECT json_array(id, linked_sale_tx_id, customer_id, invoice_date, is_gst_invoice) FROM invoices ORDER BY rowid",
+        "SELECT json_array(period_key, start_date, end_date) FROM closed_financial_periods ORDER BY rowid",
+        "SELECT json_array(id, updated_at, wage_type, salary_paise, legal_hold, opening_net_balance_paise) FROM labour_staff ORDER BY rowid",
+        "SELECT json_array(id, labour_id, att_date, status, overtime_paise, daily_rate_snapshot_paise, updated_at) FROM labour_attendance ORDER BY rowid",
+        "SELECT json_array(id, updated_at, earned_wages_paise, retention_purged_at) FROM labour_monthly_summaries ORDER BY rowid",
+        "SELECT json_array(id, labour_id, payment_date, net_paid_paise, is_reversed) FROM labour_payments ORDER BY rowid",
+        "SELECT json_array(id, staff_id, entry_date, amount_paise, is_reversed, updated_at) FROM labour_advance_entries ORDER BY rowid",
+    ] {
+        hasher.update(sql.as_bytes());
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let value: &str = row.get_ref(0)?.as_str().map_err(|e| AppError::Database(e.to_string()))?;
+            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(value.as_bytes());
+        }
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -373,6 +397,8 @@ pub fn get_data_management_overview(
     let one_year_ago = (Utc::now().with_timezone(&Kolkata).date_naive() - Duration::days(365))
         .format("%Y-%m-%d")
         .to_string();
+    let policy = get_retention_policy_snapshot(conn)?;
+    let overview_cutoff = policy.companies_act_earliest_deletable_date.as_deref().map_or(one_year_ago.as_str(), |date| date.min(one_year_ago.as_str()));
     let protected_ids = protected_gst_tx_ids(conn)?;
     let mut est_tx = 0i64;
     {
@@ -381,7 +407,7 @@ pub fn get_data_management_overview(
              JOIN customers c ON c.id = t.customer_id
              WHERE t.tx_date < ?1 AND t.category != 'OPENING' AND c.legal_hold = 0",
         )?;
-        for id in st.query_map([&one_year_ago], |r| r.get::<_, String>(0))?.flatten() {
+        for id in st.query_map([overview_cutoff], |r| r.get::<_, String>(0))?.flatten() {
             if !protected_ids.contains(&id) {
                 est_tx += 1;
             }
@@ -389,7 +415,7 @@ pub fn get_data_management_overview(
     }
     let estimated_removable_expense_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM expenses WHERE expense_date < ?1",
-        [&one_year_ago],
+        [overview_cutoff],
         |r| r.get(0),
     )?;
 
@@ -570,6 +596,13 @@ pub fn get_worker_data_status(conn: &Connection, labour_id: &str) -> AppResult<W
         blockers.push("Worker has an unadjusted advance balance; recover or use Reset Worker Ledger instead.".into());
     }
 
+    let policy = get_retention_policy_snapshot(conn)?;
+    if let Some(cutoff) = policy.companies_act_earliest_deletable_date {
+        if worker_has_retained_payroll(conn, labour_id, &cutoff)? {
+            blockers.push(format!("Worker has payroll records within the company retention period beginning {cutoff}."));
+        }
+    }
+
     Ok(WorkerDataStatus {
         labour_id: labour_id.to_string(),
         worker_name,
@@ -630,11 +663,12 @@ pub fn get_customer_data_status(
     if current_due_paise != 0 {
         blockers.push("Outstanding balance is non-zero; settle or carry balance forward first.".into());
     }
-    if protected_gst_tx_count > 0 {
-        blockers.push(format!(
-            "{} GST invoice transaction(s) are within the 6-year statutory retention period.",
-            protected_gst_tx_count
-        ));
+    let policy = get_retention_policy_snapshot(conn)?;
+    if protected_gst_tx_count > 0 || party_has_retained_invoice(conn, customer_id, &policy)? {
+        blockers.push("Customer has invoice records within the configured retention period.".into());
+    }
+    if matches!((&newest_tx_date, &policy.companies_act_earliest_deletable_date), (Some(date), Some(cutoff)) if date >= cutoff) {
+        blockers.push("Customer has transactions within the company retention period.".into());
     }
 
     Ok(CustomerDataStatus {
@@ -670,6 +704,7 @@ fn evaluate_tx_scope(
     respect_customer_legal_hold: bool,
 ) -> AppResult<TxEvalResult> {
     let protected_gst = protected_gst_tx_ids(conn)?;
+    let company_cutoff = get_retention_policy_snapshot(conn)?.companies_act_earliest_deletable_date;
     let mut clauses = vec!["t.category != 'OPENING'".to_string()];
     let mut binds: Vec<String> = Vec::new();
     if let Some(cid) = customer_id {
@@ -690,17 +725,15 @@ fn evaluate_tx_scope(
     }
 
     let sql = format!(
-        "SELECT t.id, t.amount_paise, t.is_reversed, c.legal_hold, t.receipt_attachment_id
+        "SELECT t.id, t.amount_paise, t.is_reversed, c.legal_hold, t.receipt_attachment_id, t.tx_date
          FROM transactions t
          JOIN customers c ON c.id = t.customer_id
          WHERE {}",
         clauses.join(" AND ")
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut eligible_tx_ids = Vec::new();
-    let mut attachment_ids = HashSet::new();
+    let mut candidates = Vec::new();
     let mut protected_skipped = 0i64;
-    let mut summary_amount_paise = 0i64;
 
     for row in stmt
         .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
@@ -710,15 +743,42 @@ fn evaluate_tx_scope(
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?
         .flatten()
     {
-        let (id, amt, is_rev, hold, att_opt) = row;
-        if (respect_customer_legal_hold && hold != 0) || protected_gst.contains(&id) {
+        let (id, amt, is_rev, hold, att_opt, date) = row;
+        if (respect_customer_legal_hold && hold != 0) || protected_gst.contains(&id)
+            || company_cutoff.as_deref().is_some_and(|cutoff| date.as_str() >= cutoff) {
             protected_skipped += 1;
             continue;
         }
+        candidates.push((id, amt, is_rev, att_opt));
+    }
+
+    // If one half is outside this cleanup, keep the other half so the retained
+    // reversal still points to its original record.
+    let mut links = conn.prepare("SELECT id, reversal_of_tx_id FROM transactions WHERE reversal_of_tx_id IS NOT NULL")?;
+    let pairs = links.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !pairs.is_empty() {
+        let eligible: HashSet<_> = candidates.iter().map(|(id, ..)| id.as_str()).collect();
+        let bound: HashSet<_> = pairs.iter().filter_map(|(reversal, original)| {
+            match (eligible.contains(reversal.as_str()), eligible.contains(original.as_str())) {
+                (true, false) => Some(reversal.as_str()),
+                (false, true) => Some(original.as_str()),
+                _ => None,
+            }
+        }).collect();
+        protected_skipped += bound.len() as i64;
+        candidates.retain(|(id, ..)| !bound.contains(id.as_str()));
+    }
+
+    let mut eligible_tx_ids = Vec::with_capacity(candidates.len());
+    let mut attachment_ids = HashSet::new();
+    let mut summary_amount_paise = 0i64;
+    for (id, amt, is_rev, att_opt) in candidates {
         eligible_tx_ids.push(id);
         if let Some(aid) = att_opt {
             if !aid.is_empty() {
@@ -777,7 +837,12 @@ fn evaluate_expense_scope(
         binds.push(s.to_string());
         clauses.push(format!("expense_date >= ?{}", binds.len()));
     }
-    if let Some(c) = cutoff_exclusive {
+    let policy = get_retention_policy_snapshot(conn)?;
+    let eligible_cutoff = match (cutoff_exclusive, policy.companies_act_earliest_deletable_date.as_deref()) {
+        (Some(requested), Some(company)) => Some(requested.min(company)),
+        (requested, company) => requested.or(company),
+    };
+    if let Some(c) = eligible_cutoff {
         binds.push(c.to_string());
         clauses.push(format!("expense_date < ?{}", binds.len()));
     }
@@ -810,6 +875,7 @@ fn find_settled_deletable_parties(
     cutoff_exclusive: Option<&str>,
 ) -> AppResult<(Vec<String>, i64)> {
     let protected_gst = protected_gst_tx_ids(conn)?;
+    let policy = get_retention_policy_snapshot(conn)?;
     let mut stmt = conn.prepare(
         "SELECT id FROM customers WHERE current_due_paise = 0 AND legal_hold = 0",
     )?;
@@ -825,7 +891,7 @@ fn find_settled_deletable_parties(
             .query_map([&cid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .flatten()
         {
-            if protected_gst.contains(&r.0) {
+            if protected_gst.contains(&r.0) || policy.companies_act_earliest_deletable_date.as_deref().is_some_and(|cutoff| r.1.as_str() >= cutoff) {
                 has_protected = true;
                 break;
             }
@@ -836,20 +902,7 @@ fn find_settled_deletable_parties(
                 }
             }
         }
-        if !has_protected {
-            // Also check protected GST invoices directly linked to customer
-            if let Some(gst_cut) = gst_retention_cutoff_date(conn)? {
-                let gst_cnt: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM invoices WHERE customer_id = ?1 AND is_gst_invoice = 1 AND invoice_date >= ?2",
-                    params![cid, gst_cut],
-                    |r| r.get(0),
-                )?;
-                if gst_cnt > 0 {
-                    has_protected = true;
-                }
-            }
-        }
-        if has_protected {
+        if has_protected || party_has_retained_invoice(conn, &cid, &policy)? {
             skipped += 1;
         } else {
             deletable.push(cid);
@@ -936,13 +989,13 @@ pub fn preview_cleanup(
 
             if op == "PERMANENT_DELETE_CUSTOMER" && protected_tx_skipped > 0 {
                 blockers.push(format!(
-                    "{} protected GST transaction(s) cannot be deleted.",
+                    "{} protected transaction(s) cannot be deleted.",
                     protected_tx_skipped
                 ));
             }
             if protected_tx_skipped > 0 {
                 warnings.push(format!(
-                    "{} GST invoice transaction(s) within 6-year statutory retention will be preserved.",
+                    "{} transaction(s) within the configured retention period will be preserved.",
                     protected_tx_skipped
                 ));
             }
@@ -1001,7 +1054,7 @@ pub fn preview_cleanup(
             }
             if protected_tx_skipped > 0 {
                 warnings.push(format!(
-                    "{} transaction(s) skipped due to Legal Hold or 6-year GST retention.",
+                    "{} transaction(s) skipped due to Legal Hold or the configured retention period.",
                     protected_tx_skipped
                 ));
             }
@@ -1096,6 +1149,16 @@ pub fn preview_cleanup(
             } else {
                 None
             };
+            if op != "PERMANENT_DELETE_WORKER" {
+                let policy = get_retention_policy_snapshot(conn)?;
+                if let Some(company_cutoff) = policy.companies_act_earliest_deletable_date {
+                    if cutoff.as_ref().is_none_or(|requested| requested > &company_cutoff)
+                        && worker_has_retained_payroll(conn, wid, &company_cutoff)?
+                    {
+                        blockers.push(format!("Company payroll records are protected. Use a cutoff no later than {company_cutoff}."));
+                    }
+                }
+            }
             let pay_cnt: i64 = match cutoff.as_deref() {
                 Some(c) => conn.query_row(
                     "SELECT COUNT(*) FROM labour_payments WHERE labour_id = ?1 AND payment_date < ?2",
@@ -1782,17 +1845,15 @@ pub fn execute_cleanup(
                 "Cleanup preview has expired. Please generate a fresh preview.".into(),
             ));
         }
-        let current_hash = compute_snapshot_hash(&tx)?;
-        if current_hash != preview_hash {
-            return Err(AppError::Conflict(
-                "Database state changed since preview was generated. Please generate a fresh preview.".into(),
-            ));
-        }
-
         let parsed_req: CleanupPreviewRequest = serde_json::from_str(&payload_json)
             .map_err(|e| AppError::Internal(format!("Invalid preview payload: {e}")))?;
 
         let preview_check = preview_cleanup(&tx, parsed_req.clone())?;
+        if preview_check.snapshot_hash != preview_hash {
+            return Err(AppError::Conflict(
+                "Database state changed since preview was generated. Please generate a fresh preview.".into(),
+            ));
+        }
         if !preview_check.can_execute {
             return Err(AppError::Conflict(preview_check.blockers.join(" ")));
         }
@@ -1800,12 +1861,8 @@ pub fn execute_cleanup(
         let pre_tb = get_trial_balance(&tx, None)?;
         let pre_pnl = get_profit_and_loss(&tx, None, None)?;
         let pre_cf = get_cash_flow(&tx, None, None)?;
-        let pre_cust_total: i64 = tx.query_row(
-            "SELECT COALESCE(SUM(current_due_paise), 0) FROM customers",
-            [],
-            |r| r.get(0),
-        )?;
-        let pre_worker_total = sum_all_worker_net_balances(&tx)?;
+        let pre_customer_balances = snapshot_customer_balances(&tx)?;
+        let pre_worker_balances = snapshot_worker_balances(&tx)?;
 
         let mut del_tx_count = 0i64;
         let mut del_exp_count = 0i64;
@@ -1899,13 +1956,12 @@ pub fn execute_cleanup(
                 let cutoff = parsed_req.cutoff_date.as_deref().unwrap();
                 let eval = evaluate_tx_scope(&tx, None, None, Some(cutoff), None, true)?;
                 prot_count = eval.protected_skipped;
-                for tid in &eval.eligible_tx_ids {
-                    if let Ok(cid) = tx.query_row(
+                {
+                    let mut party_for_transaction = tx.prepare_cached(
                         "SELECT customer_id FROM transactions WHERE id = ?1",
-                        [tid],
-                        |r| r.get::<_, String>(0),
-                    ) {
-                        affected_customers.insert(cid);
+                    )?;
+                    for tid in &eval.eligible_tx_ids {
+                        affected_customers.insert(party_for_transaction.query_row([tid], |r| r.get::<_, String>(0))?);
                     }
                 }
                 del_tx_count = eval.eligible_tx_ids.len() as i64;
@@ -1938,13 +1994,12 @@ pub fn execute_cleanup(
                 let eval =
                     evaluate_tx_scope(&tx, None, Some(start), None, Some(end), true)?;
                 prot_count = eval.protected_skipped;
-                for tid in &eval.eligible_tx_ids {
-                    if let Ok(cid) = tx.query_row(
+                {
+                    let mut party_for_transaction = tx.prepare_cached(
                         "SELECT customer_id FROM transactions WHERE id = ?1",
-                        [tid],
-                        |r| r.get::<_, String>(0),
-                    ) {
-                        affected_customers.insert(cid);
+                    )?;
+                    for tid in &eval.eligible_tx_ids {
+                        affected_customers.insert(party_for_transaction.query_row([tid], |r| r.get::<_, String>(0))?);
                     }
                 }
                 del_tx_count = eval.eligible_tx_ids.len() as i64;
@@ -2231,24 +2286,8 @@ pub fn execute_cleanup(
                 mismatches
             )));
         }
-        let post_cust_total: i64 = tx.query_row(
-            "SELECT COALESCE(SUM(current_due_paise), 0) FROM customers",
-            [],
-            |r| r.get(0),
-        )?;
-        if post_cust_total != pre_cust_total {
-            return Err(AppError::Internal(format!(
-                "Cleanup aborted: total customer balance changed from {} to {} paise",
-                pre_cust_total, post_cust_total
-            )));
-        }
-        let post_worker_total = sum_all_worker_net_balances(&tx)?;
-        if post_worker_total != pre_worker_total {
-            return Err(AppError::Internal(format!(
-                "Cleanup aborted: total worker net balance changed from {} to {} paise",
-                pre_worker_total, post_worker_total
-            )));
-        }
+        verify_balance_snapshot("customer", &pre_customer_balances, &snapshot_customer_balances(&tx)?, 0)?;
+        verify_balance_snapshot("worker", &pre_worker_balances, &snapshot_worker_balances(&tx)?, (0, 0))?;
         let tb = get_trial_balance(&tx, None)?;
         verify_exact_financial_parity(
             &pre_tb,
@@ -2371,17 +2410,65 @@ pub fn run_startup_housekeeping(state: &AppState) {
     });
 }
 
-fn sum_all_worker_net_balances(tx: &Connection) -> AppResult<i64> {
-    let mut st = tx.prepare("SELECT id FROM labour_staff")?;
-    let ids: Vec<String> = st
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut total = 0i64;
-    for wid in ids {
-        let l = compute_worker_ledger_totals(tx, &wid)?;
-        total += l.outstanding_wages_paise - l.available_advance_paise;
+fn snapshot_customer_balances(conn: &Connection) -> AppResult<BTreeMap<String, i64>> {
+    let mut stmt = conn.prepare("SELECT id, current_due_paise FROM customers")?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn snapshot_worker_balances(conn: &Connection) -> AppResult<BTreeMap<String, (i64, i64)>> {
+    let mut stmt = conn.prepare("SELECT id FROM labour_staff")?;
+    let ids = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    ids.map(|id| {
+        let id = id?;
+        let ledger = compute_worker_ledger_totals(conn, &id)?;
+        Ok((id, (ledger.outstanding_wages_paise, ledger.available_advance_paise)))
+    })
+    .collect()
+}
+
+fn verify_balance_snapshot<T: Eq>(
+    entity: &str,
+    before: &BTreeMap<String, T>,
+    after: &BTreeMap<String, T>,
+    zero: T,
+) -> AppResult<()> {
+    for (id, balance) in before {
+        // Permanent deletion is allowed for settled parties and workers only.
+        if after.get(id).unwrap_or(&zero) != balance {
+            return Err(AppError::Internal(format!(
+                "Cleanup aborted: {entity} {id} balance changed"
+            )));
+        }
     }
-    Ok(total)
+    if after.keys().any(|id| !before.contains_key(id)) {
+        return Err(AppError::Internal(format!(
+            "Cleanup aborted: unexpected new {entity}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod balance_snapshot_tests {
+    use super::verify_balance_snapshot;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn cleanup_rejects_offsetting_individual_balance_changes() {
+        let before = BTreeMap::from([("retailer".into(), 500), ("supplier".into(), -500)]);
+        let after = BTreeMap::from([("retailer".into(), 501), ("supplier".into(), -501)]);
+        assert!(verify_balance_snapshot("customer", &before, &after, 0).is_err());
+    }
+
+    #[test]
+    fn cleanup_preserves_each_workers_wages_and_advance() {
+        let before = BTreeMap::from([("worker".into(), (500, 500))]);
+        let after = BTreeMap::from([("worker".into(), (0, 0))]);
+        assert!(verify_balance_snapshot("worker", &before, &after, (0, 0)).is_err());
+        assert!(verify_balance_snapshot("worker", &before, &BTreeMap::new(), (0, 0)).is_err());
+        assert!(verify_balance_snapshot("worker", &after, &BTreeMap::new(), (0, 0)).is_ok());
+    }
 }
 
 fn verify_exact_financial_parity(

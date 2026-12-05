@@ -6,6 +6,7 @@ import type { ReactElement } from "react";
 
 import { AppShell } from "../src/components/AppShell";
 import { Modal } from "../src/components/Modal";
+import { PaymentTransactionModal } from "../src/components/PaymentTransactionModal";
 import { QuickNavModal } from "../src/components/QuickNavModal";
 import { ShortcutHelpModal } from "../src/components/ShortcutHelpModal";
 import { DashboardPage } from "../src/pages/DashboardPage";
@@ -16,6 +17,7 @@ import { PaymentsPage } from "../src/pages/PaymentsPage";
 import { ExpensesPage } from "../src/pages/ExpensesPage";
 import { LabourPage } from "../src/pages/LabourPage";
 import { InvoicePage } from "../src/pages/InvoicePage";
+import * as invoiceExports from "../src/lib/ipc";
 import { AnalyticsPage } from "../src/pages/AnalyticsPage";
 import { SettingsPage } from "../src/pages/SettingsPage";
 import { LoginPage } from "../src/pages/LoginPage";
@@ -1085,4 +1087,61 @@ describe("Modal, QuickNavModal and ShortcutHelpModal", () => {
     fireEvent.keyDown(window, { key: "F1" });
     expect(await screen.findByText("Go to Dashboard")).toBeInTheDocument();
   });
+});
+
+
+it("requires a fresh payment confirmation when the draft changes", async () => {
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === "cmd_check_duplicate_payment") {
+      return { hasPotentialDuplicate: true, hasExactUtrMatch: true, historicalFingerprintMatch: false, candidates: [] };
+    }
+    if (cmd === "cmd_create_payment") return samplePaymentTx;
+    throw new Error(`Unexpected request: ${cmd}`);
+  });
+  wrap(<PaymentTransactionModal open onClose={() => {}} fixedCustomer={{ id: "cust_qa", name: "QA Customer" }} />);
+  const amount = screen.getByLabelText(/amount/i);
+  fireEvent.change(amount, { target: { value: "125.50" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save Payment" }));
+  await screen.findByRole("button", { name: "Confirm Separate Payment" });
+  fireEvent.change(amount, { target: { value: "251.00" } });
+  expect(screen.queryByRole("button", { name: "Confirm Separate Payment" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Save Payment" }));
+  await screen.findByRole("button", { name: "Confirm Separate Payment" });
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "cmd_check_duplicate_payment")).toHaveLength(2);
+  expect(invokeMock.mock.calls.some(([cmd]) => cmd === "cmd_create_payment")).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Confirm Separate Payment" }));
+  await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("cmd_create_payment", expect.objectContaining({
+    input: expect.objectContaining({ amountPaise: 25_100, allowDuplicate: true }),
+  })));
+});
+
+
+it("waits for a refreshed invoice number after saving an automatically numbered invoice", async () => {
+  const download = vi.spyOn(invoiceExports, "downloadExportResult").mockImplementation(() => {});
+  const existingImplementation = invokeMock.getMockImplementation()!;
+  let finishRefresh!: (number: string) => void;
+  const refreshed = new Promise<string>((resolve) => { finishRefresh = resolve; });
+  let calls = 0;
+  invokeMock.mockImplementation(async (cmd: string, input: unknown) => {
+    if (cmd === "cmd_get_next_invoice_number") return ++calls === 1 ? "HSB-0012" : refreshed;
+    if (cmd === "cmd_generate_invoice_pdf") {
+      return [{ filename: "synthetic-test.pdf" }, { invoiceNumber: "HSB-0012" }];
+    }
+    return existingImplementation(cmd, input);
+  });
+  try {
+    wrap(<InvoicePage />);
+    const number = await screen.findByDisplayValue("HSB-0012");
+    fireEvent.click(screen.getByRole("button", { name: "Non-GST Bill" }));
+    fireEvent.change(screen.getByLabelText(/Customer Name/), { target: { value: "Synthetic invoice recipient" } });
+    fireEvent.change(screen.getByPlaceholderText("Type or pick product name..."), { target: { value: "Fan motor" } });
+    fireEvent.change(screen.getByPlaceholderText("Rate ₹"), { target: { value: "100" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save & Export Invoice PDF" }));
+    await waitFor(() => expect(calls).toBe(2));
+    expect(number).toHaveValue("");
+    finishRefresh("HSB-0013");
+    await waitFor(() => expect(number).toHaveValue("HSB-0013"));
+  } finally {
+    download.mockRestore();
+  }
 });

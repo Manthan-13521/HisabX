@@ -413,9 +413,10 @@ pub fn reconcile_and_prune_attendance_retention_at(
 
     let expired_months: Vec<String> = {
         let mut st = tx.prepare(
-            "SELECT DISTINCT substr(att_date, 1, 7) AS ym
-             FROM labour_attendance
-             WHERE substr(att_date, 1, 7) < ?1
+            "SELECT DISTINCT substr(la.att_date, 1, 7) AS ym
+             FROM labour_attendance la
+             JOIN labour_staff ls ON ls.id = la.labour_id
+             WHERE substr(la.att_date, 1, 7) < ?1 AND ls.legal_hold = 0
              ORDER BY ym ASC",
         )?;
         let rows = st
@@ -445,7 +446,7 @@ pub fn reconcile_and_prune_attendance_retention_at(
                     COALESCE(SUM(la.overtime_paise), 0)
              FROM labour_attendance la
              JOIN labour_staff ls ON ls.id = la.labour_id
-             WHERE la.att_date LIKE ?1
+             WHERE la.att_date LIKE ?1 AND ls.legal_hold = 0
              GROUP BY la.labour_id",
         )?;
         let rows = st
@@ -510,7 +511,9 @@ pub fn reconcile_and_prune_attendance_retention_at(
                     COALESCE(SUM(present_days + half_days + absent_days), 0)
              FROM labour_monthly_summaries
              WHERE year_month = ?1
-               AND labour_id IN (SELECT DISTINCT labour_id FROM labour_attendance WHERE att_date LIKE ?2)",
+               AND labour_id IN (SELECT la.labour_id FROM labour_attendance la
+                 JOIN labour_staff ls ON ls.id = la.labour_id
+                 WHERE la.att_date LIKE ?2 AND ls.legal_hold = 0)",
             params![ym, like],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -521,13 +524,18 @@ pub fn reconcile_and_prune_attendance_retention_at(
             )));
         }
 
-        let deleted = tx.execute("DELETE FROM labour_attendance WHERE att_date LIKE ?1", [&like])?;
-        total_pruned_rows += deleted;
         tx.execute(
-            "UPDATE labour_monthly_summaries
-             SET retention_purged_at = ?2, updated_at = ?2
-             WHERE year_month = ?1",
-            params![ym, now],
+            "UPDATE labour_monthly_summaries SET retention_purged_at = ?3, updated_at = ?3
+             WHERE year_month = ?1 AND labour_id IN (
+                 SELECT la.labour_id FROM labour_attendance la
+                 JOIN labour_staff ls ON ls.id = la.labour_id
+                 WHERE la.att_date LIKE ?2 AND ls.legal_hold = 0)",
+            params![ym, like, now],
+        )?;
+        total_pruned_rows += tx.execute(
+            "DELETE FROM labour_attendance WHERE att_date LIKE ?1
+             AND labour_id IN (SELECT id FROM labour_staff WHERE legal_hold = 0)",
+            [&like],
         )?;
     }
 

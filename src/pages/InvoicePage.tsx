@@ -50,6 +50,7 @@ export function InvoicePage() {
 
   const [linkedSaleId, setLinkedSaleId] = useState<string | null>(null);
   const [invoiceNumber, setInvoiceNumber] = useState("");
+  const [lastIssuedNumber, setLastIssuedNumber] = useState<string | null>(null);
   const [invoiceDate, setInvoiceDate] = useState(todayIST());
   const [isGstInvoice, setIsGstInvoice] = useState(true);
   const [gstMode, setGstMode] = useState<"intra" | "inter">("intra");
@@ -86,10 +87,10 @@ export function InvoicePage() {
   });
 
   useEffect(() => {
-    if (nextNum && !invoiceNumber) {
+    if (nextNum && !invoiceNumber && nextNum !== lastIssuedNumber) {
       setInvoiceNumber(nextNum);
     }
-  }, [nextNum, invoiceNumber]);
+  }, [nextNum, invoiceNumber, lastIssuedNumber]);
 
   useEffect(() => {
     if (profile && !terms && profile.invoiceTerms) {
@@ -235,6 +236,7 @@ export function InvoicePage() {
       downloadExportResult(exportRes);
       toast.success(`Generated Invoice ${inv.invoiceNumber}`);
       setLinkedSaleId(null);
+      setLastIssuedNumber(inv.invoiceNumber);
       setInvoiceNumber("");
       void qc.invalidateQueries({ queryKey: ["next-invoice-num"] });
       void qc.invalidateQueries({ queryKey: ["invoices-history"] });

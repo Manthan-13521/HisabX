@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Paperclip } from "lucide-react";
 import toast from "react-hot-toast";
@@ -9,6 +9,7 @@ import {
   parseIpcError,
   rupeesToPaise,
   todayIST,
+  type CreatePaymentInput,
   type DuplicatePaymentCheckResult,
   type PaymentMethod,
 } from "../lib/ipc";
@@ -48,7 +49,25 @@ export function PaymentTransactionModal({
   const [receiptId, setReceiptId] = useState<string | undefined>(undefined);
   const [receiptName, setReceiptName] = useState("");
   const [dupAttNotice, setDupAttNotice] = useState<string | null>(null);
-  const [dupPayWarning, setDupPayWarning] = useState<DuplicatePaymentCheckResult | null>(null);
+  const [duplicateReview, setDuplicateReview] = useState<{
+    draftKey: string;
+    warning: DuplicatePaymentCheckResult;
+  } | null>(null);
+  const [checkingDuplicate, setCheckingDuplicate] = useState(false);
+  const posting = useRef(false);
+  const lastAttempt = useRef<{ draftKey: string; idempotencyKey: string } | null>(null);
+  const draft = {
+    customerId: fixedCustomer?.id || customerId,
+    paymentType,
+    paymentMethod,
+    amountPaise: rupeesToPaise(amount),
+    referenceNo: referenceNo.trim(),
+    date,
+    notes: notes.trim() || undefined,
+    receiptAttachmentId: receiptId,
+  };
+  const draftKey = JSON.stringify(draft);
+  const dupPayWarning = duplicateReview?.draftKey === draftKey ? duplicateReview.warning : null;
 
   useEffect(() => {
     if (!open) return;
@@ -62,23 +81,12 @@ export function PaymentTransactionModal({
     setReceiptId(undefined);
     setReceiptName("");
     setDupAttNotice(null);
-    setDupPayWarning(null);
+    setDuplicateReview(null);
+    lastAttempt.current = null;
   }, [open, fixedCustomer?.id, initialType]);
 
   const createMutation = useMutation({
-    mutationFn: () =>
-      ipc.createPayment({
-        customerId: fixedCustomer?.id || customerId,
-        paymentType,
-        paymentMethod,
-        amountPaise: rupeesToPaise(amount),
-        referenceNo: referenceNo.trim(),
-        date,
-        notes: notes.trim() || undefined,
-        receiptAttachmentId: receiptId,
-        idempotencyKey: generateIdempotencyKey(),
-        allowDuplicate: Boolean(dupPayWarning),
-      }),
+    mutationFn: (input: CreatePaymentInput) => ipc.createPayment(input),
     onSuccess: () => {
       toast.success("Payment saved");
       void qc.invalidateQueries({ queryKey: ["payments-register"] });
@@ -117,35 +125,45 @@ export function PaymentTransactionModal({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const cid = fixedCustomer?.id || customerId;
-    const amtPaise = rupeesToPaise(amount);
-    if (!cid || amtPaise <= 0) {
+    if (posting.current) return;
+    if (!draft.customerId || draft.amountPaise <= 0) {
       toast.error("Customer and positive amount required");
       return;
     }
-    if (!dupPayWarning) {
-      try {
-        const dup = await ipc.checkDuplicatePayment({
-          customerId: cid,
-          amountPaise: amtPaise,
-          txDate: date,
-          referenceNo: referenceNo.trim() || undefined,
-          attachmentId: receiptId,
-        });
-        if (dup.hasPotentialDuplicate) {
-          setDupPayWarning(dup);
+    posting.current = true;
+    setCheckingDuplicate(true);
+    try {
+      if (!dupPayWarning) {
+        const warning = await ipc.checkDuplicatePayment({
+          customerId: draft.customerId,
+          amountPaise: draft.amountPaise,
+          txDate: draft.date,
+          referenceNo: draft.referenceNo || undefined,
+          attachmentId: draft.receiptAttachmentId,
+        }).catch(() => null);
+        if (warning?.hasPotentialDuplicate) {
+          setDuplicateReview({ draftKey, warning });
           return;
         }
-      } catch {
-        // Proceed if check fails gracefully in isolated mocks
       }
+      if (lastAttempt.current?.draftKey !== draftKey) {
+        lastAttempt.current = { draftKey, idempotencyKey: generateIdempotencyKey() };
+      }
+      await createMutation.mutateAsync({
+        ...draft,
+        idempotencyKey: lastAttempt.current.idempotencyKey,
+        allowDuplicate: Boolean(dupPayWarning),
+      }).catch(() => { /* The mutation displays the backend error. */ });
+    } finally {
+      posting.current = false;
+      setCheckingDuplicate(false);
     }
-    createMutation.mutate();
   };
 
   return (
     <Modal open={open} onClose={onClose} title="Record Payment">
-      <form onSubmit={handleSubmit} className="space-y-4">
+      <form onSubmit={handleSubmit}>
+        <fieldset disabled={checkingDuplicate || createMutation.isPending} className="min-w-0 space-y-4">
         <div>
           <span className="block text-xs text-muted mb-1">Customer *</span>
           {fixedCustomer ? (
@@ -317,11 +335,14 @@ export function PaymentTransactionModal({
           >
             {createMutation.isPending
               ? "Saving..."
+              : checkingDuplicate
+              ? "Checking..."
               : dupPayWarning
               ? "Confirm Separate Payment"
               : "Save Payment"}
           </button>
         </div>
+        </fieldset>
       </form>
     </Modal>
   );

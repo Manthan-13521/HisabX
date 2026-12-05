@@ -1027,3 +1027,250 @@ fn test_focused_mixed_lifecycle_randomized_parity_2k() {
     assert_eq!(pnl_after.net_profit_paise, pnl_before.net_profit_paise);
     assert_eq!(cf_after.total_cash_in_paise, cf_before.total_cash_in_paise);
 }
+
+#[test]
+fn cleanup_requires_a_fresh_preview_after_new_attendance() {
+    let (_dir, paths, mut conn, account_id) = setup_db();
+    let worker = create_labour_staff(
+        &mut conn,
+        CreateLabourInput {
+            name: "QA Attendance Preview Worker".into(),
+            role: None,
+            phone: None,
+            wage_type: Some("DAILY".into()),
+            salary_paise: 50_000,
+            notes: None,
+        },
+    ).unwrap();
+    let preview = preview_cleanup(&conn, CleanupPreviewRequest {
+        operation: "RESET_WORKER_LEDGER".into(),
+        customer_id: Some(worker.clone()),
+        cutoff_date: None,
+        period_key: None,
+        period_label: None,
+        start_date: None,
+        end_date: None,
+        notes: None,
+    }).unwrap();
+    let date = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Kolkata).format("%Y-%m-%d").to_string();
+    mark_attendance_with_ref(&mut conn, MarkAttendanceInput {
+        date: date.clone(),
+        records: vec![AttendanceItemInput { labour_id: worker, status: "present".into(), overtime_paise: 0 }],
+    }, &date[..7]).unwrap();
+    let result = execute_cleanup(&mut conn, &paths, &account_id, CleanupExecuteRequest {
+        preview_id: preview.preview_id,
+        pin: "OwnerPin@2026".into(),
+        confirmation_phrase: CONFIRMATION_PHRASE.into(),
+        acknowledge_backup_copies: true,
+    });
+    assert!(matches!(result, Err(hisab_desktop_lib::error::AppError::Conflict(message)) if message.contains("fresh preview")));
+    assert_eq!(hisab_desktop_lib::services::labour::get_attendance_for_date(&conn, &date).unwrap()[0].status, "present");
+}
+
+#[test]
+fn company_retention_keeps_non_gst_transactions_and_expenses() {
+    use hisab_desktop_lib::{models::CreateExpenseInput, services::expenses::create_expense};
+    let (_dir, paths, mut conn, account) = setup_db();
+    conn.execute("UPDATE business_profile SET entity_type='COMPANY', gst_registration_type='UNREGISTERED'", []).unwrap();
+    let cutoff = get_retention_policy_snapshot(&conn).unwrap().companies_act_earliest_deletable_date.unwrap();
+    let old = chrono::NaiveDate::parse_from_str(&cutoff, "%Y-%m-%d").unwrap().pred_opt().unwrap().to_string();
+    let today = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Kolkata).date_naive().succ_opt().unwrap().to_string();
+    let party = create_customer(&mut conn, CreateCustomerInput {
+        name: "Company retention QA".into(), phone: None, business_name: None, gst_number: None,
+        address: None, notes: None, opening_balance_paise: None, opening_date: None,
+    }).unwrap();
+    let mut tx_ids = Vec::new();
+    let mut expense_ids = Vec::new();
+    for (i, date) in [old, cutoff].into_iter().enumerate() {
+        let (tx, inserted) = create_payment(&mut conn, CreatePaymentInput {
+            customer_id: party.id.clone(), payment_type: "received".into(), payment_method: "cash".into(),
+            amount_paise: 1299, reference_no: format!("qa-company-{i}"), date: Some(date.clone()), notes: None,
+            receipt_attachment_id: None, idempotency_key: format!("qa-company-payment-{i}"), allow_duplicate: false,
+        }).unwrap();
+        assert!(inserted);
+        tx_ids.push(tx.id);
+        let expense = create_expense(&mut conn, CreateExpenseInput {
+            expense_date: Some(date), category: "Electricity".into(), description: "QA company charge".into(),
+            amount_paise: 2599, payment_method: "cash".into(), is_paid: true, vendor_name: None,
+            receipt_attachment_id: None, notes: None, idempotency_key: Some(format!("qa-company-expense-{i}")),
+        }).unwrap();
+        expense_ids.push(expense.id);
+    }
+    let preview = preview_cleanup(&conn, CleanupPreviewRequest {
+        operation: "DELETE_RECORDS_BEFORE_DATE".into(), customer_id: None, cutoff_date: Some(today),
+        period_key: None, period_label: None, start_date: None, end_date: None, notes: None,
+    }).unwrap();
+    assert_eq!(preview.transactions_to_delete, 1);
+    assert_eq!(preview.expenses_to_delete, 1);
+    assert_eq!(preview.protected_tx_skipped, 1);
+    let result = execute_cleanup(&mut conn, &paths, &account, CleanupExecuteRequest {
+        preview_id: preview.preview_id, pin: "OwnerPin@2026".into(), confirmation_phrase: CONFIRMATION_PHRASE.into(),
+        acknowledge_backup_copies: true,
+    }).unwrap();
+    assert_eq!((result.deleted_transactions, result.deleted_expenses), (1, 1));
+    for (ids, sql) in [
+        (tx_ids, "SELECT EXISTS(SELECT 1 FROM transactions WHERE id=?1)"),
+        (expense_ids, "SELECT EXISTS(SELECT 1 FROM expenses WHERE id=?1)"),
+    ] {
+        assert!(!conn.query_row(sql, [&ids[0]], |row| row.get::<_, bool>(0)).unwrap());
+        assert!(conn.query_row(sql, [&ids[1]], |row| row.get::<_, bool>(0)).unwrap());
+    }
+}
+
+#[test]
+fn a_worker_legal_hold_survives_automatic_attendance_rollover() {
+    let (_dir, _paths, mut conn, _) = setup_db();
+    let workers: Vec<_> = ["Held payroll worker", "Regular payroll worker"].into_iter().map(|name| {
+        create_labour_staff(&mut conn, CreateLabourInput {
+            name: name.into(), role: None, phone: None, wage_type: Some("DAILY".into()), salary_paise: 50_000, notes: None,
+        }).unwrap()
+    }).collect();
+    mark_attendance_with_ref(&mut conn, MarkAttendanceInput {
+        date: "2026-04-11".into(),
+        records: workers.iter().map(|id| AttendanceItemInput { labour_id: id.clone(), status: "present".into(), overtime_paise: 0 }).collect(),
+    }, "2026-04").unwrap();
+    hisab_desktop_lib::services::data_management::toggle_worker_legal_hold(&mut conn, &workers[0], true, "Preserve synthetic payroll evidence").unwrap();
+    let before = get_profit_and_loss(&conn, None, None).unwrap().payroll_expenses_paise;
+    let removed = hisab_desktop_lib::services::labour::reconcile_and_prune_attendance_retention_at(&mut conn, "2026-08").unwrap();
+    assert_eq!(removed, 1);
+    let held: String = conn.query_row("SELECT labour_id FROM labour_attendance", [], |row| row.get(0)).unwrap();
+    let summarized: String = conn.query_row("SELECT labour_id FROM labour_monthly_summaries WHERE retention_purged_at IS NOT NULL", [], |row| row.get(0)).unwrap();
+    assert_eq!(held, workers[0]);
+    assert_eq!(summarized, workers[1]);
+    assert_eq!(get_profit_and_loss(&conn, None, None).unwrap().payroll_expenses_paise, before);
+}
+
+#[test]
+fn retained_standalone_gst_invoice_blocks_permanent_party_deletion() {
+    use hisab_desktop_lib::{models::{GenerateInvoiceInput, InvoiceProductLine}, services::exports::generate_invoice_pdf};
+    let (_dir, _paths, mut conn, _) = setup_db();
+    conn.execute("UPDATE business_profile SET gst_registration_type='REGULAR_ITC'", []).unwrap();
+    let party = create_customer(&mut conn, CreateCustomerInput {
+        name: "Standalone invoice QA".into(), phone: None, business_name: None, gst_number: None,
+        address: None, notes: None, opening_balance_paise: None, opening_date: None,
+    }).unwrap();
+    let (pdf, _) = generate_invoice_pdf(&mut conn, GenerateInvoiceInput {
+        invoice_number: "QA-RETAIN-001".into(), invoice_date: "2026-04-01".into(), is_gst_invoice: true,
+        customer_id: Some(party.id.clone()), customer_name: party.name,
+        customer_business_name: String::new(), customer_addr1: String::new(), customer_addr2: String::new(),
+        customer_gst: String::new(), bdesc: "Synthetic fan parts".into(), cgst_bps: 900, sgst_bps: 900,
+        igst_bps: 0, discount_paise: 0, transportation_cost_paise: 0, paid_amount_paise: 0,
+        payment_method: None, notes: None, terms: None, bank_name: String::new(),
+        bank_branch: String::new(), bank_account: String::new(), bank_ifsc: String::new(),
+        products: vec![InvoiceProductLine { product_id: None, desc: "Fan motor".into(), unit: "Pcs".into(),
+            hsn: "8414".into(), qty_milli: 1000, rate_paise: 9999, discount_paise: 0, line_net_paise: None }],
+    }).unwrap();
+    assert!(pdf.size_bytes > 500);
+    let preview = preview_cleanup(&conn, CleanupPreviewRequest {
+        operation: "PERMANENT_DELETE_CUSTOMER".into(), customer_id: Some(party.id), cutoff_date: None,
+        period_key: None, period_label: None, start_date: None, end_date: None, notes: None,
+    }).unwrap();
+    assert!(!preview.can_execute);
+    assert!(preview.blockers.iter().any(|item| item.contains("invoice records")));
+}
+
+#[test]
+fn cleanup_preserves_the_original_for_a_reversal_outside_the_cutoff() {
+    use hisab_desktop_lib::{models::ReverseTransactionInput, services::engine::reverse_transaction};
+    let (_dir, _paths, mut conn, _) = setup_db();
+    let party = create_customer(&mut conn, CreateCustomerInput {
+        name: "Reversal audit link QA".into(), phone: None, business_name: None, gst_number: None,
+        address: None, notes: None, opening_balance_paise: None, opening_date: None,
+    }).unwrap();
+    let (original, _) = create_payment(&mut conn, CreatePaymentInput {
+        customer_id: party.id, payment_type: "received".into(), payment_method: "cash".into(),
+        amount_paise: 7500, reference_no: "qa-audit-original".into(), date: Some("2020-03-28".into()),
+        notes: None, receipt_attachment_id: None, idempotency_key: "qa-audit-original".into(), allow_duplicate: false,
+    }).unwrap();
+    reverse_transaction(&mut conn, ReverseTransactionInput {
+        original_tx_id: original.id, reason: "Synthetic correction across cutoff".into(),
+        date: Some("2020-04-02".into()), idempotency_key: "qa-audit-correction".into(),
+    }).unwrap();
+    let first = preview_cleanup(&conn, CleanupPreviewRequest {
+        operation: "DELETE_RECORDS_BEFORE_DATE".into(), customer_id: None, cutoff_date: Some("2020-04-01".into()),
+        period_key: None, period_label: None, start_date: None, end_date: None, notes: None,
+    }).unwrap();
+    assert!(!first.can_execute);
+    assert_eq!(first.transactions_to_delete, 0);
+    assert_eq!(first.protected_tx_skipped, 1);
+    let both = preview_cleanup(&conn, CleanupPreviewRequest {
+        operation: "DELETE_RECORDS_BEFORE_DATE".into(), customer_id: None, cutoff_date: Some("2020-05-01".into()),
+        period_key: None, period_label: None, start_date: None, end_date: None, notes: None,
+    }).unwrap();
+    assert_eq!(both.transactions_to_delete, 2);
+    assert!(both.can_execute);
+}
+
+#[test]
+fn schema_v6_upgrade_preserves_payments_and_indexes_duplicate_queries() {
+    use hisab_desktop_lib::db::SCHEMA_VERSION;
+    let (_dir, paths, mut conn, _) = setup_db();
+    let party = create_customer(&mut conn, CreateCustomerInput {
+        name: "Payment index upgrade QA".into(), phone: None, business_name: None, gst_number: None,
+        address: None, notes: None, opening_balance_paise: None, opening_date: None,
+    }).unwrap();
+    create_payment(&mut conn, CreatePaymentInput {
+        customer_id: party.id.clone(), payment_type: "received".into(), payment_method: "bank".into(),
+        amount_paise: 99100, reference_no: "QA-INDEX-UTR".into(), date: Some("2024-03-31".into()),
+        notes: None, receipt_attachment_id: None, idempotency_key: "qa-idx-pay-first".into(), allow_duplicate: false,
+    }).unwrap();
+    // Migration 7 changes only these indexes. Return the fixture to exactly the prior schema.
+    conn.execute_batch("DROP INDEX idx_tx_duplicate_party_date_amount;
+        DROP INDEX idx_tx_duplicate_reference;
+        DROP INDEX idx_tx_receipt_attachment;
+        DELETE FROM schema_migrations WHERE version=7;").unwrap();
+    assert_eq!(run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap(), SCHEMA_VERSION);
+    assert!(std::fs::read_dir(&paths.backups_dir).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("pre_migration_v6_")));
+    let by_reference = find_duplicate_payment_candidates(&conn, &party.id, 1, "2024-03-31", "qa-index-utr", None).unwrap();
+    assert!(by_reference.has_exact_utr_match);
+    let by_party = find_duplicate_payment_candidates(&conn, &party.id, 99100, "2024-03-31", "", None).unwrap();
+    assert!(by_party.has_potential_duplicate);
+    let plan: String = conn.query_row("EXPLAIN QUERY PLAN SELECT id FROM transactions
+        WHERE is_reversed=0 AND doc_kind != 'REVERSAL' AND customer_id='synthetic' AND tx_date='2024-03-31' AND amount_paise=99100", [], |row| row.get(3)).unwrap();
+    assert!(plan.contains("idx_tx_duplicate_party_date_amount"), "unexpected lookup plan: {plan}");
+}
+
+#[test]
+fn concurrent_payments_post_once_for_each_intended_submission() {
+    use hisab_desktop_lib::{error::AppError, services::customers::get_customer_by_id};
+    use std::{sync::Barrier, thread};
+
+    let (_dir, paths, mut conn, _) = setup_db();
+    let party = create_customer(&mut conn, CreateCustomerInput {
+        name: "Concurrent payment QA".into(), phone: None, business_name: None,
+        gst_number: None, address: None, notes: None, opening_balance_paise: None, opening_date: None,
+    }).unwrap();
+    let run_pair = |keys: [&str; 2], utr: &str, amount: i64| {
+        let barrier = Barrier::new(2);
+        thread::scope(|scope| {
+            let start = |key: &str| {
+                let db = paths.db_path.clone();
+                let barrier = &barrier;
+                let input = CreatePaymentInput {
+                    customer_id: party.id.clone(), payment_type: "received".into(), payment_method: "upi".into(),
+                    amount_paise: amount, reference_no: utr.into(), date: Some("2026-02-01".into()),
+                    notes: None, receipt_attachment_id: None, idempotency_key: key.into(), allow_duplicate: false,
+                };
+                scope.spawn(move || {
+                    let mut conn = open_connection(&db).unwrap();
+                    barrier.wait();
+                    create_payment(&mut conn, input)
+                })
+            };
+            let one = start(keys[0]);
+            let two = start(keys[1]);
+            [one.join().unwrap(), two.join().unwrap()]
+        })
+    };
+
+    let duplicate = run_pair(["qa-concurrent-payment-a", "qa-concurrent-payment-b"], "QA-CONCURRENT-UTR", 81000);
+    assert_eq!(duplicate.iter().filter(|r| matches!(r, Ok((_, true)))).count(), 1);
+    assert_eq!(duplicate.iter().filter(|r| matches!(r, Err(AppError::Conflict(_)))).count(), 1);
+
+    let retry = run_pair(["qa-concurrent-retry", "qa-concurrent-retry"], "QA-CONCURRENT-RETRY", 42000);
+    assert_eq!(retry.iter().filter(|r| matches!(r, Ok((_, true)))).count(), 1);
+    assert_eq!(retry.iter().filter(|r| matches!(r, Ok((_, false)))).count(), 1);
+    assert_eq!(retry[0].as_ref().unwrap().0.id, retry[1].as_ref().unwrap().0.id);
+    assert_eq!(get_customer_by_id(&conn, &party.id).unwrap().current_due_paise, -123000);
+    assert!(get_trial_balance(&conn, None).unwrap().is_balanced);
+}

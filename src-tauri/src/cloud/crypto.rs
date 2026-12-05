@@ -21,14 +21,61 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path};
 use zeroize::Zeroize;
 
 const MAGIC: &[u8; 8] = b"HISABENC";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_ARCHIVE_PLAINTEXT_BYTES: usize = 1024 * 1024 * 1024; // 1 GiB compressed ceiling
+
+const ARCHIVE_LIMIT_MESSAGE: &str = "Compressed backup exceeds 1 GiB cloud archive limit";
+
+struct ArchiveBuffer<'a> {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: &'a Cell<bool>,
+}
+
+impl Write for ArchiveBuffer<'_> {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        let len = self.bytes.len();
+        let required = len.saturating_add(chunk.len());
+        if required > self.limit {
+            self.exceeded.set(true);
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, ARCHIVE_LIMIT_MESSAGE));
+        }
+        if required > self.bytes.capacity() {
+            let next_capacity = (self.bytes.capacity().saturating_mul(2)).min(self.limit).max(required);
+            self.bytes.try_reserve_exact(next_capacity - len).map_err(io::Error::other)?;
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn compress_backup(backup_dir: &Path, limit: usize) -> AppResult<Vec<u8>> {
+    let exceeded = Cell::new(false);
+    let packed = (|| -> AppResult<Vec<u8>> {
+        let output = ArchiveBuffer { bytes: Vec::new(), limit, exceeded: &exceeded };
+        let gz = GzEncoder::new(output, Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        tar.follow_symlinks(false);
+        append_dir_to_tar_safe(&mut tar, backup_dir, Path::new(""))?;
+        Ok(tar.into_inner()?.finish()?.bytes)
+    })();
+    if exceeded.get() {
+        Err(AppError::Validation(ARCHIVE_LIMIT_MESSAGE.into()))
+    } else {
+        packed
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,7 +141,7 @@ fn derive_aes256_key(
 }
 
 fn append_dir_to_tar_safe(
-    builder: &mut tar::Builder<GzEncoder<Vec<u8>>>,
+    builder: &mut tar::Builder<GzEncoder<ArchiveBuffer<'_>>>,
     root: &Path,
     rel_prefix: &Path,
 ) -> AppResult<()> {
@@ -151,20 +198,7 @@ pub fn encrypt_backup_folder_to_file(
     }
     let manifest_sha256 = sha256_file(&manifest_path)?;
 
-    let mut buffer = {
-        let gz = GzEncoder::new(Vec::new(), Compression::default());
-        let mut tar_builder = tar::Builder::new(gz);
-        tar_builder.follow_symlinks(false);
-        append_dir_to_tar_safe(&mut tar_builder, backup_dir, Path::new(""))?;
-        let gz_finished = tar_builder.into_inner()?;
-        gz_finished.finish()?
-    };
-
-    if buffer.len() > MAX_ARCHIVE_PLAINTEXT_BYTES {
-        return Err(AppError::Validation(
-            "Compressed backup exceeds 1 GiB cloud archive limit".into(),
-        ));
-    }
+    let mut buffer = compress_backup(backup_dir, MAX_ARCHIVE_PLAINTEXT_BYTES)?;
 
     let plaintext_sha256 = sha256_bytes(&buffer);
     let plaintext_size_bytes = buffer.len() as u64;
@@ -206,9 +240,9 @@ pub fn encrypt_backup_folder_to_file(
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| AppError::Internal(format!("Cipher init failed: {e}")))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let enc_res = cipher.encrypt_in_place(nonce, &header_json, &mut buffer);
+    let enc_res = cipher.encrypt_in_place_detached(nonce, &header_json, &mut buffer);
     key.zeroize();
-    enc_res.map_err(|e| AppError::Internal(format!("Encryption failed: {e}")))?;
+    let tag = enc_res.map_err(|e| AppError::Internal(format!("Encryption failed: {e}")))?;
 
     if let Some(parent) = out_enc_path.parent() {
         fs::create_dir_all(parent)?;
@@ -222,6 +256,7 @@ pub fn encrypt_backup_folder_to_file(
         f.write_all(&header_len.to_le_bytes())?;
         f.write_all(&header_json)?;
         f.write_all(&buffer)?;
+        f.write_all(&tag)?;
         f.sync_all()?;
     }
     drop(buffer);
@@ -401,4 +436,18 @@ pub fn decrypt_backup_file_to_folder(
     }
 
     Ok(header)
+}
+
+#[cfg(test)]
+mod archive_limit_tests {
+    use super::*;
+
+    #[test]
+    fn compressed_backup_accepts_exact_limit_and_rejects_one_less() {
+        let source = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("hisab.db"), [42u8; 4096]).unwrap();
+        let expected = compress_backup(source.path(), MAX_ARCHIVE_PLAINTEXT_BYTES).unwrap();
+        assert_eq!(compress_backup(source.path(), expected.len()).unwrap(), expected);
+        assert!(matches!(compress_backup(source.path(), expected.len() - 1), Err(AppError::Validation(message)) if message == ARCHIVE_LIMIT_MESSAGE));
+    }
 }

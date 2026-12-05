@@ -843,7 +843,7 @@ fn attendance_corrections_after_wages_paid_update_due_advances_pnl_and_gl() {
 }
 
 #[test]
-fn historical_v2_backup_folder_restores_and_migrates_to_v4_cleanly() {
+fn historical_v2_backup_folder_restores_and_migrates_to_current_schema() {
     use hisab_desktop_lib::db::{HISAB_INITIAL_SQL, HISAB_MIGRATION_002_SQL, SCHEMA_VERSION};
     use hisab_desktop_lib::storage::sha256_file;
 
@@ -898,7 +898,7 @@ fn historical_v2_backup_folder_restores_and_migrates_to_v4_cleanly() {
     )
     .unwrap();
 
-    // Restore historical v2 backup folder into live v4 AppState!
+    // Restore the historical v2 backup into the current workspace.
     let pre_dir = state.restore_from_backup_folder(ext_bkp.path()).unwrap();
     assert!(pre_dir.exists());
 
@@ -906,7 +906,7 @@ fn historical_v2_backup_folder_restores_and_migrates_to_v4_cleanly() {
         .with_conn(|conn| {
             let ver: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
             assert_eq!(ver, SCHEMA_VERSION);
-            assert_eq!(ver, 6);
+            assert_eq!(ver, 7);
             let reg = labour::get_payroll_register_with_ref(conn, Some("2026-12"), None, Some("2026-12-05"))?;
             assert_eq!(reg.workers.len(), 1);
             assert_eq!(reg.workers[0].name, "Babu");
