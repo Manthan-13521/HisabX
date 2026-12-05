@@ -208,6 +208,7 @@ fn customer_opening_sales_received_payments_adjustments_and_reversals() {
                     notes: Some("Part payment".into()),
                     receipt_attachment_id: None,
                     idempotency_key: "pay-sharma-001".into(),
+                    allow_duplicate: false,
                 },
             )?;
             engine::create_adjustment(

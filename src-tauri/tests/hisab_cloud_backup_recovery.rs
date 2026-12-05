@@ -969,6 +969,7 @@ fn fresh_laptop_disaster_recovery_restores_all_finances_and_attachments_identica
                     notes: None,
                     receipt_attachment_id: None,
                     idempotency_key: "dr-pay-1".into(),
+                    allow_duplicate: false,
                 },
             )?;
             expenses::create_expense(

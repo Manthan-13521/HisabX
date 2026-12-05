@@ -142,6 +142,7 @@ fn all_pdf_and_xlsx_exports_succeed_with_expected_columns_and_totals() {
                     notes: None,
                     receipt_attachment_id: None,
                     idempotency_key: "exp-pay-01".into(),
+                    allow_duplicate: false,
                 },
             )?;
             expenses::create_expense(
@@ -354,6 +355,7 @@ fn register_downloads_cover_filtered_records_beyond_screen_page_limits() {
                 notes: None,
                 receipt_attachment_id: None,
                 idempotency_key: format!("boundary-payment-{i}"),
+                allow_duplicate: true,
             })?;
         }
         for i in 0..505 {

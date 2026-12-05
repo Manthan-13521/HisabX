@@ -367,6 +367,8 @@ pub struct CreatePaymentInput {
     pub notes: Option<String>,
     pub receipt_attachment_id: Option<String>,
     pub idempotency_key: String,
+    #[serde(default)]
+    pub allow_duplicate: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -242,6 +242,7 @@ fn main() {
                     notes: Some("Part settlement".into()),
                     receipt_attachment_id: None,
                     idempotency_key: "sample-pay-in-1".into(),
+                    allow_duplicate: false,
                 },
             )?;
             ledger::create_payment(
@@ -256,6 +257,7 @@ fn main() {
                     notes: Some("Cash voucher payment".into()),
                     receipt_attachment_id: None,
                     idempotency_key: "sample-pay-out-1".into(),
+                    allow_duplicate: false,
                 },
             )?;
 

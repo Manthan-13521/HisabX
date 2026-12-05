@@ -84,6 +84,7 @@ fn realistic_multi_year_business_volume_reconciles_and_performs_fast() {
                             notes: None,
                             receipt_attachment_id: None,
                             idempotency_key: format!("scale-pay-{idx:05}"),
+                            allow_duplicate: true,
                         },
                     )?;
                 } else {

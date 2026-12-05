@@ -266,7 +266,7 @@ pub fn consolidate_journals_for_sources_in_tx(
     source_ids: &[String],
     now_str: &str,
 ) -> AppResult<JournalConsolidationStats> {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::HashSet;
 
     if source_ids.is_empty() {
         return Ok(JournalConsolidationStats::default());
@@ -293,6 +293,48 @@ pub fn consolidate_journals_for_sources_in_tx(
         }
     }
     tx.execute_batch("DELETE FROM _cleanup_src_ids;")?;
+    consolidate_candidate_journals_in_tx(tx, candidate_je_ids, now_str)
+}
+
+/// Consolidates historical `journal_entries` left behind by pre-Schema-v6 cleanups
+/// whose operational `source_id` rows no longer exist, without altering `historical_*` summaries.
+pub fn consolidate_orphaned_v5_journals_in_tx(
+    tx: &Connection,
+    now_str: &str,
+) -> AppResult<JournalConsolidationStats> {
+    use std::collections::HashSet;
+
+    let mut candidate_je_ids = HashSet::<String>::new();
+    {
+        let mut st = tx.prepare(
+            "SELECT id FROM journal_entries je
+             WHERE je.consolidation_key IS NULL
+               AND je.source_id IS NOT NULL
+               AND (
+                 (je.source_type IN ('SALE','PRODUCT_RECEIVED','PAYMENT','ADJ_RECEIVABLE','ADJ_PAYABLE')
+                   AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.id = je.source_id))
+                 OR (je.source_type IN ('EXPENSE','EXPENSE_SETTLE')
+                   AND NOT EXISTS (SELECT 1 FROM expenses e WHERE e.id = je.source_id))
+                 OR (je.source_type = 'LABOUR_PAY'
+                   AND NOT EXISTS (SELECT 1 FROM labour_payments lp WHERE lp.id = je.source_id))
+                 OR (je.source_type = 'LABOUR_ADVANCE'
+                   AND NOT EXISTS (SELECT 1 FROM labour_advance_entries la WHERE la.id = je.source_id))
+               )",
+        )?;
+        for je_id in st.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+            candidate_je_ids.insert(je_id);
+        }
+    }
+    consolidate_candidate_journals_in_tx(tx, candidate_je_ids, now_str)
+}
+
+fn consolidate_candidate_journals_in_tx(
+    tx: &Connection,
+    mut candidate_je_ids: std::collections::HashSet<String>,
+    now_str: &str,
+) -> AppResult<JournalConsolidationStats> {
+    use std::collections::BTreeMap;
+
     if candidate_je_ids.is_empty() {
         return Ok(JournalConsolidationStats::default());
     }

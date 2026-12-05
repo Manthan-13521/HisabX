@@ -77,6 +77,7 @@ export function PaymentTransactionModal({
         notes: notes.trim() || undefined,
         receiptAttachmentId: receiptId,
         idempotencyKey: generateIdempotencyKey(),
+        allowDuplicate: Boolean(dupPayWarning),
       }),
     onSuccess: () => {
       toast.success("Payment saved");

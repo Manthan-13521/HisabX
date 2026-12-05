@@ -386,6 +386,7 @@ fn duplicate_attachment_dhash_duplicate_payment_and_statutory_policy() {
             notes: None,
             receipt_attachment_id: Some(att1.id.clone()),
             idempotency_key: "dup_pay_1".into(),
+            allow_duplicate: false,
         },
     )
     .unwrap();
@@ -510,7 +511,7 @@ fn randomized_100k_lifecycle_stress_and_realistic_100k_tx_storage_benchmark() {
                 0, 0, 0, 100000,
                 'bank', '', '', NULL,
                 ?5, 'SALE', 0, NULL,
-                60000, 40000, 'COSTED',
+                0, 100000, 'MISSING_COST',
                 '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z'
              )",
         ).unwrap();
@@ -619,4 +620,410 @@ fn randomized_100k_lifecycle_stress_and_realistic_100k_tx_storage_benchmark() {
     );
     assert!(ov_mid.counts.journal_entries < ov_before.counts.journal_entries / 4);
     assert!(opt.after_db_bytes < ov_before.db_size_bytes);
+}
+
+#[test]
+fn test_orphaned_v5_journal_consolidation_and_exact_parity() {
+    use hisab_desktop_lib::services::accounting::consolidate_orphaned_v5_journals_in_tx;
+    let (_dir, _paths, mut conn, _account_id) = setup_db();
+
+    let cust = create_customer(
+        &mut conn,
+        CreateCustomerInput {
+            name: "V5 Legacy Customer".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+            notes: None,
+            opening_balance_paise: Some(0),
+            opening_date: None,
+        },
+    )
+    .unwrap();
+
+    for i in 0..5 {
+        post_sale(
+            &mut conn,
+            PostSaleInput {
+                customer_id: cust.id.clone(),
+                sale_type: "sent".into(),
+                items: vec![SaleItemInput {
+                    product_id: None,
+                    name: "Pipe".into(),
+                    unit: "pcs".into(),
+                    qty_milli: 2_000,
+                    price_paise: 50_000,
+                    discount_paise: 0,
+                    tax_bps: 0,
+                    hsn_code: "".into(),
+                    direct_cost_paise: Some(30_000),
+                }],
+                transportation_cost_paise: 0,
+                bill_discount_paise: 0,
+                cgst_paise: 0,
+                sgst_paise: 0,
+                igst_paise: 0,
+                paid_amount_paise: 100_000,
+                payment_method: Some("bank".into()),
+                reference_no: format!("V5-INV-{i}"),
+                date: Some("2024-05-10".into()),
+                receipt_attachment_id: None,
+                idempotency_key: format!("v5-sale-{i}"),
+                notes: "".into(),
+            },
+        )
+        .unwrap();
+    }
+
+    let tb_before = get_trial_balance(&conn, None).unwrap();
+    let pnl_before = get_profit_and_loss(&conn, None, None).unwrap();
+    let cf_before = get_cash_flow(&conn, None, None).unwrap();
+
+    // Simulate an earlier Schema v5 cleanup that deleted transactions and wrote
+    // historical_tx_daily_summaries while leaving behind un-consolidated journal_entries.
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO historical_tx_daily_summaries (
+            id, summary_date, summary_date_epoch_ms, payment_method,
+            sales_sent_count, sales_sent_amount_paise, sales_sent_subtotal_paise,
+            sales_sent_freight_paise, sales_sent_paid_paise, sales_sent_direct_cost_paise,
+            costed_lines_count, uncosted_lines_count,
+            products_received_count, products_received_amount_paise, products_received_paid_paise,
+            payments_received_paise, payments_given_paise,
+            adj_receivable_paise, adj_payable_paise,
+            cgst_paise, sgst_paise, igst_paise,
+            created_at, updated_at
+         ) VALUES (
+            'v5-sum-1', '2024-05-10', 1715279400000, 'bank',
+            5, 500000, 500000,
+            0, 500000, 300000,
+            5, 0,
+            0, 0, 0,
+            0, 0,
+            0, 0,
+            0, 0, 0,
+            '2024-05-10T00:00:00Z', '2024-05-10T00:00:00Z'
+         )",
+        [],
+    )
+    .unwrap();
+    tx.execute("DELETE FROM transaction_items", []).unwrap();
+    tx.execute("DELETE FROM transactions WHERE category = 'SALE'", []).unwrap();
+
+    let stats = consolidate_orphaned_v5_journals_in_tx(&tx, "2026-12-05T00:00:00Z").unwrap();
+    tx.commit().unwrap();
+
+    assert_eq!(stats.journals_removed, 5);
+    assert_eq!(stats.consolidated_journals_touched, 1);
+
+    // Ensure historical_tx_daily_summaries was NOT duplicated
+    let sum_sales: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(sales_sent_amount_paise), 0) FROM historical_tx_daily_summaries",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sum_sales, 500_000);
+
+    // Exact per-account Trial Balance, P&L, and Cash Flow parity
+    let tb_after = get_trial_balance(&conn, None).unwrap();
+    let pnl_after = get_profit_and_loss(&conn, None, None).unwrap();
+    let cf_after = get_cash_flow(&conn, None, None).unwrap();
+    assert_eq!(tb_after.total_debit_paise, tb_before.total_debit_paise);
+    assert_eq!(tb_after.total_credit_paise, tb_before.total_credit_paise);
+    for (r_b, r_a) in tb_before.rows.iter().zip(tb_after.rows.iter()) {
+        assert_eq!(r_b.account_id, r_a.account_id);
+        assert_eq!(r_b.debit_paise, r_a.debit_paise);
+        assert_eq!(r_b.credit_paise, r_a.credit_paise);
+    }
+    assert_eq!(pnl_after.sales_revenue_paise, pnl_before.sales_revenue_paise);
+    assert_eq!(pnl_after.net_profit_paise, pnl_before.net_profit_paise);
+    assert_eq!(cf_after.total_cash_in_paise, cf_before.total_cash_in_paise);
+}
+
+#[test]
+fn test_backend_duplicate_payment_enforcement_and_override() {
+    let (_dir, _paths, mut conn, _account_id) = setup_db();
+    let cust = create_customer(
+        &mut conn,
+        CreateCustomerInput {
+            name: "Dup Guard Customer".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+            notes: None,
+            opening_balance_paise: Some(500_000),
+            opening_date: None,
+        },
+    )
+    .unwrap();
+
+    create_payment(
+        &mut conn,
+        CreatePaymentInput {
+            customer_id: cust.id.clone(),
+            payment_type: "received".into(),
+            payment_method: "upi".into(),
+            amount_paise: 100_000,
+            reference_no: "UTR-GUARD-01".into(),
+            date: Some("2026-02-01".into()),
+            notes: None,
+            receipt_attachment_id: None,
+            idempotency_key: "guard-key-01".into(),
+            allow_duplicate: false,
+        },
+    )
+    .unwrap();
+
+    // Second matching payment without allow_duplicate MUST be rejected by backend
+    let blocked = create_payment(
+        &mut conn,
+        CreatePaymentInput {
+            customer_id: cust.id.clone(),
+            payment_type: "received".into(),
+            payment_method: "upi".into(),
+            amount_paise: 100_000,
+            reference_no: "UTR-GUARD-01".into(),
+            date: Some("2026-02-01".into()),
+            notes: None,
+            receipt_attachment_id: None,
+            idempotency_key: "guard-key-02".into(),
+            allow_duplicate: false,
+        },
+    );
+    assert!(blocked.is_err());
+
+    // With explicit owner override allow_duplicate = true, it succeeds
+    let allowed = create_payment(
+        &mut conn,
+        CreatePaymentInput {
+            customer_id: cust.id,
+            payment_type: "received".into(),
+            payment_method: "upi".into(),
+            amount_paise: 100_000,
+            reference_no: "UTR-GUARD-01".into(),
+            date: Some("2026-02-01".into()),
+            notes: Some("Owner confirmed separate payment".into()),
+            receipt_attachment_id: None,
+            idempotency_key: "guard-key-03".into(),
+            allow_duplicate: true,
+        },
+    );
+    assert!(allowed.is_ok());
+}
+
+#[test]
+fn test_focused_mixed_lifecycle_randomized_parity_2k() {
+    use hisab_desktop_lib::models::CreateExpenseInput;
+    use hisab_desktop_lib::services::expenses::create_expense;
+    let (_dir, paths, mut conn, account_id) = setup_db();
+
+    let mut cust_ids = Vec::new();
+    for i in 0..5 {
+        let c = create_customer(
+            &mut conn,
+            CreateCustomerInput {
+                name: format!("Mixed Cust {i}"),
+                phone: None,
+                business_name: None,
+                gst_number: None,
+                address: None,
+                notes: None,
+                opening_balance_paise: Some(0),
+                opening_date: None,
+            },
+        )
+        .unwrap();
+        cust_ids.push(c.id);
+    }
+    let worker = create_labour_staff(
+        &mut conn,
+        CreateLabourInput {
+            name: "Mixed Worker".into(),
+            role: Some("Operator".into()),
+            phone: None,
+            wage_type: Some("DAILY".into()),
+            salary_paise: 50_000,
+            notes: None,
+        },
+    )
+    .unwrap();
+    let exp_cat: String = conn
+        .query_row("SELECT name FROM expense_categories LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+
+    let mut seed: u64 = 0x5EED_C0DE_2026;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for i in 0..400 {
+        let cid = &cust_ids[(next_u64() % 5) as usize];
+        let day = (i % 28) + 1;
+        let month = ((i / 28) % 12) + 1;
+        let year = if i < 250 { 2024 } else { 2026 };
+        let date = format!("{year:04}-{month:02}-{day:02}");
+        match next_u64() % 4 {
+            0 => {
+                post_sale(
+                    &mut conn,
+                    PostSaleInput {
+                        customer_id: cid.clone(),
+                        sale_type: "sent".into(),
+                        items: vec![SaleItemInput {
+                            product_id: None,
+                            name: "Widget".into(),
+                            unit: "pcs".into(),
+                            qty_milli: 1_000,
+                            price_paise: 25_000 + (i as i64 % 5) * 5_000,
+                            discount_paise: 0,
+                            tax_bps: 0,
+                            hsn_code: "".into(),
+                            direct_cost_paise: Some(15_000),
+                        }],
+                        transportation_cost_paise: 0,
+                        bill_discount_paise: 0,
+                        cgst_paise: 0,
+                        sgst_paise: 0,
+                        igst_paise: 0,
+                        paid_amount_paise: 10_000,
+                        payment_method: Some("cash".into()),
+                        reference_no: format!("MX-S-{i}"),
+                        date: Some(date),
+                        receipt_attachment_id: None,
+                        idempotency_key: format!("mx-sale-{i}"),
+                        notes: "".into(),
+                    },
+                )
+                .unwrap();
+            }
+            1 => {
+                create_payment(
+                    &mut conn,
+                    CreatePaymentInput {
+                        customer_id: cid.clone(),
+                        payment_type: "received".into(),
+                        payment_method: "bank".into(),
+                        amount_paise: 15_000,
+                        reference_no: format!("MX-P-{i}"),
+                        date: Some(date),
+                        notes: None,
+                        receipt_attachment_id: None,
+                        idempotency_key: format!("mx-pay-{i}"),
+                        allow_duplicate: true,
+                    },
+                )
+                .unwrap();
+            }
+            2 => {
+                create_expense(
+                    &mut conn,
+                    CreateExpenseInput {
+                        expense_date: Some(date),
+                        category: exp_cat.clone(),
+                        description: format!("Mixed Exp {i}"),
+                        amount_paise: 5_000,
+                        payment_method: "cash".into(),
+                        is_paid: true,
+                        vendor_name: None,
+                        receipt_attachment_id: None,
+                        notes: None,
+                        idempotency_key: Some(format!("mx-exp-{i}")),
+                    },
+                )
+                .unwrap();
+            }
+            _ => {
+                let ym = &date[..7];
+                let _ = mark_attendance_with_ref(
+                    &mut conn,
+                    MarkAttendanceInput {
+                        date: date.clone(),
+                        records: vec![AttendanceItemInput {
+                            labour_id: worker.clone(),
+                            status: "present".into(),
+                            overtime_paise: 0,
+                        }],
+                    },
+                    ym,
+                );
+            }
+        }
+    }
+
+    let tb_before = get_trial_balance(&conn, None).unwrap();
+    let pnl_before = get_profit_and_loss(&conn, None, None).unwrap();
+    let cf_before = get_cash_flow(&conn, None, None).unwrap();
+
+    // Deliberate failure test: wrong PIN must roll back cleanly without mutating anything
+    let prev_fail = preview_cleanup(
+        &conn,
+        CleanupPreviewRequest {
+            operation: "DELETE_RECORDS_BEFORE_DATE".into(),
+            customer_id: None,
+            cutoff_date: Some("2025-01-01".into()),
+            period_key: None,
+            period_label: None,
+            start_date: None,
+            end_date: None,
+            notes: None,
+        },
+    )
+    .unwrap();
+    let err_res = execute_cleanup(
+        &mut conn,
+        &paths,
+        &account_id,
+        CleanupExecuteRequest {
+            preview_id: prev_fail.preview_id,
+            pin: "WRONG_PIN".into(),
+            confirmation_phrase: CONFIRMATION_PHRASE.into(),
+            acknowledge_backup_copies: true,
+        },
+    );
+    assert!(err_res.is_err());
+
+    // Now execute real cleanup before 2025-01-01
+    let prev = preview_cleanup(
+        &conn,
+        CleanupPreviewRequest {
+            operation: "DELETE_RECORDS_BEFORE_DATE".into(),
+            customer_id: None,
+            cutoff_date: Some("2025-01-01".into()),
+            period_key: None,
+            period_label: None,
+            start_date: None,
+            end_date: None,
+            notes: Some("Mixed lifecycle closure check".into()),
+        },
+    )
+    .unwrap();
+    let res = execute_cleanup(
+        &mut conn,
+        &paths,
+        &account_id,
+        CleanupExecuteRequest {
+            preview_id: prev.preview_id,
+            pin: "OwnerPin@2026".into(),
+            confirmation_phrase: CONFIRMATION_PHRASE.into(),
+            acknowledge_backup_copies: true,
+        },
+    )
+    .unwrap();
+    assert!(res.integrity_verified);
+    assert!(res.trial_balance_ok);
+    assert_eq!(res.balance_mismatches, 0);
+
+    let tb_after = get_trial_balance(&conn, None).unwrap();
+    let pnl_after = get_profit_and_loss(&conn, None, None).unwrap();
+    let cf_after = get_cash_flow(&conn, None, None).unwrap();
+    assert_eq!(tb_after.total_debit_paise, tb_before.total_debit_paise);
+    assert_eq!(pnl_after.net_profit_paise, pnl_before.net_profit_paise);
+    assert_eq!(cf_after.total_cash_in_paise, cf_before.total_cash_in_paise);
 }

@@ -351,6 +351,7 @@ export interface CreatePaymentInput {
   notes?: string;
   receiptAttachmentId?: string;
   idempotencyKey: string;
+  allowDuplicate?: boolean;
 }
 
 export interface TransactionFilter {

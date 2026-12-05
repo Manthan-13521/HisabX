@@ -147,6 +147,7 @@ fn customer_and_supplier_ledger_resets_preserve_exact_finances_and_block_invalid
             notes: Some("Part payment".into()),
             receipt_attachment_id: None,
             idempotency_key: "pay_alpha_001".into(),
+            allow_duplicate: false,
         },
     )
     .unwrap();

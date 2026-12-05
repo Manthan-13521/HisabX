@@ -4,7 +4,11 @@
 use crate::auth;
 use crate::db::DbPaths;
 use crate::error::{AppError, AppResult};
-use crate::services::accounting::{consolidate_journals_for_sources_in_tx, get_trial_balance};
+use crate::models::{CashFlowReport, ProfitAndLossReport};
+use crate::services::accounting::{
+    consolidate_journals_for_sources_in_tx, consolidate_orphaned_v5_journals_in_tx, get_cash_flow,
+    get_profit_and_loss, get_trial_balance, TrialBalanceResponse,
+};
 use crate::services::customers::compute_customer_financials;
 use crate::services::health::count_balance_mismatches;
 use crate::services::housekeeping::{
@@ -1793,6 +1797,16 @@ pub fn execute_cleanup(
             return Err(AppError::Conflict(preview_check.blockers.join(" ")));
         }
 
+        let pre_tb = get_trial_balance(&tx, None)?;
+        let pre_pnl = get_profit_and_loss(&tx, None, None)?;
+        let pre_cf = get_cash_flow(&tx, None, None)?;
+        let pre_cust_total: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(current_due_paise), 0) FROM customers",
+            [],
+            |r| r.get(0),
+        )?;
+        let pre_worker_total = sum_all_worker_net_balances(&tx)?;
+
         let mut del_tx_count = 0i64;
         let mut del_exp_count = 0i64;
         let mut del_party_count = 0i64;
@@ -2196,6 +2210,7 @@ pub fn execute_cleanup(
             _ => unreachable!(),
         }
 
+        let _orphaned_v5 = consolidate_orphaned_v5_journals_in_tx(&tx, &now_str)?;
         let att_queued = queue_unreferenced_attachments(&tx, &all_att_ids, &op, &now_str)?;
         let new_gen = get_cleanup_generation(&tx) + 1;
         tx.execute(
@@ -2207,7 +2222,8 @@ pub fn execute_cleanup(
             [&now_str],
         )?;
 
-        // Verify zero balance drift, balanced Trial Balance, and FK integrity BEFORE commit!
+        // Verify zero balance drift, exact per-account Trial Balance, P&L, Cash Flow,
+        // customer/worker balance parity, and FK integrity BEFORE commit!
         let mismatches = count_balance_mismatches(&tx)?;
         if mismatches > 0 {
             return Err(AppError::Internal(format!(
@@ -2215,12 +2231,33 @@ pub fn execute_cleanup(
                 mismatches
             )));
         }
-        let tb = get_trial_balance(&tx, None)?;
-        if !tb.is_balanced {
-            return Err(AppError::Internal(
-                "Cleanup aborted: Trial Balance is no longer balanced".into(),
-            ));
+        let post_cust_total: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(current_due_paise), 0) FROM customers",
+            [],
+            |r| r.get(0),
+        )?;
+        if post_cust_total != pre_cust_total {
+            return Err(AppError::Internal(format!(
+                "Cleanup aborted: total customer balance changed from {} to {} paise",
+                pre_cust_total, post_cust_total
+            )));
         }
+        let post_worker_total = sum_all_worker_net_balances(&tx)?;
+        if post_worker_total != pre_worker_total {
+            return Err(AppError::Internal(format!(
+                "Cleanup aborted: total worker net balance changed from {} to {} paise",
+                pre_worker_total, post_worker_total
+            )));
+        }
+        let tb = get_trial_balance(&tx, None)?;
+        verify_exact_financial_parity(
+            &pre_tb,
+            &tb,
+            &pre_pnl,
+            &get_profit_and_loss(&tx, None, None)?,
+            &pre_cf,
+            &get_cash_flow(&tx, None, None)?,
+        )?;
         let fk_err_count: i64 = tx
             .prepare("PRAGMA foreign_key_check")?
             .query_map([], |_| Ok(1i64))?
@@ -2332,4 +2369,110 @@ pub fn run_startup_housekeeping(state: &AppState) {
         let _ = run_automatic_housekeeping(conn, &state.paths)?;
         Ok(())
     });
+}
+
+fn sum_all_worker_net_balances(tx: &Connection) -> AppResult<i64> {
+    let mut st = tx.prepare("SELECT id FROM labour_staff")?;
+    let ids: Vec<String> = st
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut total = 0i64;
+    for wid in ids {
+        let l = compute_worker_ledger_totals(tx, &wid)?;
+        total += l.outstanding_wages_paise - l.available_advance_paise;
+    }
+    Ok(total)
+}
+
+fn verify_exact_financial_parity(
+    pre_tb: &TrialBalanceResponse,
+    post_tb: &TrialBalanceResponse,
+    pre_pnl: &ProfitAndLossReport,
+    post_pnl: &ProfitAndLossReport,
+    pre_cf: &CashFlowReport,
+    post_cf: &CashFlowReport,
+) -> AppResult<()> {
+    if !post_tb.is_balanced {
+        return Err(AppError::Internal(
+            "Cleanup aborted: Trial Balance is no longer balanced".into(),
+        ));
+    }
+    if pre_tb.total_debit_paise != post_tb.total_debit_paise
+        || pre_tb.total_credit_paise != post_tb.total_credit_paise
+    {
+        return Err(AppError::Internal(format!(
+            "Cleanup aborted: Trial Balance totals drifted (dr {} -> {}, cr {} -> {})",
+            pre_tb.total_debit_paise,
+            post_tb.total_debit_paise,
+            pre_tb.total_credit_paise,
+            post_tb.total_credit_paise
+        )));
+    }
+    let pre_map: BTreeMap<&str, (i64, i64)> = pre_tb
+        .rows
+        .iter()
+        .map(|r| (r.account_id.as_str(), (r.debit_paise, r.credit_paise)))
+        .collect();
+    let post_map: BTreeMap<&str, (i64, i64)> = post_tb
+        .rows
+        .iter()
+        .map(|r| (r.account_id.as_str(), (r.debit_paise, r.credit_paise)))
+        .collect();
+    for (acc, (dr, cr)) in &pre_map {
+        let (p_dr, p_cr) = post_map.get(acc).copied().unwrap_or((0, 0));
+        if *dr != p_dr || *cr != p_cr {
+            return Err(AppError::Internal(format!(
+                "Cleanup aborted: account {} drifted (dr {} -> {}, cr {} -> {})",
+                acc, dr, p_dr, cr, p_cr
+            )));
+        }
+    }
+    for (acc, (p_dr, p_cr)) in &post_map {
+        if !pre_map.contains_key(acc) && (*p_dr != 0 || *p_cr != 0) {
+            return Err(AppError::Internal(format!(
+                "Cleanup aborted: unexpected non-zero account {} ({}, {})",
+                acc, p_dr, p_cr
+            )));
+        }
+    }
+
+    if pre_pnl.sales_revenue_paise != post_pnl.sales_revenue_paise
+        || pre_pnl.freight_recovered_paise != post_pnl.freight_recovered_paise
+        || pre_pnl.adjustments_income_paise != post_pnl.adjustments_income_paise
+        || pre_pnl.net_revenue_paise != post_pnl.net_revenue_paise
+        || pre_pnl.recorded_direct_cost_paise != post_pnl.recorded_direct_cost_paise
+        || pre_pnl.gross_profit_paise != post_pnl.gross_profit_paise
+        || pre_pnl.operating_expenses_paise != post_pnl.operating_expenses_paise
+        || pre_pnl.payroll_expenses_paise != post_pnl.payroll_expenses_paise
+        || pre_pnl.net_profit_paise != post_pnl.net_profit_paise
+    {
+        return Err(AppError::Internal(format!(
+            "Cleanup aborted: Profit & Loss drifted (net_profit {} -> {}, sales {} -> {})",
+            pre_pnl.net_profit_paise,
+            post_pnl.net_profit_paise,
+            pre_pnl.sales_revenue_paise,
+            post_pnl.sales_revenue_paise
+        )));
+    }
+
+    if pre_cf.customer_payments_received_paise != post_cf.customer_payments_received_paise
+        || pre_cf.sale_inline_payments_received_paise != post_cf.sale_inline_payments_received_paise
+        || pre_cf.total_cash_in_paise != post_cf.total_cash_in_paise
+        || pre_cf.customer_payments_given_paise != post_cf.customer_payments_given_paise
+        || pre_cf.received_goods_inline_paid_paise != post_cf.received_goods_inline_paid_paise
+        || pre_cf.expense_payments_paise != post_cf.expense_payments_paise
+        || pre_cf.payroll_payments_paise != post_cf.payroll_payments_paise
+        || pre_cf.payroll_advances_paise != post_cf.payroll_advances_paise
+        || pre_cf.total_cash_out_paise != post_cf.total_cash_out_paise
+        || pre_cf.net_cash_flow_paise != post_cf.net_cash_flow_paise
+    {
+        return Err(AppError::Internal(format!(
+            "Cleanup aborted: Cash Flow drifted (in {} -> {}, out {} -> {})",
+            pre_cf.total_cash_in_paise,
+            post_cf.total_cash_in_paise,
+            pre_cf.total_cash_out_paise,
+            post_cf.total_cash_out_paise
+        )));
+    }
+    Ok(())
 }

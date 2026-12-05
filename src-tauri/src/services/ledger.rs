@@ -114,6 +114,28 @@ pub fn create_payment_in_tx(
     let notes = input.notes.unwrap_or_default().trim().to_string();
     let ref_no = input.reference_no.trim().chars().take(80).collect::<String>();
 
+    if !input.allow_duplicate {
+        let dup = crate::storage::find_duplicate_payment_candidates(
+            conn,
+            &input.customer_id,
+            input.amount_paise,
+            &tx_date,
+            &ref_no,
+            input.receipt_attachment_id.as_deref(),
+        )?;
+        if dup.has_potential_duplicate {
+            let summary = dup
+                .candidates
+                .first()
+                .map(|c| format!("{} ({})", c.match_reason, c.tx_date))
+                .unwrap_or_else(|| "Matching recent payment found".to_string());
+            return Err(AppError::Conflict(format!(
+                "Potential duplicate payment blocked: {}. Confirm duplicate override to proceed.",
+                summary
+            )));
+        }
+    }
+
     conn.execute(
         "INSERT INTO transactions (
             id, customer_id, tx_date, tx_date_epoch_ms,
