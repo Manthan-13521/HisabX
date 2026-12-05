@@ -342,6 +342,7 @@ fn main() {
                     entry_date: Some("2026-04-03".into()),
                     payment_method: Some("cash".into()),
                     notes: Some("Festival advance".into()),
+                    idempotency_key: None,
                 },
             )?;
             labour::pay_labour(

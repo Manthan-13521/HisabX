@@ -203,6 +203,7 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
     }
 
     let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref())?;
+    crate::services::ensure_date_not_in_closed_period(tx, &tx_date)?;
     let tx_id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     let doc_kind = if input.sale_type == "sent" {
@@ -456,6 +457,7 @@ pub fn create_adjustment_in_tx(tx: &Connection, input: CreateAdjustmentInput) ->
     validate_attachment_if_present(tx, &input.receipt_attachment_id)?;
 
     let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref())?;
+    crate::services::ensure_date_not_in_closed_period(tx, &tx_date)?;
     let tx_id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     let doc_kind = if input.direction == "receivable" {
@@ -591,6 +593,8 @@ pub fn reverse_transaction_in_tx(tx: &Connection, input: ReverseTransactionInput
     }
 
     let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref().or(Some(&orig_date)))?;
+    crate::services::ensure_date_not_in_closed_period(tx, &tx_date)?;
+    crate::services::ensure_date_not_in_closed_period(tx, &orig_date)?;
     let rev_id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
 

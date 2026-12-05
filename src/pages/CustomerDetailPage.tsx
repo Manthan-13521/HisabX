@@ -34,6 +34,7 @@ import { AttachmentViewer } from "../components/AttachmentViewer";
 import { Modal } from "../components/Modal";
 import { SaleTransactionModal } from "../components/SaleTransactionModal";
 import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
+import { ManageCustomerRecordsModal } from "../components/ManageCustomerRecordsModal";
 import { TxTypeBadge } from "../components/TxTypeBadge";
 
 export function CustomerDetailPage() {
@@ -71,6 +72,7 @@ export function CustomerDetailPage() {
   // Reverse modal
   const [reverseTxId, setReverseTxId] = useState<string | null>(null);
   const [reverseReason, setReverseReason] = useState("");
+  const [manageRecordsOpen, setManageRecordsOpen] = useState(false);
 
   const { data: detail, isLoading: detailLoading } = useQuery({
     queryKey: ["customer-detail", customerId],
@@ -248,6 +250,13 @@ export function CustomerDetailPage() {
           >
             <Scale className="w-3.5 h-3.5 text-brand" />
             Adjustment
+          </button>
+          <button
+            type="button"
+            onClick={() => setManageRecordsOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-xs font-medium text-foreground"
+          >
+            Manage Records
           </button>
           <ExportActionButtons
             onExport={(kind) => {
@@ -703,6 +712,14 @@ export function CustomerDetailPage() {
           onClose={() => setViewerAttachmentId(null)}
         />
       )}
+
+      <ManageCustomerRecordsModal
+        open={manageRecordsOpen}
+        onClose={() => setManageRecordsOpen(false)}
+        customerId={customer.id}
+        customerName={customer.name}
+        onChanged={invalidateAll}
+      />
     </div>
   );
 }

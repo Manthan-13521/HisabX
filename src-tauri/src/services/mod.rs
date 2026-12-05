@@ -3,10 +3,12 @@ pub mod analytics;
 pub mod business;
 pub mod customer_export;
 pub mod customers;
+pub mod data_management;
 pub mod engine;
 pub mod expenses;
 pub mod exports;
 pub mod health;
+pub mod housekeeping;
 pub mod labour;
 pub mod ledger;
 pub mod pdf;
@@ -345,4 +347,29 @@ pub fn calc_page_offset(page: i64, limit: i64) -> AppResult<i64> {
     (p - 1)
         .checked_mul(l)
         .ok_or_else(|| AppError::Validation("Pagination page number out of range".into()))
+}
+
+/// Blocks backdated writes/reversals inside a closed financial period, directing users
+/// to record an adjustment on a current open date instead.
+pub fn ensure_date_not_in_closed_period(
+    conn: &rusqlite::Connection,
+    date_str: &str,
+) -> AppResult<()> {
+    use rusqlite::OptionalExtension;
+    let label: Option<String> = conn
+        .query_row(
+            "SELECT label FROM closed_financial_periods
+             WHERE ?1 >= start_date AND ?1 <= end_date
+             ORDER BY end_date DESC LIMIT 1",
+            [date_str],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(period_label) = label {
+        return Err(AppError::Conflict(format!(
+            "Date {} falls inside closed financial period '{}'. Backdated entries or reversals are locked; record an adjustment on a current open date instead.",
+            date_str, period_label
+        )));
+    }
+    Ok(())
 }

@@ -870,6 +870,7 @@ fn cmd_validate_and_restore_backup(
     backup_path: String,
     password: Option<String>,
     confirm_text: Option<String>,
+    allow_pre_cleanup_restore: Option<bool>,
     state: tauri::State<AppState>,
 ) -> Result<String, String> {
     if confirm_text.as_deref().map(str::trim) != Some("RESTORE") {
@@ -879,13 +880,15 @@ fn cmd_validate_and_restore_backup(
         .to_ipc_string());
     }
     let integrity_ok = *state.db_integrity_ok.lock().map_err(|_| "Lock poisoned")?;
+    let mut active_gen = 0i64;
     if integrity_ok {
         let tok = token.unwrap_or_default();
         let pw = password.unwrap_or_default();
-        state
+        active_gen = state
             .with_conn(|conn| {
                 let account_id = auth::require_session(conn, &tok)?;
-                auth::verify_account_password(conn, &account_id, pw)
+                auth::verify_account_password(conn, &account_id, pw)?;
+                Ok(services::data_management::get_cleanup_generation(conn))
             })
             .map_err(|e| e.to_ipc_string())?;
     }
@@ -895,6 +898,16 @@ fn cmd_validate_and_restore_backup(
             .file_name()
             .map(|n| n.to_string_lossy().starts_with("pre_restore_"))
             .unwrap_or(false);
+    if !is_pre_restore && active_gen > 0 && !allow_pre_cleanup_restore.unwrap_or(false) {
+        let bkp_gen = backup::read_backup_cleanup_generation(&folder).map_err(|e| e.to_ipc_string())?;
+        if bkp_gen < active_gen {
+            return Err(error::AppError::Conflict(format!(
+                "This backup belongs to an older pre-cleanup generation (backup gen {}, active gen {}). Restoring it would reintroduce permanently deleted records. Explicitly confirm pre-cleanup restore or use a sanitized post-cleanup backup.",
+                bkp_gen, active_gen
+            ))
+            .to_ipc_string());
+        }
+    }
     let pre_dir = if is_pre_restore {
         let stage_dir = state
             .paths
@@ -1440,6 +1453,148 @@ async fn cmd_login_restore_from_cloud(
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplaceSanitizedBackupsResult {
+    local: backup::SanitizedLocalBackupResult,
+    cloud: Option<cloud::sync::SanitizedCloudBackupResult>,
+}
+
+#[tauri::command]
+fn cmd_get_data_management_overview(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<services::data_management::DataManagementOverview, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            services::data_management::get_data_management_overview(conn, &state.paths)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_customer_data_status(
+    token: String,
+    customer_id: String,
+    state: tauri::State<AppState>,
+) -> Result<services::data_management::CustomerDataStatus, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            services::data_management::get_customer_data_status(conn, &customer_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_toggle_customer_legal_hold(
+    token: String,
+    customer_id: String,
+    legal_hold: bool,
+    reason: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            services::data_management::toggle_customer_legal_hold(
+                conn,
+                &customer_id,
+                legal_hold,
+                reason.as_deref().unwrap_or(""),
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_preview_data_cleanup(
+    token: String,
+    request: services::data_management::CleanupPreviewRequest,
+    state: tauri::State<AppState>,
+) -> Result<services::data_management::CleanupPreviewResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            services::data_management::preview_cleanup(conn, request)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_execute_data_cleanup(
+    token: String,
+    request: services::data_management::CleanupExecuteRequest,
+    state: tauri::State<AppState>,
+) -> Result<services::data_management::CleanupExecuteResult, String> {
+    state
+        .with_conn(|conn| {
+            let account_id = auth::require_session(conn, &token)?;
+            services::data_management::execute_cleanup(conn, &state.paths, &account_id, request)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_clean_unnecessary_files(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<services::housekeeping::HousekeepingSummary, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            services::housekeeping::clean_unnecessary_files(conn, &state.paths)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_optimize_database(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<services::housekeeping::OptimizeDbResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            Ok(())
+        })
+        .map_err(|e| e.to_ipc_string())?;
+    services::housekeeping::optimize_database(&state).map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+async fn cmd_replace_backups_with_sanitized(
+    token: String,
+    pin: String,
+    include_cloud: Option<bool>,
+    app: tauri::AppHandle,
+) -> Result<ReplaceSanitizedBackupsResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let st = app.state::<AppState>();
+        let local = st
+            .with_conn(|conn| {
+                let account_id = auth::require_session(conn, &token)?;
+                auth::verify_account_password(conn, &account_id, pin)?;
+                backup::replace_local_backups_with_sanitized(conn, &st.paths)
+            })
+            .map_err(|e| e.to_ipc_string())?;
+
+        let cloud = if include_cloud.unwrap_or(true) {
+            let res = cloud::sync::replace_cloud_backups_with_sanitized(&st)
+                .map_err(|e| e.to_ipc_string())?;
+            Some(res)
+        } else {
+            None
+        };
+
+        Ok(ReplaceSanitizedBackupsResult { local, cloud })
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // APP ENTRY POINT
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1600,6 +1755,14 @@ pub fn run() {
             cmd_login_connect_google_drive,
             cmd_login_discover_cloud_backups,
             cmd_login_restore_from_cloud,
+            cmd_get_data_management_overview,
+            cmd_get_customer_data_status,
+            cmd_toggle_customer_legal_hold,
+            cmd_preview_data_cleanup,
+            cmd_execute_data_cleanup,
+            cmd_clean_unnecessary_files,
+            cmd_optimize_database,
+            cmd_replace_backups_with_sanitized,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Hisab Desktop")

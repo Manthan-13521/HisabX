@@ -456,11 +456,41 @@ pub(super) fn get_expense_accrual(
          FROM expenses WHERE {exp_where}
          GROUP BY category ORDER BY SUM(amount_paise) DESC"
     ))?;
-    let expense_breakdown: Vec<(String, i64)> = exp_stmt
+    let active_breakdown: Vec<(String, i64)> = exp_stmt
         .query_map(rusqlite::params_from_iter(exp_binds.iter()), |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+
+    let mut hist_exp_clauses = vec!["1=1".to_string()];
+    let mut hist_exp_binds: Vec<i64> = Vec::new();
+    if let Some(s) = sms {
+        hist_exp_binds.push(s);
+        hist_exp_clauses.push(format!("summary_date_epoch_ms >= ?{}", hist_exp_binds.len()));
+    }
+    if let Some(e) = ems {
+        hist_exp_binds.push(e);
+        hist_exp_clauses.push(format!("summary_date_epoch_ms < ?{}", hist_exp_binds.len()));
+    }
+    let mut hist_exp_stmt = conn.prepare(&format!(
+        "SELECT category, COALESCE(SUM(total_amount_paise), 0)
+         FROM historical_expense_daily_summaries
+         WHERE {}
+         GROUP BY category",
+        hist_exp_clauses.join(" AND ")
+    ))?;
+    let mut cat_map = std::collections::BTreeMap::<String, i64>::new();
+    for (cat, amt) in active_breakdown {
+        *cat_map.entry(cat).or_insert(0) += amt;
+    }
+    for r in hist_exp_stmt.query_map(rusqlite::params_from_iter(hist_exp_binds.iter()), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (cat, amt) = r?;
+        *cat_map.entry(cat).or_insert(0) += amt;
+    }
+    let mut expense_breakdown: Vec<(String, i64)> = cat_map.into_iter().collect();
+    expense_breakdown.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let operating_expenses_paise: i64 = expense_breakdown.iter().map(|(_, amt)| *amt).sum();
 
     // Payroll expense: earned attendance wages + attendance overtime + salary payment overtime/bonus - deduction
@@ -572,7 +602,7 @@ pub fn get_profit_and_loss(
     }
     let tx_where = tx_clauses.join(" AND ");
 
-    let (sales_revenue_paise, freight_recovered_paise, adjustments_income_paise): (i64, i64, i64) = conn.query_row(
+    let (active_sales_rev, active_freight, active_adj_income): (i64, i64, i64) = conn.query_row(
         &format!(
             "SELECT
                 COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN subtotal_paise ELSE 0 END), 0),
@@ -583,6 +613,43 @@ pub fn get_profit_and_loss(
         rusqlite::params_from_iter(binds.iter()),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+
+    let mut hist_clauses = vec!["1=1".to_string()];
+    let mut hist_binds: Vec<i64> = Vec::new();
+    if let Some(s) = sms {
+        hist_binds.push(s);
+        hist_clauses.push(format!("summary_date_epoch_ms >= ?{}", hist_binds.len()));
+    }
+    if let Some(e) = ems {
+        hist_binds.push(e);
+        hist_clauses.push(format!("summary_date_epoch_ms < ?{}", hist_binds.len()));
+    }
+    let hist_where = hist_clauses.join(" AND ");
+    let (
+        hist_sales_rev,
+        hist_freight,
+        hist_adj_income,
+        hist_direct_cost,
+        hist_costed,
+        hist_uncosted,
+    ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
+        &format!(
+            "SELECT
+                COALESCE(SUM(sales_sent_subtotal_paise), 0),
+                COALESCE(SUM(sales_sent_freight_paise), 0),
+                COALESCE(SUM(adj_receivable_paise - adj_payable_paise), 0),
+                COALESCE(SUM(sales_sent_direct_cost_paise), 0),
+                COALESCE(SUM(costed_lines_count), 0),
+                COALESCE(SUM(uncosted_lines_count), 0)
+             FROM historical_tx_daily_summaries WHERE {hist_where}"
+        ),
+        rusqlite::params_from_iter(hist_binds.iter()),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )?;
+
+    let sales_revenue_paise = active_sales_rev + hist_sales_rev;
+    let freight_recovered_paise = active_freight + hist_freight;
+    let adjustments_income_paise = active_adj_income + hist_adj_income;
 
     let net_revenue_paise = sales_revenue_paise + freight_recovered_paise;
 
@@ -599,7 +666,7 @@ pub fn get_profit_and_loss(
     if ems.is_some() {
         line_clauses.push(format!("t.tx_date_epoch_ms < ?{}", binds.len()));
     }
-    let (recorded_direct_cost_paise, costed_lines_count, uncosted_lines_count): (i64, i64, i64) = conn.query_row(
+    let (active_direct_cost, active_costed, active_uncosted): (i64, i64, i64) = conn.query_row(
         &format!(
             "SELECT
                 COALESCE(SUM(CASE WHEN ti.direct_cost_paise IS NOT NULL THEN ((ti.qty_milli * ti.direct_cost_paise) + 500) / 1000 ELSE 0 END), 0),
@@ -613,6 +680,10 @@ pub fn get_profit_and_loss(
         rusqlite::params_from_iter(binds.iter()),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+
+    let recorded_direct_cost_paise = active_direct_cost + hist_direct_cost;
+    let costed_lines_count = active_costed + hist_costed;
+    let uncosted_lines_count = active_uncosted + hist_uncosted;
 
     let has_complete_cost_data = uncosted_lines_count == 0;
     let gross_profit_paise = net_revenue_paise - recorded_direct_cost_paise;
@@ -682,7 +753,7 @@ pub(super) fn get_cash_disbursements(
         exp_binds.push(e);
         exp_clauses.push(format!("expense_date_epoch_ms < ?{}", exp_binds.len()));
     }
-    let expense_payments_paise: i64 = conn.query_row(
+    let active_expense_payments_paise: i64 = conn.query_row(
         &format!(
             "SELECT COALESCE(SUM(amount_paise), 0) FROM expenses WHERE {}",
             exp_clauses.join(" AND ")
@@ -690,6 +761,25 @@ pub(super) fn get_cash_disbursements(
         rusqlite::params_from_iter(exp_binds.iter()),
         |r| r.get(0),
     )?;
+    let mut hist_exp_clauses = vec!["1=1".to_string()];
+    let mut hist_exp_binds: Vec<i64> = Vec::new();
+    if let Some(s) = start_ms {
+        hist_exp_binds.push(s);
+        hist_exp_clauses.push(format!("summary_date_epoch_ms >= ?{}", hist_exp_binds.len()));
+    }
+    if let Some(e) = end_exclusive_ms {
+        hist_exp_binds.push(e);
+        hist_exp_clauses.push(format!("summary_date_epoch_ms < ?{}", hist_exp_binds.len()));
+    }
+    let hist_expense_payments_paise: i64 = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(paid_amount_paise), 0) FROM historical_expense_daily_summaries WHERE {}",
+            hist_exp_clauses.join(" AND ")
+        ),
+        rusqlite::params_from_iter(hist_exp_binds.iter()),
+        |r| r.get(0),
+    )?;
+    let expense_payments_paise = active_expense_payments_paise + hist_expense_payments_paise;
 
     let mut lp_clauses = vec!["is_reversed = 0".to_string()];
     let mut lp_binds: Vec<i64> = Vec::new();
@@ -758,10 +848,10 @@ pub fn get_cash_flow(
     let tx_where = tx_clauses.join(" AND ");
 
     let (
-        customer_payments_received_paise,
-        sale_inline_payments_received_paise,
-        customer_payments_given_paise,
-        received_goods_inline_paid_paise,
+        active_cust_pay_recv,
+        active_sale_inline_recv,
+        active_cust_pay_given,
+        active_recv_inline_paid,
     ): (i64, i64, i64, i64) = conn.query_row(
         &format!(
             "SELECT
@@ -775,9 +865,43 @@ pub fn get_cash_flow(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
 
+    let mut hist_clauses = vec!["1=1".to_string()];
+    let mut hist_binds: Vec<i64> = Vec::new();
+    if let Some(s) = sms {
+        hist_binds.push(s);
+        hist_clauses.push(format!("summary_date_epoch_ms >= ?{}", hist_binds.len()));
+    }
+    if let Some(e) = ems {
+        hist_binds.push(e);
+        hist_clauses.push(format!("summary_date_epoch_ms < ?{}", hist_binds.len()));
+    }
+    let hist_where = hist_clauses.join(" AND ");
+    let (
+        hist_cust_pay_recv,
+        hist_sale_inline_recv,
+        hist_cust_pay_given,
+        hist_recv_inline_paid,
+    ): (i64, i64, i64, i64) = conn.query_row(
+        &format!(
+            "SELECT
+                COALESCE(SUM(payments_received_paise), 0),
+                COALESCE(SUM(sales_sent_paid_paise), 0),
+                COALESCE(SUM(payments_given_paise), 0),
+                COALESCE(SUM(products_received_paid_paise), 0)
+             FROM historical_tx_daily_summaries WHERE {hist_where}"
+        ),
+        rusqlite::params_from_iter(hist_binds.iter()),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+
+    let customer_payments_received_paise = active_cust_pay_recv + hist_cust_pay_recv;
+    let sale_inline_payments_received_paise = active_sale_inline_recv + hist_sale_inline_recv;
+    let customer_payments_given_paise = active_cust_pay_given + hist_cust_pay_given;
+    let received_goods_inline_paid_paise = active_recv_inline_paid + hist_recv_inline_paid;
+
     let disbursements = get_cash_disbursements(conn, sms, ems)?;
 
-    // Method breakdown for incoming receipts
+    // Method breakdown for incoming receipts (active + historical)
     let mut pm_stmt = conn.prepare(&format!(
         "SELECT COALESCE(payment_method, 'cash'),
                 COALESCE(SUM(CASE
@@ -788,17 +912,33 @@ pub fn get_cash_flow(
          WHERE {tx_where}
            AND ((category = 'PAYMENT' AND transaction_type = 'received')
                 OR (category = 'SALE' AND transaction_type = 'sent' AND paid_amount_paise > 0))
-         GROUP BY COALESCE(payment_method, 'cash')
-         ORDER BY total DESC"
+         GROUP BY COALESCE(payment_method, 'cash')"
     ))?;
-    let methods_breakdown: Vec<MethodBreakdownPoint> = pm_stmt
-        .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
-            Ok(MethodBreakdownPoint {
-                method: r.get(0)?,
-                total_paise: r.get(1)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut pm_map = std::collections::BTreeMap::<String, i64>::new();
+    for r in pm_stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (m, t) = r?;
+        *pm_map.entry(m).or_insert(0) += t;
+    }
+    let mut hist_pm_stmt = conn.prepare(&format!(
+        "SELECT COALESCE(NULLIF(payment_method, ''), 'cash'),
+                COALESCE(SUM(payments_received_paise + sales_sent_paid_paise), 0) AS total
+         FROM historical_tx_daily_summaries
+         WHERE {hist_where} AND (payments_received_paise + sales_sent_paid_paise) > 0
+         GROUP BY COALESCE(NULLIF(payment_method, ''), 'cash')"
+    ))?;
+    for r in hist_pm_stmt.query_map(rusqlite::params_from_iter(hist_binds.iter()), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (m, t) = r?;
+        *pm_map.entry(m).or_insert(0) += t;
+    }
+    let mut methods_breakdown: Vec<MethodBreakdownPoint> = pm_map
+        .into_iter()
+        .map(|(method, total_paise)| MethodBreakdownPoint { method, total_paise })
+        .collect();
+    methods_breakdown.sort_by(|a, b| b.total_paise.cmp(&a.total_paise).then_with(|| a.method.cmp(&b.method)));
 
     let total_cash_in_paise = customer_payments_received_paise + sale_inline_payments_received_paise;
     let total_cash_out_paise =

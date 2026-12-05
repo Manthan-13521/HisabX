@@ -1365,6 +1365,98 @@ pub fn restore_from_cloud_backup(
     Ok(pre_dir.to_string_lossy().to_string())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedCloudBackupResult {
+    pub backup_id: Option<String>,
+    pub google_deleted: usize,
+    pub r2_deleted: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Uploads a fresh sanitized encrypted backup first, then deletes older remote
+/// Hisab-managed backups from configured Google Drive / Cloudflare R2 destinations.
+pub fn replace_cloud_backups_with_sanitized(state: &AppState) -> AppResult<SanitizedCloudBackupResult> {
+    let mut warnings = vec![
+        "Previously exported PDF/Excel files or external copies cannot be recalled remotely.".into(),
+    ];
+    let sync_res = run_cloud_sync(state, true, None, "sanitized_replace")?;
+    let Some(new_backup_id) = sync_res.backup_id.clone() else {
+        return Ok(SanitizedCloudBackupResult {
+            backup_id: None,
+            google_deleted: 0,
+            r2_deleted: 0,
+            warnings,
+        });
+    };
+
+    let (settings, business_id) = state.with_conn(|conn| {
+        Ok((
+            load_cloud_settings(conn)?,
+            crate::db::get_db_instance_id(conn)?,
+        ))
+    })?;
+
+    let mut google_deleted = 0usize;
+    if settings.google_drive_enabled
+        && sync_res
+            .google_result
+            .as_ref()
+            .is_some_and(|r| r.success)
+    {
+        if let Ok(mut listed) = google_drive::list_managed_backups(
+            state.secrets.as_ref(),
+            &settings.google_client_id,
+            &settings.google_endpoint_override,
+            None,
+            Some(&business_id),
+        ) {
+            sort_remote_backups_desc(&mut listed);
+            for old in listed.into_iter().filter(|b| b.backup_id != new_backup_id) {
+                if google_drive::delete_managed_backup_permanently(
+                    state.secrets.as_ref(),
+                    &settings.google_client_id,
+                    &settings.google_endpoint_override,
+                    &old.remote_id,
+                    &business_id,
+                )
+                .is_ok()
+                {
+                    google_deleted += 1;
+                }
+            }
+        }
+        warnings.push("Google Drive: Older managed backups were permanently deleted via Drive API.".into());
+    }
+
+    let mut r2_deleted = 0usize;
+    if settings.r2_enabled && sync_res.r2_result.as_ref().is_some_and(|r| r.success) {
+        if let Ok(cfg) = R2Config::load_from_secrets(
+            state.secrets.as_ref(),
+            &settings.r2_account_id,
+            &settings.r2_bucket_name,
+            &settings.r2_endpoint_override,
+        ) {
+            if let Ok(mut listed) = r2::list_managed_backups(&cfg, Some(&business_id)) {
+                sort_remote_backups_desc(&mut listed);
+                for old in listed.into_iter().filter(|b| b.backup_id != new_backup_id) {
+                    if r2::delete_managed_backup(&cfg, &old.remote_id, &business_id).is_ok() {
+                        r2_deleted += 1;
+                    }
+                }
+            }
+        }
+        warnings.push("Cloudflare R2: Older objects deleted; if bucket Object Versioning is enabled on R2, noncurrent versions remain governed by your bucket lifecycle policy.".into());
+    }
+
+    Ok(SanitizedCloudBackupResult {
+        backup_id: Some(new_backup_id),
+        google_deleted,
+        r2_deleted,
+        warnings,
+    })
+}
+
 /// Checks if a backup is due (startup, 6h cadence when data changed, or pending retry)
 /// and runs cloud sync safely off the UI thread.
 pub fn run_scheduled_cloud_sync_if_due(paths: &DbPaths, state: &AppState, trigger: &str) {

@@ -196,6 +196,7 @@ pub fn create_expense_in_tx(tx: &Connection, input: CreateExpenseInput) -> AppRe
     }
 
     let (expense_date, expense_date_epoch_ms) = parse_tx_date(input.expense_date.as_deref())?;
+    crate::services::ensure_date_not_in_closed_period(tx, &expense_date)?;
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     let vendor_name = input.vendor_name.unwrap_or_default().trim().to_string();
@@ -276,6 +277,7 @@ pub fn mark_expense_paid(
         _ => "cash".to_string(),
     };
     let (p_date, p_epoch) = parse_tx_date(paid_date)?;
+    crate::services::ensure_date_not_in_closed_period(&tx, &p_date)?;
     let now = Utc::now().to_rfc3339();
     tx.execute(
         "UPDATE expenses SET is_paid = 1, paid_date = ?1, payment_method = ?2, updated_at = ?3 WHERE id = ?4",
@@ -311,6 +313,8 @@ pub fn reverse_expense(conn: &mut Connection, expense_id: &str, reason: &str) ->
         return Err(AppError::Conflict("Expense is already reversed".into()));
     }
     let (rev_date, rev_epoch) = parse_tx_date(None)?;
+    crate::services::ensure_date_not_in_closed_period(&tx, &rev_date)?;
+    crate::services::ensure_date_not_in_closed_period(&tx, &rec.expense_date)?;
     let now = Utc::now().to_rfc3339();
     tx.execute(
         "UPDATE expenses SET is_reversed = 1, updated_at = ?1 WHERE id = ?2",
@@ -464,11 +468,62 @@ fn query_expenses(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let mut hist_clauses = vec!["1=1".to_string()];
+    let mut hist_binds: Vec<SqlValue> = Vec::new();
+    let has_unpaid_only = filter.is_paid == Some(false);
+    let has_pm_filter = filter
+        .payment_method
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("ALL"));
+    let has_search = filter
+        .search
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty());
+
+    let (historical_count, historical_total_amount_paise, historical_paid_amount_paise): (i64, i64, i64) =
+        if has_pm_filter || has_search || has_unpaid_only {
+            (0, 0, 0)
+        } else {
+            if let Some(ref s) = filter.start_date.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                let ms = ist_start_of_day_epoch_ms(s)?;
+                hist_clauses.push(format!("summary_date_epoch_ms >= ?{}", hist_binds.len() + 1));
+                hist_binds.push(SqlValue::Integer(ms));
+            }
+            if let Some(ref e) = filter.end_date.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                let ms = ist_end_exclusive_epoch_ms(e)?;
+                hist_clauses.push(format!("summary_date_epoch_ms < ?{}", hist_binds.len() + 1));
+                hist_binds.push(SqlValue::Integer(ms));
+            }
+            if let Some(ref cat) = filter.category.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                if !cat.eq_ignore_ascii_case("ALL") {
+                    hist_clauses.push(format!("LOWER(category) = LOWER(?{})", hist_binds.len() + 1));
+                    hist_binds.push(SqlValue::Text(cat.to_string()));
+                }
+            }
+            conn.query_row(
+                &format!(
+                    "SELECT COALESCE(SUM(expense_count), 0),
+                            COALESCE(SUM(total_amount_paise), 0),
+                            COALESCE(SUM(paid_amount_paise), 0)
+                     FROM historical_expense_daily_summaries
+                     WHERE {}",
+                    hist_clauses.join(" AND ")
+                ),
+                rusqlite::params_from_iter(hist_binds.iter()),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?
+        };
+
     Ok(ExpenseListResponse {
         expenses,
         total_count,
         total_amount_paise,
         paid_amount_paise,
         unpaid_amount_paise,
+        historical_count,
+        historical_total_amount_paise,
+        historical_paid_amount_paise,
     })
 }

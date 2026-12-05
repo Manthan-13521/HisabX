@@ -889,6 +889,7 @@ fn historical_v2_backup_folder_restores_and_migrates_to_v4_cleanly() {
         created_at: "2026-12-02T10:00:00Z".into(),
         db_sha256: db_sha,
         db_size_bytes: db_len,
+        cleanup_generation: 0,
         attachments: vec![],
     };
     std::fs::write(
@@ -905,7 +906,7 @@ fn historical_v2_backup_folder_restores_and_migrates_to_v4_cleanly() {
         .with_conn(|conn| {
             let ver: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
             assert_eq!(ver, SCHEMA_VERSION);
-            assert_eq!(ver, 4);
+            assert_eq!(ver, 5);
             let reg = labour::get_payroll_register_with_ref(conn, Some("2026-12"), None, Some("2026-12-05"))?;
             assert_eq!(reg.workers.len(), 1);
             assert_eq!(reg.workers[0].name, "Babu");

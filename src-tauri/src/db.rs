@@ -10,7 +10,9 @@ pub const HISAB_MIGRATION_003_SQL: &str =
     include_str!("../migrations/003_hisab_payroll_attendance_upgrade.sql");
 pub const HISAB_MIGRATION_004_SQL: &str =
     include_str!("../migrations/004_hisab_payroll_advance_idempotency.sql");
-pub const SCHEMA_VERSION: i64 = 4;
+pub const HISAB_MIGRATION_005_SQL: &str =
+    include_str!("../migrations/005_hisab_smart_data_management.sql");
+pub const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -73,6 +75,7 @@ pub fn apply_pragmas(conn: &Connection) -> AppResult<()> {
         PRAGMA foreign_keys = ON;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = FULL;
+        PRAGMA secure_delete = ON;
         PRAGMA busy_timeout = 15000;
         PRAGMA wal_autocheckpoint = 1000;
         PRAGMA temp_store = MEMORY;
@@ -282,6 +285,14 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![4, "004_hisab_payroll_advance_idempotency", now_str],
+                )?;
+            }
+            if current_version < 5 {
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute_batch(HISAB_MIGRATION_005_SQL)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![5, "005_hisab_smart_data_management", now_str],
                 )?;
             }
             tx.commit()?;

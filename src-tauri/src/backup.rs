@@ -53,7 +53,18 @@ pub struct BackupManifest {
     pub created_at: String,
     pub db_sha256: String,
     pub db_size_bytes: u64,
+    #[serde(default)]
+    pub cleanup_generation: i64,
     pub attachments: Vec<BackupAttachmentEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedLocalBackupResult {
+    pub new_backup_id: String,
+    pub removed_local_backups: usize,
+    pub removed_pre_restores: usize,
+    pub cleanup_generation: i64,
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
@@ -174,6 +185,16 @@ pub fn create_backup(
             }
         }
 
+        let cleanup_generation: i64 = conn
+            .query_row(
+                "SELECT value FROM app_metadata WHERE key = 'cleanup_generation'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+
         let manifest = BackupManifest {
             format_version: 1,
             app_id: "hisab".to_string(),
@@ -182,6 +203,7 @@ pub fn create_backup(
             created_at: ts.to_rfc3339(),
             db_sha256,
             db_size_bytes,
+            cleanup_generation,
             attachments,
         };
         let manifest_path = temp_dir.join("manifest.json");
@@ -419,6 +441,7 @@ pub fn stage_pre_restore_backup(
         created_at: Utc::now().to_rfc3339(),
         db_sha256,
         db_size_bytes,
+        cleanup_generation: 0,
         attachments,
     };
     fs::write(
@@ -1047,3 +1070,54 @@ fn restore_transition(named: &str) {
 #[cfg(not(test))]
 #[inline(always)]
 fn restore_transition(_: &str) {}
+
+pub fn read_backup_cleanup_generation(folder: &Path) -> AppResult<i64> {
+    let manifest = read_manifest(folder)?;
+    Ok(manifest.cleanup_generation)
+}
+
+/// Creates a fresh post-cleanup sanitized local backup and deletes all older local
+/// backups and pre-restore directories so deleted records cannot linger locally.
+pub fn replace_local_backups_with_sanitized(
+    conn: &Connection,
+    paths: &DbPaths,
+) -> AppResult<SanitizedLocalBackupResult> {
+    let entry = create_backup(conn, paths, None, "sanitized")?;
+    let cleanup_generation: i64 = conn
+        .query_row(
+            "SELECT value FROM app_metadata WHERE key = 'cleanup_generation'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+
+    let mut removed_local_backups = 0usize;
+    let mut removed_pre_restores = 0usize;
+    if let Ok(entries) = fs::read_dir(&paths.backups_dir) {
+        for item in entries.flatten() {
+            let p = item.path();
+            let name = item.file_name().to_string_lossy().to_string();
+            if name == entry.backup_id {
+                continue;
+            }
+            if name.starts_with("hisab_backup_") {
+                if fs::remove_dir_all(&p).is_ok() {
+                    removed_local_backups += 1;
+                }
+            } else if name.starts_with("pre_restore_") {
+                if fs::remove_dir_all(&p).is_ok() {
+                    removed_pre_restores += 1;
+                }
+            }
+        }
+    }
+
+    Ok(SanitizedLocalBackupResult {
+        new_backup_id: entry.backup_id,
+        removed_local_backups,
+        removed_pre_restores,
+        cleanup_generation,
+    })
+}

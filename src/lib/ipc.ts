@@ -377,6 +377,14 @@ export interface PaymentSummaryStats {
   netCashflowPaise: number;
 }
 
+export interface PaymentSummaryStats {
+  totalReceiptsPaise: number;
+  totalDisbursementsPaise: number;
+  netCashflowPaise: number;
+  historicalReceiptsPaise?: number;
+  historicalDisbursementsPaise?: number;
+}
+
 export interface PaymentsPageResponse {
   data: TransactionRecord[];
   summary: PaymentSummaryStats;
@@ -392,6 +400,10 @@ export interface SalesRegisterResponse {
   receivedTotalPaise: number;
   sentCount: number;
   receivedCount: number;
+  historicalSentTotalPaise?: number;
+  historicalReceivedTotalPaise?: number;
+  historicalSentCount?: number;
+  historicalReceivedCount?: number;
   total: number;
   page: number;
   limit: number;
@@ -455,6 +467,9 @@ export interface ExpenseListResponse {
   totalAmountPaise: number;
   paidAmountPaise: number;
   unpaidAmountPaise: number;
+  historicalCount?: number;
+  historicalTotalAmountPaise?: number;
+  historicalPaidAmountPaise?: number;
 }
 
 export interface LabourStaffView {
@@ -1238,13 +1253,38 @@ export const ipc = {
   listPreRestores: () => authedInvoke<PreRestoreEntry[]>("cmd_list_pre_restores"),
   restoreBackup: (
     backupPath: string,
-    options?: { password?: string; confirmText?: string },
+    options?: { password?: string; confirmText?: string; allowPreCleanupRestore?: boolean },
   ) =>
     invoke<string>("cmd_validate_and_restore_backup", {
       token: getAuthToken() || null,
       backupPath,
       password: options?.password ?? null,
       confirmText: options?.confirmText ?? null,
+      allowPreCleanupRestore: options?.allowPreCleanupRestore ?? null,
+    }),
+
+  // Smart Data Management & Permanent Cleanup
+  getDataManagementOverview: () =>
+    authedInvoke<DataManagementOverview>("cmd_get_data_management_overview"),
+  getCustomerDataStatus: (customerId: string) =>
+    authedInvoke<CustomerDataStatus>("cmd_get_customer_data_status", { customerId }),
+  toggleCustomerLegalHold: (customerId: string, legalHold: boolean, reason?: string) =>
+    authedInvoke<void>("cmd_toggle_customer_legal_hold", {
+      customerId,
+      legalHold,
+      reason,
+    }),
+  previewDataCleanup: (request: CleanupPreviewRequest) =>
+    authedInvoke<CleanupPreviewResult>("cmd_preview_data_cleanup", { request }),
+  executeDataCleanup: (request: CleanupExecuteRequest) =>
+    authedInvoke<CleanupExecuteResult>("cmd_execute_data_cleanup", { request }),
+  cleanUnnecessaryFiles: () =>
+    authedInvoke<HousekeepingSummary>("cmd_clean_unnecessary_files"),
+  optimizeDatabase: () => authedInvoke<OptimizeDbResult>("cmd_optimize_database"),
+  replaceBackupsWithSanitized: (pin: string, includeCloud = true) =>
+    authedInvoke<ReplaceSanitizedBackupsResult>("cmd_replace_backups_with_sanitized", {
+      pin,
+      includeCloud,
     }),
 
   // Dual Cloud Backup & Disaster Recovery
@@ -1544,4 +1584,214 @@ export function todayIST(): string {
 
 export function currentMonthIST(): string {
   return todayIST().slice(0, 7);
+}
+
+export interface ModuleRecordCounts {
+  customers: number;
+  zeroBalanceParties: number;
+  products: number;
+  transactions: number;
+  transactionItems: number;
+  expenses: number;
+  invoices: number;
+  attachments: number;
+  labourStaff: number;
+  labourAttendance: number;
+  labourPayments: number;
+  journalEntries: number;
+  historicalTxSummaries: number;
+  historicalExpenseSummaries: number;
+  closedPeriods: number;
+}
+
+export interface ClosedFinancialPeriodRecord {
+  id: string;
+  periodKey: string;
+  label: string;
+  startDate: string;
+  endDate: string;
+  closedAt: string;
+  cleanupAuditId?: string | null;
+  closingReceivablesPaise: number;
+  closingPayablesPaise: number;
+  closingWagesDuePaise: number;
+  closingWorkerAdvancesPaise: number;
+  totalSalesPaise: number;
+  totalExpensesPaise: number;
+  notes: string;
+}
+
+export interface DataCleanupAuditRecord {
+  id: string;
+  operation: string;
+  scopeLabel: string;
+  targetPartyId?: string | null;
+  cutoffDate?: string | null;
+  periodKey?: string | null;
+  recordsDeleted: number;
+  recordsProtected: number;
+  attachmentsDeleted: number;
+  summaryAmountPaise: number;
+  openingBalanceBeforePaise?: number | null;
+  openingBalanceAfterPaise?: number | null;
+  cleanupGeneration: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  status: string;
+  notes: string;
+  executedAt: string;
+}
+
+export interface DataManagementOverview {
+  dbSizeBytes: number;
+  walSizeBytes: number;
+  reclaimableBytes: number;
+  attachmentsBytes: number;
+  backupsBytes: number;
+  tempBytes: number;
+  totalStorageBytes: number;
+  counts: ModuleRecordCounts;
+  oldestTxDate?: string | null;
+  newestTxDate?: string | null;
+  oldestExpenseDate?: string | null;
+  newestExpenseDate?: string | null;
+  protectedGstInvoicesCount: number;
+  legalHoldPartiesCount: number;
+  estimatedRemovableTxCount: number;
+  estimatedRemovableExpenseCount: number;
+  cleanupGeneration: number;
+  lastCleanupAt?: string | null;
+  lastOptimizedAt?: string | null;
+  lastHousekeepingAt?: string | null;
+  closedPeriods: ClosedFinancialPeriodRecord[];
+  recentAudits: DataCleanupAuditRecord[];
+}
+
+export interface CustomerDataStatus {
+  customerId: string;
+  customerName: string;
+  currentDuePaise: number;
+  legalHold: boolean;
+  legalHoldReason: string;
+  activeTxCount: number;
+  oldestTxDate?: string | null;
+  newestTxDate?: string | null;
+  protectedGstTxCount: number;
+  canFreshZeroReset: boolean;
+  canPermanentDelete: boolean;
+  blockers: string[];
+}
+
+export interface CleanupPreviewRequest {
+  operation:
+    | "RESET_CUSTOMER_WITH_BALANCE"
+    | "RESET_CUSTOMER_FRESH_ZERO"
+    | "DELETE_CUSTOMER_BEFORE_DATE"
+    | "PERMANENT_DELETE_CUSTOMER"
+    | "CLEAN_SETTLED_PARTIES"
+    | "DELETE_RECORDS_BEFORE_DATE"
+    | "CLOSE_FINANCIAL_PERIOD";
+  customerId?: string;
+  cutoffDate?: string;
+  periodKey?: string;
+  periodLabel?: string;
+  startDate?: string;
+  endDate?: string;
+  notes?: string;
+}
+
+export interface CleanupPreviewResult {
+  previewId: string;
+  snapshotHash: string;
+  expiresAt: string;
+  operation: string;
+  scopeLabel: string;
+  canExecute: boolean;
+  blockers: string[];
+  warnings: string[];
+  targetCustomerName?: string | null;
+  beforeBalancePaise: number;
+  afterBalancePaise: number;
+  transactionsToDelete: number;
+  transactionItemsToDelete: number;
+  expensesToDelete: number;
+  attachmentsToUnreference: number;
+  partiesToDelete: number;
+  protectedTxSkipped: number;
+  summaryAmountPaise: number;
+  estimatedDbBytesReclaimable: number;
+  estimatedAttachmentBytesReclaimable: number;
+  reportImpactNote: string;
+}
+
+export interface CleanupExecuteRequest {
+  previewId: string;
+  pin: string;
+  confirmationPhrase: string;
+  acknowledgeBackupCopies: boolean;
+}
+
+export interface CleanupExecuteResult {
+  auditId: string;
+  operation: string;
+  cleanupGeneration: number;
+  deletedTransactions: number;
+  deletedExpenses: number;
+  deletedParties: number;
+  attachmentsQueuedForDeletion: number;
+  attachmentsFilesRemoved: number;
+  bytesReclaimed: number;
+  beforeBalancePaise: number;
+  afterBalancePaise: number;
+  integrityVerified: boolean;
+  trialBalanceOk: boolean;
+  balanceMismatches: number;
+}
+
+export interface HousekeepingSummary {
+  expiredSessionsDeleted: number;
+  expiredPreviewsDeleted: number;
+  staleStagingAttachmentsDeleted: number;
+  pendingFilesDeleted: number;
+  orphanFilesDeleted: number;
+  abandonedTempDirsDeleted: number;
+  bytesReclaimed: number;
+  ranAt: string;
+}
+
+export interface OptimizeDbResult {
+  beforeDbBytes: number;
+  afterDbBytes: number;
+  walBeforeBytes: number;
+  walAfterBytes: number;
+  reclaimedBytes: number;
+  freeDiskBytesBefore?: number | null;
+  optimizedAt: string;
+}
+
+export interface ReplaceSanitizedBackupsResult {
+  local: {
+    newBackupId: string;
+    removedLocalBackups: number;
+    removedPreRestores: number;
+    cleanupGeneration: number;
+  };
+  cloud?: {
+    backupId?: string | null;
+    googleDeleted: number;
+    r2Deleted: number;
+    warnings: string[];
+  } | null;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val < 10 && idx > 0 ? val.toFixed(1) : Math.round(val)} ${units[idx]}`;
 }

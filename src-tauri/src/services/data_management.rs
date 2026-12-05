@@ -1,0 +1,1905 @@
+//! Smart Data Cleanup, Permanent Deletion, Ledger Reset, Financial Period Closing,
+//! and 20-Year Storage Management for Hisab Desktop.
+
+use crate::auth;
+use crate::db::DbPaths;
+use crate::error::{AppError, AppResult};
+use crate::services::accounting::get_trial_balance;
+use crate::services::customers::compute_customer_financials;
+use crate::services::health::count_balance_mismatches;
+use crate::services::housekeeping::{
+    dir_size_bytes, measure_temp_bytes, run_automatic_housekeeping,
+};
+use crate::services::{ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms, parse_date_key};
+use crate::state::AppState;
+use chrono::{Duration, Months, Utc};
+use chrono_tz::Asia::Kolkata;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use uuid::Uuid;
+
+pub const CONFIRMATION_PHRASE: &str = "DELETE PERMANENTLY";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleRecordCounts {
+    pub customers: i64,
+    pub zero_balance_parties: i64,
+    pub products: i64,
+    pub transactions: i64,
+    pub transaction_items: i64,
+    pub expenses: i64,
+    pub invoices: i64,
+    pub attachments: i64,
+    pub labour_staff: i64,
+    pub labour_attendance: i64,
+    pub labour_payments: i64,
+    pub journal_entries: i64,
+    pub historical_tx_summaries: i64,
+    pub historical_expense_summaries: i64,
+    pub closed_periods: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedFinancialPeriodRecord {
+    pub id: String,
+    pub period_key: String,
+    pub label: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub closed_at: String,
+    pub cleanup_audit_id: Option<String>,
+    pub closing_receivables_paise: i64,
+    pub closing_payables_paise: i64,
+    pub closing_wages_due_paise: i64,
+    pub closing_worker_advances_paise: i64,
+    pub total_sales_paise: i64,
+    pub total_expenses_paise: i64,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataCleanupAuditRecord {
+    pub id: String,
+    pub operation: String,
+    pub scope_label: String,
+    pub target_party_id: Option<String>,
+    pub cutoff_date: Option<String>,
+    pub period_key: Option<String>,
+    pub records_deleted: i64,
+    pub records_protected: i64,
+    pub attachments_deleted: i64,
+    pub summary_amount_paise: i64,
+    pub opening_balance_before_paise: Option<i64>,
+    pub opening_balance_after_paise: Option<i64>,
+    pub cleanup_generation: i64,
+    pub bytes_before: i64,
+    pub bytes_after: i64,
+    pub status: String,
+    pub notes: String,
+    pub executed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataManagementOverview {
+    pub db_size_bytes: u64,
+    pub wal_size_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub attachments_bytes: u64,
+    pub backups_bytes: u64,
+    pub temp_bytes: u64,
+    pub total_storage_bytes: u64,
+    pub counts: ModuleRecordCounts,
+    pub oldest_tx_date: Option<String>,
+    pub newest_tx_date: Option<String>,
+    pub oldest_expense_date: Option<String>,
+    pub newest_expense_date: Option<String>,
+    pub protected_gst_invoices_count: i64,
+    pub legal_hold_parties_count: i64,
+    pub estimated_removable_tx_count: i64,
+    pub estimated_removable_expense_count: i64,
+    pub cleanup_generation: i64,
+    pub last_cleanup_at: Option<String>,
+    pub last_optimized_at: Option<String>,
+    pub last_housekeeping_at: Option<String>,
+    pub closed_periods: Vec<ClosedFinancialPeriodRecord>,
+    pub recent_audits: Vec<DataCleanupAuditRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomerDataStatus {
+    pub customer_id: String,
+    pub customer_name: String,
+    pub current_due_paise: i64,
+    pub legal_hold: bool,
+    pub legal_hold_reason: String,
+    pub active_tx_count: i64,
+    pub oldest_tx_date: Option<String>,
+    pub newest_tx_date: Option<String>,
+    pub protected_gst_tx_count: i64,
+    pub can_fresh_zero_reset: bool,
+    pub can_permanent_delete: bool,
+    pub blockers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupPreviewRequest {
+    pub operation: String,
+    pub customer_id: Option<String>,
+    pub cutoff_date: Option<String>,
+    pub period_key: Option<String>,
+    pub period_label: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupPreviewResult {
+    pub preview_id: String,
+    pub snapshot_hash: String,
+    pub expires_at: String,
+    pub operation: String,
+    pub scope_label: String,
+    pub can_execute: bool,
+    pub blockers: Vec<String>,
+    pub warnings: Vec<String>,
+    pub target_customer_name: Option<String>,
+    pub before_balance_paise: i64,
+    pub after_balance_paise: i64,
+    pub transactions_to_delete: i64,
+    pub transaction_items_to_delete: i64,
+    pub expenses_to_delete: i64,
+    pub attachments_to_unreference: i64,
+    pub parties_to_delete: i64,
+    pub protected_tx_skipped: i64,
+    pub summary_amount_paise: i64,
+    pub estimated_db_bytes_reclaimable: u64,
+    pub estimated_attachment_bytes_reclaimable: u64,
+    pub report_impact_note: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupExecuteRequest {
+    pub preview_id: String,
+    pub pin: String,
+    pub confirmation_phrase: String,
+    pub acknowledge_backup_copies: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupExecuteResult {
+    pub audit_id: String,
+    pub operation: String,
+    pub cleanup_generation: i64,
+    pub deleted_transactions: i64,
+    pub deleted_expenses: i64,
+    pub deleted_parties: i64,
+    pub attachments_queued_for_deletion: i64,
+    pub attachments_files_removed: i64,
+    pub bytes_reclaimed: u64,
+    pub before_balance_paise: i64,
+    pub after_balance_paise: i64,
+    pub integrity_verified: bool,
+    pub trial_balance_ok: bool,
+    pub balance_mismatches: i64,
+}
+
+fn gst_retention_cutoff_date(conn: &Connection) -> AppResult<Option<String>> {
+    let gst_reg: String = conn
+        .query_row(
+            "SELECT gst_registration_type FROM business_profile WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "UNREGISTERED".to_string());
+    if gst_reg.eq_ignore_ascii_case("UNREGISTERED") {
+        return Ok(None);
+    }
+    let today_ist = Utc::now().with_timezone(&Kolkata).date_naive();
+    let cutoff = today_ist
+        .checked_sub_months(Months::new(72))
+        .unwrap_or(today_ist);
+    Ok(Some(cutoff.format("%Y-%m-%d").to_string()))
+}
+
+fn protected_gst_tx_ids(conn: &Connection) -> AppResult<HashSet<String>> {
+    let mut set = HashSet::new();
+    let Some(cutoff) = gst_retention_cutoff_date(conn)? else {
+        return Ok(set);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT linked_sale_tx_id
+         FROM invoices
+         WHERE is_gst_invoice = 1 AND invoice_date >= ?1 AND linked_sale_tx_id IS NOT NULL",
+    )?;
+    for id in stmt
+        .query_map([&cutoff], |r| r.get::<_, String>(0))?
+        .flatten()
+    {
+        set.insert(id);
+    }
+    // Also protect any reversal row pointing to a protected tx
+    if !set.is_empty() {
+        let mut rev_stmt = conn.prepare(
+            "SELECT id, reversal_of_tx_id FROM transactions WHERE reversal_of_tx_id IS NOT NULL",
+        )?;
+        for r in rev_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .flatten()
+        {
+            if set.contains(&r.1) {
+                set.insert(r.0);
+            }
+        }
+    }
+    Ok(set)
+}
+
+pub fn get_cleanup_generation(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT value FROM app_metadata WHERE key = 'cleanup_generation'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|s| s.parse::<i64>().ok())
+    .unwrap_or(0)
+}
+
+fn compute_snapshot_hash(conn: &Connection) -> AppResult<String> {
+    let (tx_cnt, tx_sum): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(amount_paise), 0) FROM transactions",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (exp_cnt, exp_sum): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(amount_paise), 0) FROM expenses",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (cust_cnt, cust_due_sum, hold_cnt): (i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(current_due_paise), 0), COALESCE(SUM(legal_hold), 0) FROM customers",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let inv_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM invoices", [], |r| r.get(0))?;
+    let closed_cnt: i64 =
+        conn.query_row("SELECT COUNT(*) FROM closed_financial_periods", [], |r| r.get(0))?;
+    let gen = get_cleanup_generation(conn);
+
+    let payload = format!(
+        "{tx_cnt}:{tx_sum}:{exp_cnt}:{exp_sum}:{cust_cnt}:{cust_due_sum}:{hold_cnt}:{inv_cnt}:{closed_cnt}:{gen}"
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(payload.as_bytes());
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn get_data_management_overview(
+    conn: &Connection,
+    paths: &DbPaths,
+) -> AppResult<DataManagementOverview> {
+    let db_size_bytes = fs::metadata(&paths.db_path).map(|m| m.len()).unwrap_or(0);
+    let mut wal_os = paths.db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_size_bytes = fs::metadata(std::path::PathBuf::from(wal_os))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let freelist_count: u64 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        .max(0) as u64;
+    let page_size: u64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(4096)
+        .max(0) as u64;
+    let reclaimable_bytes = freelist_count.saturating_mul(page_size);
+
+    let attachments_bytes = dir_size_bytes(&paths.attachments_dir);
+    let backups_bytes = dir_size_bytes(&paths.backups_dir);
+    let temp_bytes = measure_temp_bytes(paths);
+    let total_storage_bytes = db_size_bytes
+        .saturating_add(wal_size_bytes)
+        .saturating_add(attachments_bytes)
+        .saturating_add(backups_bytes)
+        .saturating_add(temp_bytes);
+
+    let scalar = |sql: &str| -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0)
+    };
+    let counts = ModuleRecordCounts {
+        customers: scalar("SELECT COUNT(*) FROM customers"),
+        zero_balance_parties: scalar("SELECT COUNT(*) FROM customers WHERE current_due_paise = 0"),
+        products: scalar("SELECT COUNT(*) FROM products"),
+        transactions: scalar("SELECT COUNT(*) FROM transactions"),
+        transaction_items: scalar("SELECT COUNT(*) FROM transaction_items"),
+        expenses: scalar("SELECT COUNT(*) FROM expenses"),
+        invoices: scalar("SELECT COUNT(*) FROM invoices"),
+        attachments: scalar("SELECT COUNT(*) FROM attachments"),
+        labour_staff: scalar("SELECT COUNT(*) FROM labour_staff"),
+        labour_attendance: scalar("SELECT COUNT(*) FROM labour_attendance"),
+        labour_payments: scalar("SELECT COUNT(*) FROM labour_payments"),
+        journal_entries: scalar("SELECT COUNT(*) FROM journal_entries"),
+        historical_tx_summaries: scalar("SELECT COUNT(*) FROM historical_tx_daily_summaries"),
+        historical_expense_summaries: scalar("SELECT COUNT(*) FROM historical_expense_daily_summaries"),
+        closed_periods: scalar("SELECT COUNT(*) FROM closed_financial_periods"),
+    };
+
+    let (oldest_tx_date, newest_tx_date): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT MIN(tx_date), MAX(tx_date) FROM transactions WHERE category != 'OPENING'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (oldest_expense_date, newest_expense_date): (Option<String>, Option<String>) =
+        conn.query_row(
+            "SELECT MIN(expense_date), MAX(expense_date) FROM expenses",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+    let protected_gst_invoices_count = if let Some(cutoff) = gst_retention_cutoff_date(conn)? {
+        conn.query_row(
+            "SELECT COUNT(*) FROM invoices WHERE is_gst_invoice = 1 AND invoice_date >= ?1",
+            [&cutoff],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    let legal_hold_parties_count = scalar("SELECT COUNT(*) FROM customers WHERE legal_hold = 1");
+
+    let one_year_ago = (Utc::now().with_timezone(&Kolkata).date_naive() - Duration::days(365))
+        .format("%Y-%m-%d")
+        .to_string();
+    let protected_ids = protected_gst_tx_ids(conn)?;
+    let mut est_tx = 0i64;
+    {
+        let mut st = conn.prepare(
+            "SELECT t.id FROM transactions t
+             JOIN customers c ON c.id = t.customer_id
+             WHERE t.tx_date < ?1 AND t.category != 'OPENING' AND c.legal_hold = 0",
+        )?;
+        for id in st.query_map([&one_year_ago], |r| r.get::<_, String>(0))?.flatten() {
+            if !protected_ids.contains(&id) {
+                est_tx += 1;
+            }
+        }
+    }
+    let estimated_removable_expense_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM expenses WHERE expense_date < ?1",
+        [&one_year_ago],
+        |r| r.get(0),
+    )?;
+
+    let meta_opt = |k: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM app_metadata WHERE key = ?1",
+            [k],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    };
+
+    let mut cp_stmt = conn.prepare(
+        "SELECT id, period_key, label, start_date, end_date, closed_at, cleanup_audit_id,
+                closing_receivables_paise, closing_payables_paise, closing_wages_due_paise,
+                closing_worker_advances_paise, total_sales_paise, total_expenses_paise, notes
+         FROM closed_financial_periods
+         ORDER BY end_date DESC",
+    )?;
+    let closed_periods = cp_stmt
+        .query_map([], |r| {
+            Ok(ClosedFinancialPeriodRecord {
+                id: r.get(0)?,
+                period_key: r.get(1)?,
+                label: r.get(2)?,
+                start_date: r.get(3)?,
+                end_date: r.get(4)?,
+                closed_at: r.get(5)?,
+                cleanup_audit_id: r.get(6)?,
+                closing_receivables_paise: r.get(7)?,
+                closing_payables_paise: r.get(8)?,
+                closing_wages_due_paise: r.get(9)?,
+                closing_worker_advances_paise: r.get(10)?,
+                total_sales_paise: r.get(11)?,
+                total_expenses_paise: r.get(12)?,
+                notes: r.get(13)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut au_stmt = conn.prepare(
+        "SELECT id, operation, scope_label, target_party_id, cutoff_date, period_key,
+                records_deleted, records_protected, attachments_deleted, summary_amount_paise,
+                opening_balance_before_paise, opening_balance_after_paise,
+                cleanup_generation, bytes_before, bytes_after, status, notes, executed_at
+         FROM data_cleanup_audit
+         ORDER BY executed_at DESC
+         LIMIT 50",
+    )?;
+    let recent_audits = au_stmt
+        .query_map([], |r| {
+            Ok(DataCleanupAuditRecord {
+                id: r.get(0)?,
+                operation: r.get(1)?,
+                scope_label: r.get(2)?,
+                target_party_id: r.get(3)?,
+                cutoff_date: r.get(4)?,
+                period_key: r.get(5)?,
+                records_deleted: r.get(6)?,
+                records_protected: r.get(7)?,
+                attachments_deleted: r.get(8)?,
+                summary_amount_paise: r.get(9)?,
+                opening_balance_before_paise: r.get(10)?,
+                opening_balance_after_paise: r.get(11)?,
+                cleanup_generation: r.get(12)?,
+                bytes_before: r.get(13)?,
+                bytes_after: r.get(14)?,
+                status: r.get(15)?,
+                notes: r.get(16)?,
+                executed_at: r.get(17)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(DataManagementOverview {
+        db_size_bytes,
+        wal_size_bytes,
+        reclaimable_bytes,
+        attachments_bytes,
+        backups_bytes,
+        temp_bytes,
+        total_storage_bytes,
+        counts,
+        oldest_tx_date,
+        newest_tx_date,
+        oldest_expense_date,
+        newest_expense_date,
+        protected_gst_invoices_count,
+        legal_hold_parties_count,
+        estimated_removable_tx_count: est_tx,
+        estimated_removable_expense_count,
+        cleanup_generation: get_cleanup_generation(conn),
+        last_cleanup_at: meta_opt("last_cleanup_at"),
+        last_optimized_at: meta_opt("last_optimized_at"),
+        last_housekeeping_at: meta_opt("last_housekeeping_at"),
+        closed_periods,
+        recent_audits,
+    })
+}
+
+pub fn toggle_customer_legal_hold(
+    conn: &mut Connection,
+    customer_id: &str,
+    legal_hold: bool,
+    reason: &str,
+) -> AppResult<()> {
+    let now = Utc::now().to_rfc3339();
+    let updated = conn.execute(
+        "UPDATE customers SET legal_hold = ?1, legal_hold_reason = ?2, updated_at = ?3 WHERE id = ?4",
+        params![i64::from(legal_hold), reason.trim(), now, customer_id],
+    )?;
+    if updated == 0 {
+        return Err(AppError::NotFound("Customer/Supplier not found".into()));
+    }
+    Ok(())
+}
+
+pub fn get_customer_data_status(
+    conn: &Connection,
+    customer_id: &str,
+) -> AppResult<CustomerDataStatus> {
+    let (name, current_due_paise, legal_hold_int, legal_hold_reason): (String, i64, i64, String) =
+        conn.query_row(
+            "SELECT name, current_due_paise, legal_hold, legal_hold_reason FROM customers WHERE id = ?1",
+            [customer_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Customer/Supplier not found".into()))?;
+    let legal_hold = legal_hold_int != 0;
+
+    let (active_tx_count, oldest_tx_date, newest_tx_date): (i64, Option<String>, Option<String>) =
+        conn.query_row(
+            "SELECT COUNT(*), MIN(tx_date), MAX(tx_date) FROM transactions WHERE customer_id = ?1",
+            [customer_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+
+    let protected_ids = protected_gst_tx_ids(conn)?;
+    let mut protected_gst_tx_count = 0i64;
+    let mut stmt = conn.prepare("SELECT id FROM transactions WHERE customer_id = ?1")?;
+    for id in stmt.query_map([customer_id], |r| r.get::<_, String>(0))?.flatten() {
+        if protected_ids.contains(&id) {
+            protected_gst_tx_count += 1;
+        }
+    }
+
+    let mut blockers = Vec::new();
+    if legal_hold {
+        blockers.push(format!(
+            "Legal Hold is active{}",
+            if legal_hold_reason.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", legal_hold_reason)
+            }
+        ));
+    }
+    if current_due_paise != 0 {
+        blockers.push("Outstanding balance is non-zero; settle or carry balance forward first.".into());
+    }
+    if protected_gst_tx_count > 0 {
+        blockers.push(format!(
+            "{} GST invoice transaction(s) are within the 6-year statutory retention period.",
+            protected_gst_tx_count
+        ));
+    }
+
+    Ok(CustomerDataStatus {
+        customer_id: customer_id.to_string(),
+        customer_name: name,
+        current_due_paise,
+        legal_hold,
+        legal_hold_reason,
+        active_tx_count,
+        oldest_tx_date,
+        newest_tx_date,
+        protected_gst_tx_count,
+        can_fresh_zero_reset: !legal_hold && current_due_paise == 0,
+        can_permanent_delete: blockers.is_empty(),
+        blockers,
+    })
+}
+
+struct TxEvalResult {
+    eligible_tx_ids: Vec<String>,
+    protected_skipped: i64,
+    items_count: i64,
+    summary_amount_paise: i64,
+}
+
+fn evaluate_tx_scope(
+    conn: &Connection,
+    customer_id: Option<&str>,
+    start_date: Option<&str>,
+    cutoff_exclusive: Option<&str>,
+    end_inclusive: Option<&str>,
+    respect_customer_legal_hold: bool,
+) -> AppResult<TxEvalResult> {
+    let protected_gst = protected_gst_tx_ids(conn)?;
+    let mut clauses = vec!["t.category != 'OPENING'".to_string()];
+    let mut binds: Vec<String> = Vec::new();
+    if let Some(cid) = customer_id {
+        binds.push(cid.to_string());
+        clauses.push(format!("t.customer_id = ?{}", binds.len()));
+    }
+    if let Some(s) = start_date {
+        binds.push(s.to_string());
+        clauses.push(format!("t.tx_date >= ?{}", binds.len()));
+    }
+    if let Some(c) = cutoff_exclusive {
+        binds.push(c.to_string());
+        clauses.push(format!("t.tx_date < ?{}", binds.len()));
+    }
+    if let Some(e) = end_inclusive {
+        binds.push(e.to_string());
+        clauses.push(format!("t.tx_date <= ?{}", binds.len()));
+    }
+
+    let sql = format!(
+        "SELECT t.id, t.amount_paise, t.is_reversed, c.legal_hold
+         FROM transactions t
+         JOIN customers c ON c.id = t.customer_id
+         WHERE {}",
+        clauses.join(" AND ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut eligible_tx_ids = Vec::new();
+    let mut protected_skipped = 0i64;
+    let mut summary_amount_paise = 0i64;
+
+    for row in stmt
+        .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .flatten()
+    {
+        let (id, amt, is_rev, hold) = row;
+        if (respect_customer_legal_hold && hold != 0) || protected_gst.contains(&id) {
+            protected_skipped += 1;
+            continue;
+        }
+        eligible_tx_ids.push(id);
+        if is_rev == 0 {
+            summary_amount_paise = summary_amount_paise.saturating_add(amt);
+        }
+    }
+
+    let mut items_count = 0i64;
+    if !eligible_tx_ids.is_empty() {
+        let mut item_stmt =
+            conn.prepare("SELECT COUNT(*) FROM transaction_items WHERE transaction_id = ?1")?;
+        for tid in &eligible_tx_ids {
+            items_count += item_stmt
+                .query_row([tid], |r| r.get::<_, i64>(0))
+                .unwrap_or(0);
+        }
+    }
+
+    Ok(TxEvalResult {
+        eligible_tx_ids,
+        protected_skipped,
+        items_count,
+        summary_amount_paise,
+    })
+}
+
+fn evaluate_expense_scope(
+    conn: &Connection,
+    start_date: Option<&str>,
+    cutoff_exclusive: Option<&str>,
+    end_inclusive: Option<&str>,
+) -> AppResult<(Vec<String>, i64)> {
+    let mut clauses = vec!["1=1".to_string()];
+    let mut binds: Vec<String> = Vec::new();
+    if let Some(s) = start_date {
+        binds.push(s.to_string());
+        clauses.push(format!("expense_date >= ?{}", binds.len()));
+    }
+    if let Some(c) = cutoff_exclusive {
+        binds.push(c.to_string());
+        clauses.push(format!("expense_date < ?{}", binds.len()));
+    }
+    if let Some(e) = end_inclusive {
+        binds.push(e.to_string());
+        clauses.push(format!("expense_date <= ?{}", binds.len()));
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, amount_paise, is_reversed FROM expenses WHERE {}",
+        clauses.join(" AND ")
+    ))?;
+    let mut ids = Vec::new();
+    let mut total_amt = 0i64;
+    for r in stmt
+        .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })?
+        .flatten()
+    {
+        ids.push(r.0);
+        if r.2 == 0 {
+            total_amt = total_amt.saturating_add(r.1);
+        }
+    }
+    Ok((ids, total_amt))
+}
+
+fn find_settled_deletable_parties(
+    conn: &Connection,
+    cutoff_exclusive: Option<&str>,
+) -> AppResult<(Vec<String>, i64)> {
+    let protected_gst = protected_gst_tx_ids(conn)?;
+    let mut stmt = conn.prepare(
+        "SELECT id FROM customers WHERE current_due_paise = 0 AND legal_hold = 0",
+    )?;
+    let candidates: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut deletable = Vec::new();
+    let mut skipped = 0i64;
+    for cid in candidates {
+        let mut has_protected = false;
+        let mut tx_stmt = conn.prepare("SELECT id, tx_date FROM transactions WHERE customer_id = ?1")?;
+        for r in tx_stmt
+            .query_map([&cid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .flatten()
+        {
+            if protected_gst.contains(&r.0) {
+                has_protected = true;
+                break;
+            }
+            if let Some(cut) = cutoff_exclusive {
+                if r.1.as_str() >= cut {
+                    has_protected = true;
+                    break;
+                }
+            }
+        }
+        if !has_protected {
+            // Also check protected GST invoices directly linked to customer
+            if let Some(gst_cut) = gst_retention_cutoff_date(conn)? {
+                let gst_cnt: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM invoices WHERE customer_id = ?1 AND is_gst_invoice = 1 AND invoice_date >= ?2",
+                    params![cid, gst_cut],
+                    |r| r.get(0),
+                )?;
+                if gst_cnt > 0 {
+                    has_protected = true;
+                }
+            }
+        }
+        if has_protected {
+            skipped += 1;
+        } else {
+            deletable.push(cid);
+        }
+    }
+    Ok((deletable, skipped))
+}
+
+pub fn preview_cleanup(
+    conn: &Connection,
+    req: CleanupPreviewRequest,
+) -> AppResult<CleanupPreviewResult> {
+    let op = req.operation.trim().to_uppercase();
+    let mut blockers = Vec::new();
+    let mut warnings = Vec::new();
+    let mut target_customer_name = None;
+    let mut before_balance_paise = 0i64;
+    let mut after_balance_paise = 0i64;
+    let mut transactions_to_delete = 0i64;
+    let mut transaction_items_to_delete = 0i64;
+    let mut expenses_to_delete = 0i64;
+    let mut parties_to_delete = 0i64;
+    let protected_tx_skipped: i64;
+    let mut summary_amount_paise = 0i64;
+    let mut attachment_ids: HashSet<String> = HashSet::new();
+    let mut tx_ids_for_att: Vec<String> = Vec::new();
+    let mut exp_ids_for_att: Vec<String> = Vec::new();
+
+    let scope_label: String;
+    let report_impact_note: String;
+
+    match op.as_str() {
+        "RESET_CUSTOMER_WITH_BALANCE" | "RESET_CUSTOMER_FRESH_ZERO" | "DELETE_CUSTOMER_BEFORE_DATE" | "PERMANENT_DELETE_CUSTOMER" => {
+            let cid = req
+                .customer_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::Validation("customerId is required".into()))?;
+            let status = get_customer_data_status(conn, cid)?;
+            target_customer_name = Some(status.customer_name.clone());
+            before_balance_paise = status.current_due_paise;
+            after_balance_paise = status.current_due_paise;
+            if status.legal_hold {
+                blockers.push(format!(
+                    "Legal Hold is enabled for '{}'. Disable Legal Hold before deleting records.",
+                    status.customer_name
+                ));
+            }
+
+            if op == "RESET_CUSTOMER_FRESH_ZERO" && status.current_due_paise != 0 {
+                blockers.push(
+                    "Fresh Start With Zero Balance requires a ₹0.00 outstanding balance. Use 'Reset Ledger With Current Balance' instead.".into(),
+                );
+            }
+            if op == "PERMANENT_DELETE_CUSTOMER" {
+                for b in &status.blockers {
+                    if !blockers.contains(b) {
+                        blockers.push(b.clone());
+                    }
+                }
+                parties_to_delete = 1;
+            }
+
+            let cutoff = if op == "DELETE_CUSTOMER_BEFORE_DATE" {
+                let c = req
+                    .cutoff_date
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::Validation("cutoffDate is required".into()))?;
+                parse_date_key(c)?;
+                Some(c.to_string())
+            } else {
+                None
+            };
+
+            let eval = evaluate_tx_scope(conn, Some(cid), None, cutoff.as_deref(), None, false)?;
+            transactions_to_delete = eval.eligible_tx_ids.len() as i64;
+            transaction_items_to_delete = eval.items_count;
+            protected_tx_skipped = eval.protected_skipped;
+            summary_amount_paise = eval.summary_amount_paise;
+            tx_ids_for_att = eval.eligible_tx_ids;
+
+            if op == "PERMANENT_DELETE_CUSTOMER" && protected_tx_skipped > 0 {
+                blockers.push(format!(
+                    "{} protected GST transaction(s) cannot be deleted.",
+                    protected_tx_skipped
+                ));
+            }
+            if protected_tx_skipped > 0 {
+                warnings.push(format!(
+                    "{} GST invoice transaction(s) within 6-year statutory retention will be preserved.",
+                    protected_tx_skipped
+                ));
+            }
+
+            scope_label = match op.as_str() {
+                "RESET_CUSTOMER_WITH_BALANCE" => format!("Reset Ledger (Keep Balance) — {}", status.customer_name),
+                "RESET_CUSTOMER_FRESH_ZERO" => format!("Fresh Zero-Balance Reset — {}", status.customer_name),
+                "DELETE_CUSTOMER_BEFORE_DATE" => format!("Delete Before {} — {}", cutoff.as_deref().unwrap_or(""), status.customer_name),
+                _ => format!("Permanently Delete Party — {}", status.customer_name),
+            };
+            report_impact_note = "Deleted records will be summarized into historical daily totals so P&L, Cash Flow, Trial Balance, and Dashboard remain exact to ₹0.00. Carry-forward opening balance preserves party receivable/payable.".into();
+        }
+        "CLEAN_SETTLED_PARTIES" => {
+            if let Some(ref c) = req.cutoff_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parse_date_key(c)?;
+            }
+            let (party_ids, skipped) = find_settled_deletable_parties(
+                conn,
+                req.cutoff_date.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            )?;
+            parties_to_delete = party_ids.len() as i64;
+            protected_tx_skipped = skipped;
+            for cid in &party_ids {
+                let eval = evaluate_tx_scope(conn, Some(cid), None, None, None, false)?;
+                transactions_to_delete += eval.eligible_tx_ids.len() as i64;
+                transaction_items_to_delete += eval.items_count;
+                summary_amount_paise = summary_amount_paise.saturating_add(eval.summary_amount_paise);
+                tx_ids_for_att.extend(eval.eligible_tx_ids);
+            }
+            if parties_to_delete == 0 {
+                blockers.push("No settled zero-balance parties without statutory holds matched the criteria.".into());
+            }
+            scope_label = "Clean Settled Zero-Balance Customers & Suppliers".to_string();
+            report_impact_note = "Zero-balance parties with no active post-cutoff activity or GST retention holds are permanently removed; their historical sales/payments are preserved in daily summaries.".into();
+        }
+        "DELETE_RECORDS_BEFORE_DATE" => {
+            let cutoff = req
+                .cutoff_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::Validation("cutoffDate is required".into()))?;
+            parse_date_key(cutoff)?;
+            let eval = evaluate_tx_scope(conn, None, None, Some(cutoff), None, true)?;
+            let (exp_ids, exp_amt) = evaluate_expense_scope(conn, None, Some(cutoff), None)?;
+            transactions_to_delete = eval.eligible_tx_ids.len() as i64;
+            transaction_items_to_delete = eval.items_count;
+            expenses_to_delete = exp_ids.len() as i64;
+            protected_tx_skipped = eval.protected_skipped;
+            summary_amount_paise = eval.summary_amount_paise.saturating_add(exp_amt);
+            tx_ids_for_att = eval.eligible_tx_ids;
+            exp_ids_for_att = exp_ids;
+            if transactions_to_delete == 0 && expenses_to_delete == 0 {
+                blockers.push(format!("No eligible transactions or expenses found before {}.", cutoff));
+            }
+            if protected_tx_skipped > 0 {
+                warnings.push(format!(
+                    "{} transaction(s) skipped due to Legal Hold or 6-year GST retention.",
+                    protected_tx_skipped
+                ));
+            }
+            scope_label = format!("Delete All Eligible Records Before {}", cutoff);
+            report_impact_note = "All eligible pre-cutoff sales, purchases, payments, and expenses are permanently deleted from registers and replaced by daily summaries and customer carry-forward balances.".into();
+        }
+        "CLOSE_FINANCIAL_PERIOD" => {
+            let pkey = req
+                .period_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::Validation("periodKey is required".into()))?;
+            let start = req
+                .start_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::Validation("startDate is required".into()))?;
+            let end = req
+                .end_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::Validation("endDate is required".into()))?;
+            parse_date_key(start)?;
+            parse_date_key(end)?;
+            if start > end {
+                return Err(AppError::Validation("Period startDate cannot be after endDate".into()));
+            }
+            let already_closed: bool = conn.query_row(
+                "SELECT COUNT(*) > 0 FROM closed_financial_periods WHERE period_key = ?1",
+                [pkey],
+                |r| r.get(0),
+            )?;
+            if already_closed {
+                blockers.push(format!("Financial period '{}' is already closed.", pkey));
+            }
+            let eval = evaluate_tx_scope(conn, None, Some(start), None, Some(end), true)?;
+            let (exp_ids, exp_amt) = evaluate_expense_scope(conn, Some(start), None, Some(end))?;
+            transactions_to_delete = eval.eligible_tx_ids.len() as i64;
+            transaction_items_to_delete = eval.items_count;
+            expenses_to_delete = exp_ids.len() as i64;
+            protected_tx_skipped = eval.protected_skipped;
+            summary_amount_paise = eval.summary_amount_paise.saturating_add(exp_amt);
+            tx_ids_for_att = eval.eligible_tx_ids;
+            exp_ids_for_att = exp_ids;
+            let lbl = req
+                .period_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(pkey);
+            scope_label = format!("Close Financial Period {} ({} to {})", lbl, start, end);
+            report_impact_note = "Period will be locked against backdated edits, closing snapshots recorded, and eligible period transactions/expenses permanently summarized and deleted.".into();
+        }
+        other => {
+            return Err(AppError::Validation(format!(
+                "Unsupported cleanup operation: {}",
+                other
+            )));
+        }
+    }
+
+    // Estimate attachment unreferencing & bytes
+    for tid in &tx_ids_for_att {
+        if let Ok(Some(aid)) = conn
+            .query_row(
+                "SELECT receipt_attachment_id FROM transactions WHERE id = ?1",
+                [tid],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(|o| o.flatten())
+        {
+            attachment_ids.insert(aid);
+        }
+    }
+    for eid in &exp_ids_for_att {
+        if let Ok(Some(aid)) = conn
+            .query_row(
+                "SELECT receipt_attachment_id FROM expenses WHERE id = ?1",
+                [eid],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(|o| o.flatten())
+        {
+            attachment_ids.insert(aid);
+        }
+    }
+    let mut est_att_bytes = 0u64;
+    for aid in &attachment_ids {
+        let sz: i64 = conn
+            .query_row(
+                "SELECT size_bytes FROM attachments WHERE id = ?1",
+                [aid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        est_att_bytes = est_att_bytes.saturating_add(sz.max(0) as u64);
+    }
+
+    let estimated_db_bytes_reclaimable = (transactions_to_delete as u64)
+        .saturating_mul(420)
+        .saturating_add((transaction_items_to_delete as u64).saturating_mul(160))
+        .saturating_add((expenses_to_delete as u64).saturating_mul(280));
+
+    let preview_id = Uuid::new_v4().to_string();
+    let snapshot_hash = compute_snapshot_hash(conn)?;
+    let now = Utc::now();
+    let expires_at = (now + Duration::minutes(15)).to_rfc3339();
+    let payload_json = serde_json::to_string(&req)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize preview: {e}")))?;
+
+    conn.execute(
+        "INSERT INTO data_cleanup_previews (preview_id, operation, payload_json, snapshot_hash, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            preview_id,
+            op,
+            payload_json,
+            snapshot_hash,
+            expires_at,
+            now.to_rfc3339()
+        ],
+    )?;
+
+    Ok(CleanupPreviewResult {
+        preview_id,
+        snapshot_hash,
+        expires_at,
+        operation: op,
+        scope_label,
+        can_execute: blockers.is_empty(),
+        blockers,
+        warnings,
+        target_customer_name,
+        before_balance_paise,
+        after_balance_paise,
+        transactions_to_delete,
+        transaction_items_to_delete,
+        expenses_to_delete,
+        attachments_to_unreference: attachment_ids.len() as i64,
+        parties_to_delete,
+        protected_tx_skipped,
+        summary_amount_paise,
+        estimated_db_bytes_reclaimable,
+        estimated_attachment_bytes_reclaimable: est_att_bytes,
+        report_impact_note,
+    })
+}
+
+/// Summarizes eligible non-reversed, non-opening transactions into `historical_tx_daily_summaries`
+/// and deletes all `tx_ids` safely (clearing `reversal_of_tx_id` self-FKs first).
+fn summarize_and_delete_transactions(
+    tx: &Connection,
+    tx_ids: &[String],
+    now_str: &str,
+) -> AppResult<(i64, Vec<String>)> {
+    if tx_ids.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+
+    #[derive(Default)]
+    struct DayBucket {
+        sales_sent_count: i64,
+        sales_sent_amount_paise: i64,
+        sales_sent_subtotal_paise: i64,
+        sales_sent_freight_paise: i64,
+        sales_sent_paid_paise: i64,
+        sales_sent_direct_cost_paise: i64,
+        costed_lines_count: i64,
+        uncosted_lines_count: i64,
+        products_received_count: i64,
+        products_received_amount_paise: i64,
+        products_received_paid_paise: i64,
+        payments_received_paise: i64,
+        payments_given_paise: i64,
+        adj_receivable_paise: i64,
+        adj_payable_paise: i64,
+        cgst_paise: i64,
+        sgst_paise: i64,
+        igst_paise: i64,
+    }
+
+    let mut buckets: BTreeMap<(String, String), DayBucket> = BTreeMap::new();
+    let mut attachment_ids = Vec::new();
+    let mut total_summary_amount = 0i64;
+
+    for tid in tx_ids {
+        let row: Option<(
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+        )> = tx
+            .query_row(
+                "SELECT tx_date, category, transaction_type, doc_kind,
+                        amount_paise, paid_amount_paise, outward_freight_paise,
+                        cgst_paise, sgst_paise, igst_paise, subtotal_paise,
+                        payment_method, receipt_attachment_id, is_reversed,
+                        total_direct_cost_paise
+                 FROM transactions WHERE id = ?1",
+                [tid],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                        r.get(14)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            tx_date,
+            cat,
+            ttype,
+            doc_kind,
+            amt,
+            paid,
+            freight,
+            cgst,
+            sgst,
+            igst,
+            subtotal,
+            pm,
+            att_id,
+            is_rev,
+            direct_cost,
+        )) = row
+        else {
+            continue;
+        };
+        if let Some(aid) = att_id {
+            attachment_ids.push(aid);
+        }
+        if is_rev != 0 || doc_kind == "REVERSAL" || cat == "OPENING" {
+            continue;
+        }
+        total_summary_amount = total_summary_amount.saturating_add(amt);
+        let pm_key = pm.unwrap_or_default().trim().to_lowercase();
+        let b = buckets.entry((tx_date, pm_key)).or_default();
+        match (cat.as_str(), ttype.as_str(), doc_kind.as_str()) {
+            ("SALE", "sent", _) => {
+                b.sales_sent_count += 1;
+                b.sales_sent_amount_paise += amt;
+                b.sales_sent_subtotal_paise += subtotal;
+                b.sales_sent_freight_paise += freight;
+                b.sales_sent_paid_paise += paid;
+                b.sales_sent_direct_cost_paise += direct_cost;
+                b.cgst_paise += cgst;
+                b.sgst_paise += sgst;
+                b.igst_paise += igst;
+                let (costed, uncosted): (i64, i64) = tx.query_row(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN direct_cost_paise IS NOT NULL THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN direct_cost_paise IS NULL THEN 1 ELSE 0 END), 0)
+                     FROM transaction_items WHERE transaction_id = ?1",
+                    [tid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                b.costed_lines_count += costed;
+                b.uncosted_lines_count += uncosted;
+            }
+            ("SALE", "received", _) => {
+                b.products_received_count += 1;
+                b.products_received_amount_paise += amt;
+                b.products_received_paid_paise += paid;
+            }
+            ("PAYMENT", "received", _) => {
+                b.payments_received_paise += amt;
+            }
+            ("PAYMENT", "paid" | "sent", _) => {
+                b.payments_given_paise += amt;
+            }
+            (_, _, "ADJ_RECEIVABLE") => {
+                b.adj_receivable_paise += amt;
+            }
+            (_, _, "ADJ_PAYABLE") => {
+                b.adj_payable_paise += amt;
+            }
+            _ => {}
+        }
+    }
+
+    for ((sdate, pm), b) in buckets {
+        let epoch = ist_start_of_day_epoch_ms(&sdate)?;
+        let sid = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO historical_tx_daily_summaries (
+                id, summary_date, summary_date_epoch_ms, payment_method,
+                sales_sent_count, sales_sent_amount_paise, sales_sent_subtotal_paise,
+                sales_sent_freight_paise, sales_sent_paid_paise, sales_sent_direct_cost_paise,
+                costed_lines_count, uncosted_lines_count,
+                products_received_count, products_received_amount_paise, products_received_paid_paise,
+                payments_received_paise, payments_given_paise,
+                adj_receivable_paise, adj_payable_paise,
+                cgst_paise, sgst_paise, igst_paise,
+                created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?23
+             )
+             ON CONFLICT(summary_date, payment_method) DO UPDATE SET
+                sales_sent_count = sales_sent_count + excluded.sales_sent_count,
+                sales_sent_amount_paise = sales_sent_amount_paise + excluded.sales_sent_amount_paise,
+                sales_sent_subtotal_paise = sales_sent_subtotal_paise + excluded.sales_sent_subtotal_paise,
+                sales_sent_freight_paise = sales_sent_freight_paise + excluded.sales_sent_freight_paise,
+                sales_sent_paid_paise = sales_sent_paid_paise + excluded.sales_sent_paid_paise,
+                sales_sent_direct_cost_paise = sales_sent_direct_cost_paise + excluded.sales_sent_direct_cost_paise,
+                costed_lines_count = costed_lines_count + excluded.costed_lines_count,
+                uncosted_lines_count = uncosted_lines_count + excluded.uncosted_lines_count,
+                products_received_count = products_received_count + excluded.products_received_count,
+                products_received_amount_paise = products_received_amount_paise + excluded.products_received_amount_paise,
+                products_received_paid_paise = products_received_paid_paise + excluded.products_received_paid_paise,
+                payments_received_paise = payments_received_paise + excluded.payments_received_paise,
+                payments_given_paise = payments_given_paise + excluded.payments_given_paise,
+                adj_receivable_paise = adj_receivable_paise + excluded.adj_receivable_paise,
+                adj_payable_paise = adj_payable_paise + excluded.adj_payable_paise,
+                cgst_paise = cgst_paise + excluded.cgst_paise,
+                sgst_paise = sgst_paise + excluded.sgst_paise,
+                igst_paise = igst_paise + excluded.igst_paise,
+                updated_at = excluded.updated_at",
+            params![
+                sid,
+                sdate,
+                epoch,
+                pm,
+                b.sales_sent_count,
+                b.sales_sent_amount_paise,
+                b.sales_sent_subtotal_paise,
+                b.sales_sent_freight_paise,
+                b.sales_sent_paid_paise,
+                b.sales_sent_direct_cost_paise,
+                b.costed_lines_count,
+                b.uncosted_lines_count,
+                b.products_received_count,
+                b.products_received_amount_paise,
+                b.products_received_paid_paise,
+                b.payments_received_paise,
+                b.payments_given_paise,
+                b.adj_receivable_paise,
+                b.adj_payable_paise,
+                b.cgst_paise,
+                b.sgst_paise,
+                b.igst_paise,
+                now_str
+            ],
+        )?;
+    }
+
+    // Clear reversal self-FKs and non-protected invoice links for rows being deleted
+    for tid in tx_ids {
+        tx.execute(
+            "UPDATE transactions SET reversal_of_tx_id = NULL WHERE reversal_of_tx_id = ?1 OR id = ?1",
+            [tid],
+        )?;
+        tx.execute(
+            "UPDATE invoices SET linked_sale_tx_id = NULL WHERE linked_sale_tx_id = ?1",
+            [tid],
+        )?;
+    }
+    for tid in tx_ids {
+        tx.execute("DELETE FROM transactions WHERE id = ?1", [tid])?;
+    }
+
+    Ok((total_summary_amount, attachment_ids))
+}
+
+fn summarize_and_delete_expenses(
+    tx: &Connection,
+    exp_ids: &[String],
+    now_str: &str,
+) -> AppResult<(i64, Vec<String>)> {
+    if exp_ids.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let mut buckets: BTreeMap<(String, String), (i64, i64, i64)> = BTreeMap::new();
+    let mut att_ids = Vec::new();
+    let mut total_amt = 0i64;
+
+    for eid in exp_ids {
+        let row: Option<(String, String, i64, i64, i64, Option<String>)> = tx
+            .query_row(
+                "SELECT expense_date, category, amount_paise, is_paid, is_reversed, receipt_attachment_id
+                 FROM expenses WHERE id = ?1",
+                [eid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((edate, cat, amt, is_paid, is_rev, aid)) = row else {
+            continue;
+        };
+        if let Some(a) = aid {
+            att_ids.push(a);
+        }
+        if is_rev != 0 {
+            continue;
+        }
+        total_amt = total_amt.saturating_add(amt);
+        let entry = buckets.entry((edate, cat)).or_insert((0, 0, 0));
+        entry.0 += amt;
+        if is_paid != 0 {
+            entry.1 += amt;
+        }
+        entry.2 += 1;
+    }
+
+    for ((sdate, cat), (tot, paid, cnt)) in buckets {
+        let epoch = ist_start_of_day_epoch_ms(&sdate)?;
+        let sid = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO historical_expense_daily_summaries (
+                id, summary_date, summary_date_epoch_ms, category,
+                total_amount_paise, paid_amount_paise, expense_count, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT(summary_date, category) DO UPDATE SET
+                total_amount_paise = total_amount_paise + excluded.total_amount_paise,
+                paid_amount_paise = paid_amount_paise + excluded.paid_amount_paise,
+                expense_count = expense_count + excluded.expense_count,
+                updated_at = excluded.updated_at",
+            params![sid, sdate, epoch, cat, tot, paid, cnt, now_str],
+        )?;
+    }
+
+    for eid in exp_ids {
+        tx.execute(
+            "UPDATE expenses SET reversal_of_id = NULL WHERE reversal_of_id = ?1 OR id = ?1",
+            [eid],
+        )?;
+    }
+    for eid in exp_ids {
+        tx.execute("DELETE FROM expenses WHERE id = ?1", [eid])?;
+    }
+
+    Ok((total_amt, att_ids))
+}
+
+fn reconcile_customer_carry_forward(
+    tx: &Connection,
+    customer_id: &str,
+    carry_date: &str,
+    now_str: &str,
+) -> AppResult<i64> {
+    let target_due: i64 = tx.query_row(
+        "SELECT current_due_paise FROM customers WHERE id = ?1",
+        [customer_id],
+        |r| r.get(0),
+    )?;
+
+    tx.execute(
+        "DELETE FROM transactions WHERE customer_id = ?1 AND category = 'OPENING'",
+        [customer_id],
+    )?;
+
+    let remaining_fin = compute_customer_financials(tx, customer_id)?.current_balance_paise;
+    let needed_opening = target_due - remaining_fin;
+
+    if needed_opening != 0 {
+        let doc_kind = if needed_opening > 0 {
+            "OPENING_RECEIVABLE"
+        } else {
+            "OPENING_PAYABLE"
+        };
+        let tx_id = Uuid::new_v4().to_string();
+        let epoch = ist_start_of_day_epoch_ms(carry_date)?;
+        tx.execute(
+            "INSERT INTO transactions (
+                id, customer_id, tx_date, tx_date_epoch_ms,
+                category, transaction_type, amount_paise, paid_amount_paise,
+                transportation_cost_paise, outward_freight_paise, discount_paise,
+                cgst_paise, sgst_paise, igst_paise, subtotal_paise,
+                payment_method, reference_no, notes, receipt_attachment_id,
+                idempotency_key, doc_kind, is_reversed, reversal_of_tx_id,
+                total_direct_cost_paise, gross_profit_paise, cost_status,
+                created_at, updated_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4,
+                'OPENING', 'opening', ?5, 0,
+                0, 0, 0,
+                0, 0, 0, 0,
+                NULL, '', 'Carried-forward opening balance after ledger cleanup', NULL,
+                ?6, ?7, 0, NULL,
+                0, 0, 'NOT_APPLICABLE',
+                ?8, ?8
+            )",
+            params![
+                tx_id,
+                customer_id,
+                carry_date,
+                epoch,
+                needed_opening.abs(),
+                format!("carry_opening_{}", tx_id),
+                doc_kind,
+                now_str
+            ],
+        )?;
+    }
+
+    let (tot_purchase, tot_paid): (i64, i64) = tx.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE
+                WHEN category = 'PAYMENT' AND transaction_type = 'received' THEN amount_paise
+                WHEN category = 'SALE' AND transaction_type = 'sent' THEN paid_amount_paise
+                ELSE 0 END), 0)
+         FROM transactions
+         WHERE customer_id = ?1 AND is_reversed = 0 AND doc_kind != 'REVERSAL'",
+        [customer_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    tx.execute(
+        "UPDATE customers
+         SET opening_balance_paise = ?1,
+             total_purchase_paise = ?2,
+             total_paid_paise = ?3,
+             updated_at = ?4
+         WHERE id = ?5",
+        params![needed_opening, tot_purchase, tot_paid, now_str, customer_id],
+    )?;
+
+    let post_fin = compute_customer_financials(tx, customer_id)?.current_balance_paise;
+    if post_fin != target_due {
+        return Err(AppError::Internal(format!(
+            "Carry-forward balance verification failed for customer {}: expected {}, got {}",
+            customer_id, target_due, post_fin
+        )));
+    }
+    Ok(needed_opening)
+}
+
+fn queue_unreferenced_attachments(
+    tx: &Connection,
+    candidate_att_ids: &[String],
+    reason: &str,
+    now_str: &str,
+) -> AppResult<i64> {
+    let mut queued = 0i64;
+    let unique: HashSet<&String> = candidate_att_ids.iter().collect();
+    for aid in unique {
+        let ref_tx: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM transactions WHERE receipt_attachment_id = ?1",
+            [aid],
+            |r| r.get(0),
+        )?;
+        let ref_exp: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM expenses WHERE receipt_attachment_id = ?1",
+            [aid],
+            |r| r.get(0),
+        )?;
+        if ref_tx > 0 || ref_exp > 0 {
+            continue;
+        }
+        let paths_row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT relative_path, thumbnail_path FROM attachments WHERE id = ?1",
+                [aid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((rel, thumb)) = paths_row {
+            tx.execute("DELETE FROM attachments WHERE id = ?1", [aid])?;
+            tx.execute(
+                "INSERT INTO pending_file_deletions (id, relative_path, reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![Uuid::new_v4().to_string(), rel, reason, now_str],
+            )?;
+            queued += 1;
+            if let Some(t) = thumb {
+                if !t.trim().is_empty() {
+                    tx.execute(
+                        "INSERT INTO pending_file_deletions (id, relative_path, reason, created_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![Uuid::new_v4().to_string(), t, reason, now_str],
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(queued)
+}
+
+pub fn execute_cleanup(
+    conn: &mut Connection,
+    paths: &DbPaths,
+    account_id: &str,
+    req: CleanupExecuteRequest,
+) -> AppResult<CleanupExecuteResult> {
+    if req.confirmation_phrase.trim() != CONFIRMATION_PHRASE {
+        return Err(AppError::Validation(format!(
+            "Confirmation phrase must be exactly '{}'",
+            CONFIRMATION_PHRASE
+        )));
+    }
+    if !req.acknowledge_backup_copies {
+        return Err(AppError::Validation(
+            "You must acknowledge that older local/cloud backups may still retain deleted records until replaced.".into(),
+        ));
+    }
+
+    let before_db_bytes = fs::metadata(&paths.db_path).map(|m| m.len()).unwrap_or(0) as i64;
+    let now_dt = Utc::now();
+    let now_str = now_dt.to_rfc3339();
+    let today_ist = now_dt
+        .with_timezone(&Kolkata)
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+
+    let (
+        audit_id,
+        operation,
+        new_gen,
+        deleted_transactions,
+        deleted_expenses,
+        deleted_parties,
+        attachments_queued_for_deletion,
+        before_balance_paise,
+        after_balance_paise,
+        balance_mismatches,
+        trial_balance_ok,
+    ) = {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        auth::verify_account_password(&tx, account_id, req.pin)?;
+
+        let preview_row: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT operation, payload_json, snapshot_hash, expires_at
+                 FROM data_cleanup_previews WHERE preview_id = ?1",
+                [&req.preview_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((op, payload_json, preview_hash, expires_at)) = preview_row else {
+            return Err(AppError::NotFound(
+                "Cleanup preview not found or already consumed. Generate a new preview.".into(),
+            ));
+        };
+        if expires_at < now_str {
+            return Err(AppError::Conflict(
+                "Cleanup preview has expired. Please generate a fresh preview.".into(),
+            ));
+        }
+        let current_hash = compute_snapshot_hash(&tx)?;
+        if current_hash != preview_hash {
+            return Err(AppError::Conflict(
+                "Database state changed since preview was generated. Please generate a fresh preview.".into(),
+            ));
+        }
+
+        let parsed_req: CleanupPreviewRequest = serde_json::from_str(&payload_json)
+            .map_err(|e| AppError::Internal(format!("Invalid preview payload: {e}")))?;
+
+        let preview_check = preview_cleanup(&tx, parsed_req.clone())?;
+        if !preview_check.can_execute {
+            return Err(AppError::Conflict(preview_check.blockers.join(" ")));
+        }
+
+        let mut del_tx_count = 0i64;
+        let mut del_exp_count = 0i64;
+        let mut del_party_count = 0i64;
+        let mut prot_count = 0i64;
+        let mut sum_amt = 0i64;
+        let mut all_att_ids = Vec::new();
+        let mut affected_customers: HashSet<String> = HashSet::new();
+        let mut before_bal = 0i64;
+        let mut after_bal = 0i64;
+        let carry_date = parsed_req
+            .cutoff_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&today_ist)
+            .to_string();
+
+        match op.as_str() {
+            "RESET_CUSTOMER_WITH_BALANCE"
+            | "RESET_CUSTOMER_FRESH_ZERO"
+            | "DELETE_CUSTOMER_BEFORE_DATE" => {
+                let cid = parsed_req.customer_id.as_deref().unwrap();
+                before_bal = tx.query_row(
+                    "SELECT current_due_paise FROM customers WHERE id = ?1",
+                    [cid],
+                    |r| r.get(0),
+                )?;
+                let cutoff = if op == "DELETE_CUSTOMER_BEFORE_DATE" {
+                    parsed_req.cutoff_date.as_deref()
+                } else {
+                    None
+                };
+                let eval = evaluate_tx_scope(&tx, Some(cid), None, cutoff, None, false)?;
+                prot_count = eval.protected_skipped;
+                del_tx_count = eval.eligible_tx_ids.len() as i64;
+                let (sa, atts) =
+                    summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
+                sum_amt = sa;
+                all_att_ids.extend(atts);
+                reconcile_customer_carry_forward(&tx, cid, &carry_date, &now_str)?;
+                after_bal = tx.query_row(
+                    "SELECT current_due_paise FROM customers WHERE id = ?1",
+                    [cid],
+                    |r| r.get(0),
+                )?;
+            }
+            "PERMANENT_DELETE_CUSTOMER" => {
+                let cid = parsed_req.customer_id.as_deref().unwrap();
+                let eval = evaluate_tx_scope(&tx, Some(cid), None, None, None, false)?;
+                del_tx_count = eval.eligible_tx_ids.len() as i64;
+                let (sa, atts) =
+                    summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
+                sum_amt = sa;
+                all_att_ids.extend(atts);
+                tx.execute(
+                    "DELETE FROM transactions WHERE customer_id = ?1 AND category = 'OPENING'",
+                    [cid],
+                )?;
+                tx.execute("DELETE FROM invoices WHERE customer_id = ?1", [cid])?;
+                tx.execute("DELETE FROM customers WHERE id = ?1", [cid])?;
+                del_party_count = 1;
+            }
+            "CLEAN_SETTLED_PARTIES" => {
+                let (party_ids, skipped) = find_settled_deletable_parties(
+                    &tx,
+                    parsed_req
+                        .cutoff_date
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                )?;
+                prot_count = skipped;
+                for cid in party_ids {
+                    let eval = evaluate_tx_scope(&tx, Some(&cid), None, None, None, false)?;
+                    del_tx_count += eval.eligible_tx_ids.len() as i64;
+                    let (sa, atts) =
+                        summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
+                    sum_amt = sum_amt.saturating_add(sa);
+                    all_att_ids.extend(atts);
+                    tx.execute(
+                        "DELETE FROM transactions WHERE customer_id = ?1 AND category = 'OPENING'",
+                        [&cid],
+                    )?;
+                    tx.execute("DELETE FROM invoices WHERE customer_id = ?1", [&cid])?;
+                    tx.execute("DELETE FROM customers WHERE id = ?1", [&cid])?;
+                    del_party_count += 1;
+                }
+            }
+            "DELETE_RECORDS_BEFORE_DATE" => {
+                let cutoff = parsed_req.cutoff_date.as_deref().unwrap();
+                let eval = evaluate_tx_scope(&tx, None, None, Some(cutoff), None, true)?;
+                prot_count = eval.protected_skipped;
+                for tid in &eval.eligible_tx_ids {
+                    if let Ok(cid) = tx.query_row(
+                        "SELECT customer_id FROM transactions WHERE id = ?1",
+                        [tid],
+                        |r| r.get::<_, String>(0),
+                    ) {
+                        affected_customers.insert(cid);
+                    }
+                }
+                del_tx_count = eval.eligible_tx_ids.len() as i64;
+                let (sa, atts) =
+                    summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
+                sum_amt = sum_amt.saturating_add(sa);
+                all_att_ids.extend(atts);
+
+                let (exp_ids, _) = evaluate_expense_scope(&tx, None, Some(cutoff), None)?;
+                del_exp_count = exp_ids.len() as i64;
+                let (ea, eatts) = summarize_and_delete_expenses(&tx, &exp_ids, &now_str)?;
+                sum_amt = sum_amt.saturating_add(ea);
+                all_att_ids.extend(eatts);
+
+                for cid in &affected_customers {
+                    reconcile_customer_carry_forward(&tx, cid, cutoff, &now_str)?;
+                }
+            }
+            "CLOSE_FINANCIAL_PERIOD" => {
+                let pkey = parsed_req.period_key.as_deref().unwrap().trim();
+                let start = parsed_req.start_date.as_deref().unwrap().trim();
+                let end = parsed_req.end_date.as_deref().unwrap().trim();
+                let label = parsed_req
+                    .period_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(pkey);
+
+                let eval =
+                    evaluate_tx_scope(&tx, None, Some(start), None, Some(end), true)?;
+                prot_count = eval.protected_skipped;
+                for tid in &eval.eligible_tx_ids {
+                    if let Ok(cid) = tx.query_row(
+                        "SELECT customer_id FROM transactions WHERE id = ?1",
+                        [tid],
+                        |r| r.get::<_, String>(0),
+                    ) {
+                        affected_customers.insert(cid);
+                    }
+                }
+                del_tx_count = eval.eligible_tx_ids.len() as i64;
+                let (sa, atts) =
+                    summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
+                sum_amt = sum_amt.saturating_add(sa);
+                all_att_ids.extend(atts);
+
+                let (exp_ids, _) =
+                    evaluate_expense_scope(&tx, Some(start), None, Some(end))?;
+                del_exp_count = exp_ids.len() as i64;
+                let (ea, eatts) = summarize_and_delete_expenses(&tx, &exp_ids, &now_str)?;
+                sum_amt = sum_amt.saturating_add(ea);
+                all_att_ids.extend(eatts);
+
+                for cid in &affected_customers {
+                    reconcile_customer_carry_forward(&tx, cid, end, &now_str)?;
+                }
+
+                let (rec, pay): (i64, i64) = tx.query_row(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN current_due_paise > 0 THEN current_due_paise ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN current_due_paise < 0 THEN -current_due_paise ELSE 0 END), 0)
+                     FROM customers",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let start_ms = ist_start_of_day_epoch_ms(start)?;
+                let end_ex_ms = ist_end_exclusive_epoch_ms(end)?;
+                tx.execute(
+                    "INSERT INTO closed_financial_periods (
+                        id, period_key, label, start_date, end_date,
+                        start_epoch_ms, end_exclusive_epoch_ms, closed_at,
+                        closing_receivables_paise, closing_payables_paise,
+                        total_sales_paise, total_expenses_paise, notes
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        pkey,
+                        label,
+                        start,
+                        end,
+                        start_ms,
+                        end_ex_ms,
+                        now_str,
+                        rec,
+                        pay,
+                        sa,
+                        ea,
+                        parsed_req.notes.as_deref().unwrap_or("")
+                    ],
+                )?;
+            }
+            _ => unreachable!(),
+        }
+
+        let att_queued = queue_unreferenced_attachments(&tx, &all_att_ids, &op, &now_str)?;
+        let new_gen = get_cleanup_generation(&tx) + 1;
+        tx.execute(
+            "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('cleanup_generation', ?1)",
+            [new_gen.to_string()],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('last_cleanup_at', ?1)",
+            [&now_str],
+        )?;
+
+        // Verify zero balance drift, balanced Trial Balance, and FK integrity BEFORE commit!
+        let mismatches = count_balance_mismatches(&tx)?;
+        if mismatches > 0 {
+            return Err(AppError::Internal(format!(
+                "Cleanup aborted: {} customer balance mismatch(es) detected",
+                mismatches
+            )));
+        }
+        let tb = get_trial_balance(&tx, None)?;
+        if !tb.is_balanced {
+            return Err(AppError::Internal(
+                "Cleanup aborted: Trial Balance is no longer balanced".into(),
+            ));
+        }
+        let fk_err_count: i64 = tx
+            .prepare("PRAGMA foreign_key_check")?
+            .query_map([], |_| Ok(1i64))?
+            .count() as i64;
+        if fk_err_count > 0 {
+            return Err(AppError::Internal(format!(
+                "Cleanup aborted: {} foreign key violation(s) detected",
+                fk_err_count
+            )));
+        }
+
+        let audit_id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO data_cleanup_audit (
+                id, operation, scope_label, target_party_id, cutoff_date, period_key,
+                records_deleted, records_protected, attachments_deleted, summary_amount_paise,
+                opening_balance_before_paise, opening_balance_after_paise,
+                cleanup_generation, bytes_before, bytes_after, status, notes, executed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, 'COMMITTED', ?15, ?16)",
+            params![
+                audit_id,
+                op,
+                preview_check.scope_label,
+                parsed_req.customer_id,
+                parsed_req.cutoff_date,
+                parsed_req.period_key,
+                del_tx_count + del_exp_count + del_party_count,
+                prot_count,
+                att_queued,
+                sum_amt,
+                before_bal,
+                after_bal,
+                new_gen,
+                before_db_bytes,
+                parsed_req.notes.as_deref().unwrap_or(""),
+                now_str
+            ],
+        )?;
+        if op == "CLOSE_FINANCIAL_PERIOD" {
+            if let Some(ref pkey) = parsed_req.period_key {
+                tx.execute(
+                    "UPDATE closed_financial_periods SET cleanup_audit_id = ?1 WHERE period_key = ?2",
+                    params![audit_id, pkey.trim()],
+                )?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM data_cleanup_previews WHERE preview_id = ?1 OR preview_id = ?2",
+            params![req.preview_id, preview_check.preview_id],
+        )?;
+
+        tx.commit()?;
+        (
+            audit_id,
+            op,
+            new_gen,
+            del_tx_count,
+            del_exp_count,
+            del_party_count,
+            att_queued,
+            before_bal,
+            after_bal,
+            mismatches,
+            tb.is_balanced,
+        )
+    };
+
+    // Post-commit crash-safe file deletion
+    let hk = run_automatic_housekeeping(conn, paths).unwrap_or(
+        crate::services::housekeeping::HousekeepingSummary {
+            expired_sessions_deleted: 0,
+            expired_previews_deleted: 0,
+            stale_staging_attachments_deleted: 0,
+            pending_files_deleted: 0,
+            orphan_files_deleted: 0,
+            abandoned_temp_dirs_deleted: 0,
+            bytes_reclaimed: 0,
+            ran_at: now_str,
+        },
+    );
+
+    let after_db_bytes = fs::metadata(&paths.db_path).map(|m| m.len()).unwrap_or(0) as i64;
+    let _ = conn.execute(
+        "UPDATE data_cleanup_audit SET bytes_after = ?1 WHERE id = ?2",
+        params![after_db_bytes, audit_id],
+    );
+
+    Ok(CleanupExecuteResult {
+        audit_id,
+        operation,
+        cleanup_generation: new_gen,
+        deleted_transactions,
+        deleted_expenses,
+        deleted_parties,
+        attachments_queued_for_deletion,
+        attachments_files_removed: hk.pending_files_deleted,
+        bytes_reclaimed: hk.bytes_reclaimed,
+        before_balance_paise,
+        after_balance_paise,
+        integrity_verified: true,
+        trial_balance_ok,
+        balance_mismatches,
+    })
+}
+
+/// Convenience helper for UI/IPC to run both storage overview + housekeeping stats cleanly.
+pub fn run_startup_housekeeping(state: &AppState) {
+    let _ = state.with_conn(|conn| {
+        let _ = run_automatic_housekeeping(conn, &state.paths)?;
+        Ok(())
+    });
+}

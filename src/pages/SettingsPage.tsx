@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { CloudBackupSection } from "../components/CloudBackupSection";
+import { DataManagementSection } from "../components/DataManagementSection";
 import { Modal } from "../components/Modal";
 import {
   downloadExportResult,
@@ -741,6 +742,9 @@ export function SettingsPage() {
 
       {/* 4. Dual Cloud Backup & Disaster Recovery */}
       <CloudBackupSection />
+
+      {/* 5. Smart Data Management & 20-Year Lifecycle */}
+      <DataManagementSection />
 
       <Modal
         open={Boolean(pendingRestoreTarget)}

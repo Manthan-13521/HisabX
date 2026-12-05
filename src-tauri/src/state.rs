@@ -250,6 +250,10 @@ impl AppState {
                     startup_warnings.push(warn);
                 }
 
+                if let Err(err) = crate::services::housekeeping::run_automatic_housekeeping(&conn, &paths) {
+                    startup_warnings.push(format!("Automatic housekeeping warning: {err}"));
+                }
+
                 if let Err(err) = backup::cleanup_finished_restores(&paths.data_dir) {
                     startup_warnings.push(format!("Restore staging cleanup could not finish: {err}"));
                 } else if let Err(err) = backup::enforce_managed_retention(&paths) {

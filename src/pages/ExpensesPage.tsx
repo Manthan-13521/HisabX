@@ -227,6 +227,14 @@ export function ExpensesPage() {
             <div className="text-xl font-bold tabular-nums text-foreground mt-0.5">
               {formatRupees(resp.totalAmountPaise)}
             </div>
+            {(resp.historicalTotalAmountPaise ?? 0) > 0 && (
+              <div className="text-[11px] text-muted mt-0.5">
+                + {formatRupees(resp.historicalTotalAmountPaise ?? 0)} summarized ({resp.historicalCount ?? 0}) ={" "}
+                <span className="font-semibold text-foreground">
+                  {formatRupees(resp.totalAmountPaise + (resp.historicalTotalAmountPaise ?? 0))}
+                </span>
+              </div>
+            )}
           </div>
           <div className="p-4 rounded-2xl bg-surface border border-border">
             <div className="text-xs text-muted">Paid Out</div>

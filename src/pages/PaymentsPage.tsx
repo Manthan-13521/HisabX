@@ -118,12 +118,28 @@ export function PaymentsPage() {
             <div className="text-xl font-bold text-emerald-500 tabular-nums mt-0.5">
               {formatRupees(summary.totalReceiptsPaise)}
             </div>
+            {(summary.historicalReceiptsPaise ?? 0) > 0 && (
+              <div className="text-[11px] text-muted mt-0.5">
+                + {formatRupees(summary.historicalReceiptsPaise ?? 0)} summarized ={" "}
+                <span className="font-semibold text-foreground">
+                  {formatRupees(summary.totalReceiptsPaise + (summary.historicalReceiptsPaise ?? 0))}
+                </span>
+              </div>
+            )}
           </div>
           <div className="p-4 rounded-2xl bg-surface border border-border">
             <div className="text-xs text-muted">Payments Given</div>
             <div className="text-xl font-bold text-amber-500 tabular-nums mt-0.5">
               {formatRupees(summary.totalDisbursementsPaise)}
             </div>
+            {(summary.historicalDisbursementsPaise ?? 0) > 0 && (
+              <div className="text-[11px] text-muted mt-0.5">
+                + {formatRupees(summary.historicalDisbursementsPaise ?? 0)} summarized ={" "}
+                <span className="font-semibold text-foreground">
+                  {formatRupees(summary.totalDisbursementsPaise + (summary.historicalDisbursementsPaise ?? 0))}
+                </span>
+              </div>
+            )}
           </div>
           <div className="p-4 rounded-2xl bg-surface border border-border">
             <div className="text-xs text-muted">Net Cashflow</div>

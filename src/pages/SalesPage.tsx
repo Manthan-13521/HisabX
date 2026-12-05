@@ -114,6 +114,15 @@ export function SalesPage() {
               <div className="text-xl font-bold tabular-nums text-foreground mt-0.5">
                 {formatRupees(reg.sentTotalPaise)}
               </div>
+              {(reg.historicalSentTotalPaise ?? 0) > 0 && (
+                <div className="text-[11px] text-muted mt-0.5">
+                  + {formatRupees(reg.historicalSentTotalPaise ?? 0)} summarized ({reg.historicalSentCount ?? 0}) ={" "}
+                  <span className="font-semibold text-foreground">
+                    {formatRupees(reg.sentTotalPaise + (reg.historicalSentTotalPaise ?? 0))}
+                  </span>{" "}
+                  total
+                </div>
+              )}
             </div>
           </div>
           <div className="p-4 rounded-2xl bg-surface border border-border flex items-center justify-between">
@@ -122,6 +131,15 @@ export function SalesPage() {
               <div className="text-xl font-bold tabular-nums text-foreground mt-0.5">
                 {formatRupees(reg.receivedTotalPaise)}
               </div>
+              {(reg.historicalReceivedTotalPaise ?? 0) > 0 && (
+                <div className="text-[11px] text-muted mt-0.5">
+                  + {formatRupees(reg.historicalReceivedTotalPaise ?? 0)} summarized ({reg.historicalReceivedCount ?? 0}) ={" "}
+                  <span className="font-semibold text-foreground">
+                    {formatRupees(reg.receivedTotalPaise + (reg.historicalReceivedTotalPaise ?? 0))}
+                  </span>{" "}
+                  total
+                </div>
+              )}
             </div>
           </div>
         </div>

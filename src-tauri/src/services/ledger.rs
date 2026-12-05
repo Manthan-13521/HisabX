@@ -108,6 +108,7 @@ pub fn create_payment_in_tx(
     }
 
     let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref())?;
+    crate::services::ensure_date_not_in_closed_period(conn, &tx_date)?;
     let tx_id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     let notes = input.notes.unwrap_or_default().trim().to_string();
@@ -480,12 +481,69 @@ fn sales_register(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
 
+    let (
+        historical_sent_total_paise,
+        historical_received_total_paise,
+        historical_sent_count,
+        historical_received_count,
+    ): (i64, i64, i64, i64) = if filter
+        .customer_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty())
+        || filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty())
+        || filter
+            .payment_method
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("ALL"))
+    {
+        (0, 0, 0, 0)
+    } else {
+        let mut h_clauses = vec!["1=1".to_string()];
+        let mut h_binds: Vec<i64> = Vec::new();
+        if let Some(ref s) = filter.start_date.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            h_binds.push(ist_start_of_day_epoch_ms(s)?);
+            h_clauses.push(format!("summary_date_epoch_ms >= ?{}", h_binds.len()));
+        }
+        if let Some(ref e) = filter.end_date.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            h_binds.push(ist_end_exclusive_epoch_ms(e)?);
+            h_clauses.push(format!("summary_date_epoch_ms < ?{}", h_binds.len()));
+        }
+        let (st, rt, sc, rc): (i64, i64, i64, i64) = conn.query_row(
+            &format!(
+                "SELECT
+                    COALESCE(SUM(sales_sent_amount_paise), 0),
+                    COALESCE(SUM(products_received_amount_paise), 0),
+                    COALESCE(SUM(sales_sent_count), 0),
+                    COALESCE(SUM(products_received_count), 0)
+                 FROM historical_tx_daily_summaries WHERE {}",
+                h_clauses.join(" AND ")
+            ),
+            rusqlite::params_from_iter(h_binds.iter()),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        match filter.transaction_type.as_deref().map(str::trim) {
+            Some("sent") => (st, 0, sc, 0),
+            Some("received") => (0, rt, 0, rc),
+            _ => (st, rt, sc, rc),
+        }
+    };
+
     Ok(SalesRegisterResponse {
         data: paged.data,
         sent_total_paise,
         received_total_paise,
         sent_count,
         received_count,
+        historical_sent_total_paise,
+        historical_received_total_paise,
+        historical_sent_count,
+        historical_received_count,
         total: paged.total,
         page: paged.page,
         limit: paged.limit,
@@ -539,12 +597,59 @@ fn payments_register(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
+    let (historical_receipts_paise, historical_disbursements_paise): (i64, i64) = if filter
+        .customer_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty())
+        || filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty())
+    {
+        (0, 0)
+    } else {
+        let mut h_clauses = vec!["1=1".to_string()];
+        let mut h_binds: Vec<SqlValue> = Vec::new();
+        if let Some(ref s) = filter.start_date.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            h_binds.push(SqlValue::Integer(ist_start_of_day_epoch_ms(s)?));
+            h_clauses.push(format!("summary_date_epoch_ms >= ?{}", h_binds.len()));
+        }
+        if let Some(ref e) = filter.end_date.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            h_binds.push(SqlValue::Integer(ist_end_exclusive_epoch_ms(e)?));
+            h_clauses.push(format!("summary_date_epoch_ms < ?{}", h_binds.len()));
+        }
+        if let Some(ref pm) = filter.payment_method.as_deref().map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("ALL")) {
+            h_binds.push(SqlValue::Text(pm.to_lowercase()));
+            h_clauses.push(format!("LOWER(payment_method) = ?{}", h_binds.len()));
+        }
+        let (hr, hd): (i64, i64) = conn.query_row(
+            &format!(
+                "SELECT
+                    COALESCE(SUM(payments_received_paise + sales_sent_paid_paise), 0),
+                    COALESCE(SUM(payments_given_paise + products_received_paid_paise), 0)
+                 FROM historical_tx_daily_summaries WHERE {}",
+                h_clauses.join(" AND ")
+            ),
+            rusqlite::params_from_iter(h_binds.iter()),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        match filter.transaction_type.as_deref().map(str::trim) {
+            Some("received") => (hr, 0),
+            Some("paid") | Some("sent") => (0, hd),
+            _ => (hr, hd),
+        }
+    };
+
     Ok(PaymentsPageResponse {
         data: paged.data,
         summary: PaymentSummaryStats {
             total_receipts_paise,
             total_disbursements_paise,
             net_cashflow_paise: total_receipts_paise - total_disbursements_paise,
+            historical_receipts_paise,
+            historical_disbursements_paise,
         },
         total: paged.total,
         page: paged.page,

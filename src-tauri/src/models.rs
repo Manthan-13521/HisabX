@@ -395,6 +395,8 @@ pub struct PaymentSummaryStats {
     pub total_receipts_paise: i64,
     pub total_disbursements_paise: i64,
     pub net_cashflow_paise: i64,
+    pub historical_receipts_paise: i64,
+    pub historical_disbursements_paise: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -416,6 +418,10 @@ pub struct SalesRegisterResponse {
     pub received_total_paise: i64,
     pub sent_count: i64,
     pub received_count: i64,
+    pub historical_sent_total_paise: i64,
+    pub historical_received_total_paise: i64,
+    pub historical_sent_count: i64,
+    pub historical_received_count: i64,
     pub total: i64,
     pub page: i64,
     pub limit: i64,
@@ -504,6 +510,9 @@ pub struct ExpenseListResponse {
     pub total_amount_paise: i64,
     pub paid_amount_paise: i64,
     pub unpaid_amount_paise: i64,
+    pub historical_count: i64,
+    pub historical_total_amount_paise: i64,
+    pub historical_paid_amount_paise: i64,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

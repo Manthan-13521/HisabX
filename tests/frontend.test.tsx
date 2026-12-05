@@ -632,6 +632,40 @@ function installDefaultInvokeMocks() {
         return Promise.resolve([]);
       case "cmd_list_pre_restores":
         return Promise.resolve([]);
+      case "cmd_get_data_management_overview":
+        return Promise.resolve({
+          dbSizeBytes: 102400,
+          walSizeBytes: 0,
+          reclaimableBytes: 4096,
+          attachmentsBytes: 20480,
+          backupsBytes: 51200,
+          tempBytes: 0,
+          totalStorageBytes: 174080,
+          counts: {
+            customers: 12,
+            zeroBalanceParties: 4,
+            products: 10,
+            transactions: 120,
+            transactionItems: 240,
+            expenses: 18,
+            invoices: 15,
+            attachments: 8,
+            labourStaff: 3,
+            labourAttendance: 90,
+            labourPayments: 6,
+            journalEntries: 138,
+            historicalTxSummaries: 0,
+            historicalExpenseSummaries: 0,
+            closedPeriods: 0,
+          },
+          protectedGstInvoicesCount: 5,
+          legalHoldPartiesCount: 0,
+          estimatedRemovableTxCount: 0,
+          estimatedRemovableExpenseCount: 0,
+          cleanupGeneration: 0,
+          closedPeriods: [],
+          recentAudits: [],
+        });
       case "cmd_get_cloud_overview":
         return Promise.resolve({
           autoCloudEnabled: true,
@@ -698,6 +732,8 @@ function installDefaultInvokeMocks() {
         return Promise.resolve([
           { actionId: "nav.dashboard", label: "Go to Dashboard", category: "Navigation", keys: "Alt+1", defaultKeys: "Alt+1" },
           { actionId: "nav.customers", label: "Go to Customers", category: "Navigation", keys: "Alt+2", defaultKeys: "Alt+2" },
+          { actionId: "help", label: "Show Keyboard Shortcuts", category: "System", keys: "F1", defaultKeys: "F1" },
+          { actionId: "cancel_modal", label: "Close Dialog", category: "System", keys: "Escape", defaultKeys: "Escape" },
         ]);
       default:
         return Promise.resolve({});
@@ -1033,6 +1069,7 @@ describe("Modal, QuickNavModal and ShortcutHelpModal", () => {
     );
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
     expect(await screen.findByPlaceholderText(/Jump to module/i)).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.keyDown(window, { key: "F1" });
     expect(await screen.findByText("Go to Dashboard")).toBeInTheDocument();
   });

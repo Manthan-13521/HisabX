@@ -1,0 +1,414 @@
+//! Automatic & manual housekeeping, orphan file cleanup, and physical SQLite compaction.
+
+use crate::db::DbPaths;
+use crate::error::{AppError, AppResult};
+use crate::state::AppState;
+use chrono::{Duration, Utc};
+use rusqlite::{params, Connection};
+use serde::Serialize;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HousekeepingSummary {
+    pub expired_sessions_deleted: i64,
+    pub expired_previews_deleted: i64,
+    pub stale_staging_attachments_deleted: i64,
+    pub pending_files_deleted: i64,
+    pub orphan_files_deleted: i64,
+    pub abandoned_temp_dirs_deleted: i64,
+    pub bytes_reclaimed: u64,
+    pub ran_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizeDbResult {
+    pub before_db_bytes: u64,
+    pub after_db_bytes: u64,
+    pub wal_before_bytes: u64,
+    pub wal_after_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub free_disk_bytes_before: Option<u64>,
+    pub optimized_at: String,
+}
+
+fn validate_safe_rel_path(rel: &str) -> AppResult<&Path> {
+    let p = Path::new(rel);
+    if rel.trim().is_empty() || p.is_absolute() {
+        return Err(AppError::Validation("Invalid relative path".into()));
+    }
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => return Err(AppError::Validation("Unsafe path traversal rejected".into())),
+        }
+    }
+    Ok(p)
+}
+
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+pub fn measure_temp_bytes(paths: &DbPaths) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(&paths.backups_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(".staging_") || name.starts_with(".hisab-restore-preparing-") {
+                total = total.saturating_add(dir_size_bytes(&entry.path()));
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&paths.data_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(".hisab-restore-preparing-") || name.starts_with(".staging_") {
+                total = total.saturating_add(dir_size_bytes(&entry.path()));
+            }
+        }
+    }
+    total
+}
+
+fn is_older_than_hours(path: &Path, hours: i64) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(elapsed) = modified.elapsed() else {
+        return false;
+    };
+    elapsed.as_secs() >= (hours.max(0) as u64) * 3600
+}
+
+fn remove_empty_parent_dirs(start: &Path, stop_at: &Path) {
+    let mut cur = start.parent();
+    while let Some(dir) = cur {
+        if dir == stop_at || !dir.starts_with(stop_at) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+/// Runs bounded, non-financial automatic housekeeping:
+/// - Expired auth sessions & expired cleanup previews
+/// - Stale STAGING attachments (> 24h)
+/// - Pending crash-safe attachment file deletions
+/// - Abandoned staging/temp directories (> 1h)
+pub fn run_automatic_housekeeping(
+    conn: &Connection,
+    paths: &DbPaths,
+) -> AppResult<HousekeepingSummary> {
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let staging_cutoff = (now - Duration::hours(24)).to_rfc3339();
+
+    let expired_sessions_deleted = conn
+        .execute("DELETE FROM auth_sessions WHERE expires_at < ?1", [&now_str])
+        .unwrap_or(0) as i64;
+
+    let expired_previews_deleted = conn
+        .execute(
+            "DELETE FROM data_cleanup_previews WHERE expires_at < ?1",
+            [&now_str],
+        )
+        .unwrap_or(0) as i64;
+
+    // Queue stale STAGING attachments older than 24h for deletion and delete DB rows
+    let mut stale_paths: Vec<(String, String, Option<String>)> = Vec::new();
+    {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, relative_path, thumbnail_path
+             FROM attachments
+             WHERE status = 'STAGING' AND created_at < ?1
+             LIMIT 500",
+        ) {
+            if let Ok(rows) = stmt.query_map([&staging_cutoff], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            }) {
+                for r in rows.flatten() {
+                    stale_paths.push(r);
+                }
+            }
+        }
+    }
+
+    let mut stale_staging_attachments_deleted = 0i64;
+    for (att_id, rel_path, thumb_path) in stale_paths {
+        let deleted = conn
+            .execute(
+                "DELETE FROM attachments WHERE id = ?1 AND status = 'STAGING'",
+                [&att_id],
+            )
+            .unwrap_or(0);
+        if deleted > 0 {
+            stale_staging_attachments_deleted += deleted as i64;
+            let _ = conn.execute(
+                "INSERT INTO pending_file_deletions (id, relative_path, reason, created_at)
+                 VALUES (?1, ?2, 'STALE_STAGING', ?3)",
+                params![uuid::Uuid::new_v4().to_string(), rel_path, now_str],
+            );
+            if let Some(tp) = thumb_path {
+                if !tp.trim().is_empty() {
+                    let _ = conn.execute(
+                        "INSERT INTO pending_file_deletions (id, relative_path, reason, created_at)
+                         VALUES (?1, ?2, 'STALE_STAGING_THUMB', ?3)",
+                        params![uuid::Uuid::new_v4().to_string(), tp, now_str],
+                    );
+                }
+            }
+        }
+    }
+
+    // Drain pending_file_deletions safely (only delete on disk if zero rows still reference path)
+    let mut pending_rows: Vec<(String, String)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, relative_path FROM pending_file_deletions ORDER BY created_at ASC LIMIT 500",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))) {
+            for r in rows.flatten() {
+                pending_rows.push(r);
+            }
+        }
+    }
+
+    let mut pending_files_deleted = 0i64;
+    let mut bytes_reclaimed = 0u64;
+    for (pend_id, rel_path) in pending_rows {
+        let still_referenced: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM attachments WHERE relative_path = ?1 OR thumbnail_path = ?1",
+                [&rel_path],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        if still_referenced == 0 {
+            if let Ok(safe_rel) = validate_safe_rel_path(&rel_path) {
+                let abs = paths.attachments_dir.join(safe_rel);
+                if let Ok(meta) = fs::symlink_metadata(&abs) {
+                    if meta.is_file() && !meta.file_type().is_symlink() {
+                        let sz = meta.len();
+                        if fs::remove_file(&abs).is_ok() {
+                            pending_files_deleted += 1;
+                            bytes_reclaimed = bytes_reclaimed.saturating_add(sz);
+                            remove_empty_parent_dirs(&abs, &paths.attachments_dir);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = conn.execute("DELETE FROM pending_file_deletions WHERE id = ?1", [&pend_id]);
+    }
+
+    // Clean abandoned staging directories older than 1 hour
+    let mut abandoned_temp_dirs_deleted = 0i64;
+    for parent in [&paths.backups_dir, &paths.data_dir] {
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if (name.starts_with(".staging_") || name.starts_with(".hisab-restore-preparing-"))
+                    && is_older_than_hours(&entry.path(), 1)
+                {
+                    let sz = dir_size_bytes(&entry.path());
+                    if fs::remove_dir_all(entry.path()).is_ok() {
+                        abandoned_temp_dirs_deleted += 1;
+                        bytes_reclaimed = bytes_reclaimed.saturating_add(sz);
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('last_housekeeping_at', ?1)",
+        [&now_str],
+    );
+
+    Ok(HousekeepingSummary {
+        expired_sessions_deleted,
+        expired_previews_deleted,
+        stale_staging_attachments_deleted,
+        pending_files_deleted,
+        orphan_files_deleted: 0,
+        abandoned_temp_dirs_deleted,
+        bytes_reclaimed,
+        ran_at: now_str,
+    })
+}
+
+/// Manual deep clean of unnecessary temporary/orphan files (does NOT delete financial records).
+pub fn clean_unnecessary_files(
+    conn: &Connection,
+    paths: &DbPaths,
+) -> AppResult<HousekeepingSummary> {
+    let mut summary = run_automatic_housekeeping(conn, paths)?;
+
+    // Also find orphan files under objects_dir / thumbs_dir not referenced by any attachment row
+    let mut referenced = HashSet::<PathBuf>::new();
+    let mut stmt = conn.prepare("SELECT relative_path, thumbnail_path FROM attachments")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+    for r in rows.flatten() {
+        if let Ok(rel) = validate_safe_rel_path(&r.0) {
+            referenced.insert(paths.attachments_dir.join(rel));
+        }
+        if let Some(t) = r.1 {
+            if let Ok(rel_t) = validate_safe_rel_path(&t) {
+                referenced.insert(paths.attachments_dir.join(rel_t));
+            }
+        }
+    }
+
+    let mut stack = vec![paths.objects_dir.clone(), paths.thumbs_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() && !referenced.contains(&p) && is_older_than_hours(&p, 1) {
+                let sz = meta.len();
+                if fs::remove_file(&p).is_ok() {
+                    summary.orphan_files_deleted += 1;
+                    summary.bytes_reclaimed = summary.bytes_reclaimed.saturating_add(sz);
+                    remove_empty_parent_dirs(&p, &paths.attachments_dir);
+                }
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+#[cfg(windows)]
+pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_bytes_available: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes_available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        Some(free_bytes_available)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    let out = std::process::Command::new("df")
+        .arg("-k")
+        .arg(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    let avail_kb: u64 = cols.get(3)?.parse().ok()?;
+    Some(avail_kb.saturating_mul(1024))
+}
+
+fn wal_file_path(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+/// Runs `PRAGMA wal_checkpoint(TRUNCATE)` + `VACUUM` + `PRAGMA optimize` with disk free-space check.
+pub fn optimize_database(state: &AppState) -> AppResult<OptimizeDbResult> {
+    let _bkp_guard = state
+        .backup_lock
+        .lock()
+        .map_err(|_| AppError::Internal("Backup lock poisoned".into()))?;
+
+    let db_path = &state.paths.db_path;
+    let wal_path = wal_file_path(db_path);
+    let before_db_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+    let wal_before_bytes = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+    let free_disk_bytes_before = available_disk_bytes(&state.paths.db_dir);
+    if let Some(free) = free_disk_bytes_before {
+        let required = before_db_bytes.saturating_mul(22) / 10;
+        if free < required {
+            return Err(AppError::Storage(format!(
+                "Insufficient free disk space to safely run VACUUM (need at least {} bytes, only {} bytes available).",
+                required, free
+            )));
+        }
+    }
+
+    let now_str = Utc::now().to_rfc3339();
+    state.with_conn(|conn| {
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA optimize;")?;
+        conn.execute(
+            "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('last_optimized_at', ?1)",
+            [&now_str],
+        )?;
+        Ok(())
+    })?;
+
+    let after_db_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+    let wal_after_bytes = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    let total_before = before_db_bytes.saturating_add(wal_before_bytes);
+    let total_after = after_db_bytes.saturating_add(wal_after_bytes);
+    let reclaimed_bytes = total_before.saturating_sub(total_after);
+
+    Ok(OptimizeDbResult {
+        before_db_bytes,
+        after_db_bytes,
+        wal_before_bytes,
+        wal_after_bytes,
+        reclaimed_bytes,
+        free_disk_bytes_before,
+        optimized_at: now_str,
+    })
+}
