@@ -596,10 +596,15 @@ pub struct LabourPaymentRecord {
     pub bonus_paise: i64,
     pub deduction_paise: i64,
     pub advance_deducted_paise: i64,
+    pub settled_wages_paise: i64,
+    pub excess_to_advance_paise: i64,
     pub net_paid_paise: i64,
     pub payment_method: String,
     pub payment_date: String,
     pub notes: String,
+    pub is_reversed: bool,
+    pub reversed_at: Option<String>,
+    pub reversal_reason: String,
     pub created_at: String,
 }
 
@@ -614,6 +619,9 @@ pub struct LabourAdvanceEntryRecord {
     pub amount_paise: i64,
     pub payment_method: String,
     pub notes: String,
+    pub is_reversed: bool,
+    pub reversed_at: Option<String>,
+    pub reversal_reason: String,
     pub created_at: String,
 }
 
@@ -684,6 +692,191 @@ pub struct PayLabourInput {
     pub payment_date: Option<String>,
     pub notes: Option<String>,
     pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetWorkerWageRateInput {
+    pub labour_id: String,
+    pub daily_rate_paise: i64,
+    pub wage_type: Option<String>,
+    pub effective_from: Option<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayrollMonthTab {
+    pub month: String,
+    pub year: i32,
+    pub month_num: u32,
+    pub label: String,
+    pub short_label: String,
+    pub days_in_month: u32,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayrollDashboardSummary {
+    pub total_active_workers: i64,
+    pub present_today: i64,
+    pub half_day_today: i64,
+    pub absent_today: i64,
+    pub unmarked_today: i64,
+    pub current_month_earned_paise: i64,
+    pub selected_month_earned_paise: i64,
+    pub total_outstanding_wages_paise: i64,
+    pub total_worker_advances_paise: i64,
+    pub total_paid_selected_month_paise: i64,
+    pub total_lifetime_paid_paise: i64,
+    pub retention_cutoff_month: String,
+    pub last_retention_at: Option<String>,
+    pub retention_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayrollDayCell {
+    pub day: u32,
+    pub date: String,
+    pub status: String, // "present" | "absent" | "half_day" | "unmarked"
+    pub rate_snapshot_paise: i64,
+    pub earned_paise: i64,
+    pub overtime_paise: i64,
+    pub editable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayrollRegisterWorkerRow {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub phone: String,
+    pub wage_type: String,
+    pub current_daily_rate_paise: i64,
+    pub notes: String,
+    pub today_status: String, // "present" | "absent" | "half_day" | "unmarked"
+    pub days: Vec<PayrollDayCell>,
+    pub present_days: i64,
+    pub half_days: i64,
+    pub absent_days: i64,
+    pub unmarked_days: i64,
+    pub payable_days_x2: i64,
+    pub month_earned_paise: i64,
+    pub previous_balance_net_paise: i64,
+    pub month_payments_cash_paise: i64,
+    pub month_advances_given_paise: i64,
+    pub advance_applied_paise: i64,
+    pub lifetime_earned_paise: i64,
+    pub lifetime_paid_paise: i64,
+    pub lifetime_advances_given_paise: i64,
+    pub available_advance_paise: i64,
+    pub outstanding_wages_paise: i64,
+    pub status_label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PayrollRegisterResponse {
+    pub active_months: Vec<PayrollMonthTab>,
+    pub selected_month: String,
+    pub days_in_month: u32,
+    pub today_date: String,
+    pub today_day: Option<u32>,
+    pub summary: PayrollDashboardSummary,
+    pub workers: Vec<PayrollRegisterWorkerRow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabourWageHistoryRecord {
+    pub id: String,
+    pub labour_id: String,
+    pub effective_from: String,
+    pub wage_type: String,
+    pub daily_rate_paise: i64,
+    pub notes: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabourMonthlySummaryRecord {
+    pub id: String,
+    pub labour_id: String,
+    pub year_month: String,
+    pub present_days: i64,
+    pub half_days: i64,
+    pub absent_days: i64,
+    pub unmarked_days: i64,
+    pub earned_wages_paise: i64,
+    pub overtime_paise: i64,
+    pub is_finalized: bool,
+    pub finalized_at: Option<String>,
+    pub retention_purged_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerAttendanceDayDetail {
+    pub date: String,
+    pub status: String,
+    pub rate_snapshot_paise: i64,
+    pub earned_paise: i64,
+    pub overtime_paise: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerAttendanceMonthDetail {
+    pub month: String,
+    pub label: String,
+    pub present_days: i64,
+    pub half_days: i64,
+    pub absent_days: i64,
+    pub unmarked_days: i64,
+    pub earned_paise: i64,
+    pub overtime_paise: i64,
+    pub records: Vec<WorkerAttendanceDayDetail>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerPayrollDetailResponse {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub phone: String,
+    pub wage_type: String,
+    pub current_daily_rate_paise: i64,
+    pub notes: String,
+    pub is_active: bool,
+    pub lifetime_earned_paise: i64,
+    pub total_cash_paid_paise: i64,
+    pub total_advances_given_paise: i64,
+    pub total_advance_applied_paise: i64,
+    pub outstanding_wages_paise: i64,
+    pub available_advance_paise: i64,
+    pub status_label: String,
+    pub wage_history: Vec<LabourWageHistoryRecord>,
+    pub recent_attendance_months: Vec<WorkerAttendanceMonthDetail>,
+    pub monthly_summaries: Vec<LabourMonthlySummaryRecord>,
+    pub payments: Vec<LabourPaymentRecord>,
+    pub advances: Vec<LabourAdvanceEntryRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DateAttendanceRecord {
+    pub labour_id: String,
+    pub name: String,
+    pub role: String,
+    pub wage_type: String,
+    pub effective_daily_rate_paise: i64,
+    pub status: String, // "present" | "absent" | "half_day" | "unmarked"
+    pub overtime_paise: i64,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

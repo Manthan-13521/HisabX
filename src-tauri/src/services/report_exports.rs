@@ -11,7 +11,7 @@ use crate::services::analytics::get_analysis;
 use crate::services::business::get_business_profile;
 use crate::services::expenses::expenses_for_export;
 use crate::services::labour::{
-    labour_for_export, list_labour_advance_entries, list_labour_payments,
+    get_payroll_register, get_worker_payroll_detail, labour_for_export, list_labour_payments,
 };
 use crate::services::ledger::{payments_register_for_export, sales_register_for_export};
 use crate::services::pdf::{text_width, PdfFont};
@@ -953,16 +953,26 @@ pub fn export_payroll_register_pdf(
     month: Option<&str>,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let list = labour_for_export(conn, month, None)?;
-    let payments = list_labour_payments(conn, None, month)?;
+    let reg = get_payroll_register(conn, month, None)?;
+    let list = labour_for_export(conn, Some(&reg.selected_month), None)?;
+    let payments = list_labour_payments(conn, None, Some(&reg.selected_month))?;
+
+    let mut reg_map = std::collections::HashMap::new();
+    for w in &reg.workers {
+        reg_map.insert(w.id.clone(), w);
+    }
 
     let mut staff_rows = Vec::with_capacity(list.staff.len());
     for s in &list.staff {
+        let absent_d = reg_map.get(&s.id).map(|w| w.absent_days).unwrap_or(0);
+        let rate_paise = reg_map
+            .get(&s.id)
+            .map(|w| w.current_daily_rate_paise)
+            .unwrap_or(s.salary_paise);
         staff_rows.push(vec![
             s.name.clone(),
-            s.role.clone(),
-            s.wage_type.clone(),
-            format!("{} / {}", s.month_present_days, s.month_half_days),
+            format_num_inr(rate_paise),
+            format!("{}/{}H/{}A", s.month_present_days, s.month_half_days, absent_d),
             format_num_inr(s.month_earned_paise),
             format_num_inr(s.total_paid_paise),
             format_num_inr(s.advance_paise),
@@ -977,42 +987,38 @@ pub fn export_payroll_register_pdf(
             p.staff_name.clone(),
             p.month.clone(),
             p.payment_method.to_ascii_uppercase(),
-            format_num_inr(p.overtime_paise + p.bonus_paise),
-            format_num_inr(p.deduction_paise + p.advance_deducted_paise),
+            format_num_inr(p.settled_wages_paise),
+            format_num_inr(p.excess_to_advance_paise),
             format_num_inr(p.net_paid_paise),
         ]);
     }
 
-    let period_lbl = month
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Current Month")
-        .to_string();
+    let period_lbl = reg.selected_month.clone();
 
     Ok(render_pdf_report(PdfReportSpec {
         filename: format!("hisab_payroll_report_{}.pdf", Utc::now().format("%Y%m%d")),
         biz_name: biz.name,
         biz_gst: biz.gst_number,
-        title: "PAYROLL & STAFF SALARY REPORT".into(),
+        title: "PAYROLL & ATTENDANCE REGISTER REPORT".into(),
         period_label: period_lbl,
         generated_at: Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
         summary_lines: vec![format!(
-            "Active Workers: {} | Monthly Payroll Expense (Earned): {} | Salary Cash Paid: {} | Outstanding Due: {} | Advances: {}",
-            list.summary.total_staff,
-            format_inr_plain(list.summary.total_payroll_expense_paise),
-            format_inr_plain(list.summary.total_paid_paise),
-            format_inr_plain(list.summary.total_due_paise),
-            format_inr_plain(list.summary.total_advance_paise),
+            "Active Workers: {} | Present Today: {} | Selected Month Earned: {} | Cash Paid (All): {} | Outstanding Due: {} | Advances: {}",
+            reg.summary.total_active_workers,
+            reg.summary.present_today + reg.summary.half_day_today,
+            format_inr_plain(reg.summary.selected_month_earned_paise),
+            format_inr_plain(reg.summary.total_lifetime_paid_paise),
+            format_inr_plain(reg.summary.total_outstanding_wages_paise),
+            format_inr_plain(reg.summary.total_worker_advances_paise),
         )],
         sections: vec![
             PdfSection {
-                heading: format!("Worker Payroll Summary ({} workers)", list.staff.len()),
+                heading: format!("Worker Attendance & Wage Summary ({} workers)", list.staff.len()),
                 cols: vec![
-                    PdfCol { header: "Worker", x_mm: 12.0, max_chars: 20, bold: true },
-                    PdfCol { header: "Role", x_mm: 46.0, max_chars: 13, bold: false },
-                    PdfCol { header: "Type", x_mm: 68.0, max_chars: 8, bold: false },
-                    PdfCol { header: "P / HD", x_mm: 84.0, max_chars: 9, bold: false },
-                    PdfCol { header: "Earned", x_mm: 102.0, max_chars: 13, bold: false },
+                    PdfCol { header: "Worker", x_mm: 12.0, max_chars: 22, bold: true },
+                    PdfCol { header: "Daily Rate", x_mm: 52.0, max_chars: 12, bold: false },
+                    PdfCol { header: "P / HD / A", x_mm: 74.0, max_chars: 13, bold: false },
+                    PdfCol { header: "Month Earned", x_mm: 100.0, max_chars: 14, bold: false },
                     PdfCol { header: "Paid (All)", x_mm: 126.0, max_chars: 13, bold: false },
                     PdfCol { header: "Advance", x_mm: 150.0, max_chars: 13, bold: false },
                     PdfCol { header: "Due (Rs.)", x_mm: 174.0, max_chars: 13, bold: true },
@@ -1022,23 +1028,22 @@ pub fn export_payroll_register_pdf(
                     "TOTAL".into(),
                     "".into(),
                     "".into(),
-                    "".into(),
-                    format_num_inr(list.summary.total_payroll_expense_paise),
-                    format_num_inr(list.summary.total_paid_paise),
-                    format_num_inr(list.summary.total_advance_paise),
-                    format_num_inr(list.summary.total_due_paise),
+                    format_num_inr(reg.summary.selected_month_earned_paise),
+                    format_num_inr(reg.summary.total_lifetime_paid_paise),
+                    format_num_inr(reg.summary.total_worker_advances_paise),
+                    format_num_inr(reg.summary.total_outstanding_wages_paise),
                 ]),
                 empty_note: "No active workers found.",
             },
             PdfSection {
-                heading: format!("Salary Payment Entries ({} payouts)", payments.len()),
+                heading: format!("Wage Payment Entries ({} payouts)", payments.len()),
                 cols: vec![
                     PdfCol { header: "Date", x_mm: 12.0, max_chars: 11, bold: false },
                     PdfCol { header: "Worker", x_mm: 32.0, max_chars: 22, bold: true },
                     PdfCol { header: "Month", x_mm: 76.0, max_chars: 9, bold: false },
-                    PdfCol { header: "Method", x_mm: 98.0, max_chars: 9, bold: false },
-                    PdfCol { header: "OT + Bonus", x_mm: 118.0, max_chars: 13, bold: false },
-                    PdfCol { header: "Ded + Adv", x_mm: 146.0, max_chars: 13, bold: false },
+                    PdfCol { header: "Method", x_mm: 96.0, max_chars: 9, bold: false },
+                    PdfCol { header: "Settled Due", x_mm: 116.0, max_chars: 14, bold: false },
+                    PdfCol { header: "To Advance", x_mm: 146.0, max_chars: 13, bold: false },
                     PdfCol { header: "Net Paid (Rs.)", x_mm: 174.0, max_chars: 14, bold: true },
                 ],
                 rows: pay_rows,
@@ -1054,30 +1059,27 @@ pub fn export_payroll_register_xlsx(
     month: Option<&str>,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let list = labour_for_export(conn, month, None)?;
-    let payments = list_labour_payments(conn, None, month)?;
-    let period_lbl = month
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Current Month")
-        .to_string();
+    let reg = get_payroll_register(conn, month, None)?;
+    let payments = list_labour_payments(conn, None, Some(&reg.selected_month))?;
+    let period_lbl = reg.selected_month.clone();
 
-    let staff_rows: Vec<Vec<XlsxCell>> = list
-        .staff
+    let staff_rows: Vec<Vec<XlsxCell>> = reg
+        .workers
         .iter()
-        .map(|s| {
+        .map(|w| {
             vec![
-                XlsxCell::Text(s.name.clone()),
-                XlsxCell::Text(s.role.clone()),
-                XlsxCell::Text(s.wage_type.clone()),
-                XlsxCell::InrPaise(s.salary_paise),
-                XlsxCell::Int(s.month_present_days),
-                XlsxCell::Int(s.month_half_days),
-                XlsxCell::InrPaise(s.month_earned_paise),
-                XlsxCell::InrPaise(s.lifetime_earned_paise),
-                XlsxCell::InrPaise(s.total_paid_paise),
-                XlsxCell::InrPaise(s.advance_paise),
-                XlsxCell::InrPaise(s.due_paise),
+                XlsxCell::Text(w.name.clone()),
+                XlsxCell::Text(w.role.clone()),
+                XlsxCell::Text(w.wage_type.clone()),
+                XlsxCell::InrPaise(w.current_daily_rate_paise),
+                XlsxCell::Int(w.present_days),
+                XlsxCell::Int(w.half_days),
+                XlsxCell::Int(w.absent_days),
+                XlsxCell::InrPaise(w.month_earned_paise),
+                XlsxCell::InrPaise(w.lifetime_earned_paise),
+                XlsxCell::InrPaise(w.lifetime_paid_paise),
+                XlsxCell::InrPaise(w.available_advance_paise),
+                XlsxCell::InrPaise(w.outstanding_wages_paise),
             ]
         })
         .collect();
@@ -1090,11 +1092,10 @@ pub fn export_payroll_register_xlsx(
                 XlsxCell::Text(p.staff_name.clone()),
                 XlsxCell::Text(p.month.clone()),
                 XlsxCell::Text(p.payment_method.to_ascii_uppercase()),
-                XlsxCell::InrPaise(p.base_earned_paise),
-                XlsxCell::InrPaise(p.overtime_paise),
-                XlsxCell::InrPaise(p.bonus_paise),
+                XlsxCell::InrPaise(p.settled_wages_paise),
+                XlsxCell::InrPaise(p.excess_to_advance_paise),
+                XlsxCell::InrPaise(p.overtime_paise + p.bonus_paise),
                 XlsxCell::InrPaise(p.deduction_paise),
-                XlsxCell::InrPaise(p.advance_deducted_paise),
                 XlsxCell::InrPaise(p.net_paid_paise),
                 XlsxCell::Text(p.notes.clone()),
             ]
@@ -1106,21 +1107,23 @@ pub fn export_payroll_register_xlsx(
         vec![
             XlsxSheetSpec {
                 name: "Payroll Summary".into(),
-                title: format!("{} — Payroll Summary ({})", biz.name, period_lbl),
+                title: format!("{} — Payroll & Attendance Summary ({})", biz.name, period_lbl),
                 subtitle: format!(
-                    "Payroll Expense (Earned): {} | Salary Cash Paid: {} | Due: {}",
-                    format_inr_plain(list.summary.total_payroll_expense_paise),
-                    format_inr_plain(list.summary.total_paid_paise),
-                    format_inr_plain(list.summary.total_due_paise),
+                    "Month Earned: {} | Lifetime Paid: {} | Advances: {} | Outstanding Due: {}",
+                    format_inr_plain(reg.summary.selected_month_earned_paise),
+                    format_inr_plain(reg.summary.total_lifetime_paid_paise),
+                    format_inr_plain(reg.summary.total_worker_advances_paise),
+                    format_inr_plain(reg.summary.total_outstanding_wages_paise),
                 ),
-                widths: vec![24.0, 16.0, 10.0, 14.0, 10.0, 10.0, 16.0, 16.0, 16.0, 15.0, 15.0],
+                widths: vec![24.0, 15.0, 10.0, 14.0, 9.0, 9.0, 9.0, 16.0, 16.0, 15.0, 15.0, 15.0],
                 headers: vec![
                     "Worker Name",
                     "Role",
                     "Wage Type",
-                    "Base Rate (INR)",
+                    "Daily Rate (INR)",
                     "Present",
                     "Half Days",
+                    "Absent",
                     "Month Earned (INR)",
                     "Lifetime Earned (INR)",
                     "Total Paid (INR)",
@@ -1135,29 +1138,29 @@ pub fn export_payroll_register_xlsx(
                     XlsxCell::Text("".into()),
                     XlsxCell::Text("".into()),
                     XlsxCell::Text("".into()),
-                    XlsxCell::InrPaise(list.summary.total_payroll_expense_paise),
                     XlsxCell::Text("".into()),
-                    XlsxCell::InrPaise(list.summary.total_paid_paise),
-                    XlsxCell::InrPaise(list.summary.total_advance_paise),
-                    XlsxCell::InrPaise(list.summary.total_due_paise),
+                    XlsxCell::InrPaise(reg.summary.selected_month_earned_paise),
+                    XlsxCell::Text("".into()),
+                    XlsxCell::InrPaise(reg.summary.total_lifetime_paid_paise),
+                    XlsxCell::InrPaise(reg.summary.total_worker_advances_paise),
+                    XlsxCell::InrPaise(reg.summary.total_outstanding_wages_paise),
                 ]),
                 empty_note: "No active workers.",
             },
             XlsxSheetSpec {
-                name: "Salary Payouts".into(),
-                title: format!("{} — Salary Payment Register", biz.name),
+                name: "Wage Payouts".into(),
+                title: format!("{} — Wage Payment Register", biz.name),
                 subtitle: format!("Filter Month: {}", period_lbl),
-                widths: vec![13.0, 22.0, 10.0, 11.0, 14.0, 12.0, 12.0, 12.0, 14.0, 15.0, 24.0],
+                widths: vec![13.0, 22.0, 10.0, 11.0, 14.0, 14.0, 12.0, 12.0, 15.0, 24.0],
                 headers: vec![
                     "Payment Date",
                     "Worker",
                     "Month",
                     "Method",
-                    "Base Earned",
-                    "Overtime",
-                    "Bonus",
+                    "Settled Due",
+                    "To Advance",
+                    "OT + Bonus",
                     "Deduction",
-                    "Adv Deducted",
                     "Net Paid (INR)",
                     "Notes",
                 ],
@@ -1174,32 +1177,29 @@ pub fn export_worker_statement_pdf(
     labour_id: &str,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let list = labour_for_export(conn, None, Some(labour_id))?;
-    let worker = list
-        .staff
-        .into_iter()
-        .find(|w| w.id == labour_id)
-        .ok_or_else(|| AppError::NotFound("Worker not found".into()))?;
-    let payments = list_labour_payments(conn, Some(labour_id), None)?;
-    let advances = list_labour_advance_entries(conn, Some(labour_id))?;
+    let detail = get_worker_payroll_detail(conn, labour_id)?;
 
-    let pay_rows: Vec<Vec<String>> = payments
+    let pay_rows: Vec<Vec<String>> = detail
+        .payments
         .iter()
+        .filter(|p| !p.is_reversed)
         .map(|p| {
             vec![
                 p.payment_date.clone(),
                 p.month.clone(),
                 p.payment_method.to_ascii_uppercase(),
-                format_num_inr(p.base_earned_paise),
-                format_num_inr(p.overtime_paise + p.bonus_paise),
-                format_num_inr(p.deduction_paise + p.advance_deducted_paise),
+                format_num_inr(p.settled_wages_paise),
+                format_num_inr(p.excess_to_advance_paise),
                 format_num_inr(p.net_paid_paise),
+                p.notes.clone(),
             ]
         })
         .collect();
 
-    let adv_rows: Vec<Vec<String>> = advances
+    let adv_rows: Vec<Vec<String>> = detail
+        .advances
         .iter()
+        .filter(|a| !a.is_reversed)
         .map(|a| {
             vec![
                 a.entry_date.clone(),
@@ -1210,48 +1210,78 @@ pub fn export_worker_statement_pdf(
         })
         .collect();
 
-    let slug = sanitize_slug(&worker.name);
+    let att_rows: Vec<Vec<String>> = detail
+        .recent_attendance_months
+        .iter()
+        .map(|m| {
+            vec![
+                m.month.clone(),
+                format!("{}", m.present_days),
+                format!("{}", m.half_days),
+                format!("{}", m.absent_days),
+                format!("{}", m.unmarked_days),
+                format_num_inr(m.earned_paise),
+            ]
+        })
+        .collect();
+
+    let slug = sanitize_slug(&detail.name);
     Ok(render_pdf_report(PdfReportSpec {
         filename: format!("hisab_worker_statement_{}_{}.pdf", slug, Utc::now().format("%Y%m%d")),
         biz_name: biz.name,
         biz_gst: biz.gst_number,
-        title: format!("WORKER STATEMENT — {}", worker.name),
-        period_label: format!("Role: {} | Wage Type: {}", worker.role, worker.wage_type),
+        title: format!("WORKER STATEMENT — {}", detail.name),
+        period_label: format!("Role: {} | Wage Type: {}", detail.role, detail.wage_type),
         generated_at: Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
         summary_lines: vec![
             format!(
-                "Base Rate: {} ({}) | Month Earned: {} | Lifetime Earned: {}",
-                format_inr_plain(worker.salary_paise),
-                worker.wage_type,
-                format_inr_plain(worker.month_earned_paise),
-                format_inr_plain(worker.lifetime_earned_paise),
+                "Current Daily Rate: {} ({}) | Lifetime Earned: {} | Advance Applied: {}",
+                format_inr_plain(detail.current_daily_rate_paise),
+                detail.wage_type,
+                format_inr_plain(detail.lifetime_earned_paise),
+                format_inr_plain(detail.total_advance_applied_paise),
             ),
             format!(
-                "Total Salary Paid: {} | Open Advance: {} | Balance Due: {} ({})",
-                format_inr_plain(worker.total_paid_paise),
-                format_inr_plain(worker.advance_paise),
-                format_inr_plain(worker.due_paise),
-                worker.status_label,
+                "Total Cash Paid: {} | Advances Given: {} | Available Advance: {} | Balance Due: {} ({})",
+                format_inr_plain(detail.total_cash_paid_paise),
+                format_inr_plain(detail.total_advances_given_paise),
+                format_inr_plain(detail.available_advance_paise),
+                format_inr_plain(detail.outstanding_wages_paise),
+                detail.status_label,
             ),
         ],
         sections: vec![
             PdfSection {
-                heading: format!("Salary Payouts ({})", payments.len()),
+                heading: "3-Month Attendance Summary".into(),
+                cols: vec![
+                    PdfCol { header: "Month", x_mm: 12.0, max_chars: 12, bold: true },
+                    PdfCol { header: "Present", x_mm: 48.0, max_chars: 10, bold: false },
+                    PdfCol { header: "Half Day", x_mm: 76.0, max_chars: 10, bold: false },
+                    PdfCol { header: "Absent", x_mm: 104.0, max_chars: 10, bold: false },
+                    PdfCol { header: "Unmarked", x_mm: 132.0, max_chars: 10, bold: false },
+                    PdfCol { header: "Earned (Rs.)", x_mm: 168.0, max_chars: 14, bold: true },
+                ],
+                rows: att_rows,
+                totals: None,
+                empty_note: "No attendance recorded.",
+            },
+            PdfSection {
+                heading: format!("Wage Payouts ({})", pay_rows.len()),
                 cols: vec![
                     PdfCol { header: "Date", x_mm: 12.0, max_chars: 11, bold: false },
-                    PdfCol { header: "Month", x_mm: 32.0, max_chars: 9, bold: false },
-                    PdfCol { header: "Method", x_mm: 52.0, max_chars: 10, bold: false },
-                    PdfCol { header: "Earned Base", x_mm: 74.0, max_chars: 14, bold: false },
-                    PdfCol { header: "OT + Bonus", x_mm: 104.0, max_chars: 14, bold: false },
-                    PdfCol { header: "Ded + Adv", x_mm: 134.0, max_chars: 14, bold: false },
-                    PdfCol { header: "Net Paid (Rs.)", x_mm: 168.0, max_chars: 14, bold: true },
+                    PdfCol { header: "Month", x_mm: 34.0, max_chars: 9, bold: false },
+                    PdfCol { header: "Method", x_mm: 54.0, max_chars: 10, bold: false },
+                    PdfCol { header: "Settled Due", x_mm: 76.0, max_chars: 14, bold: false },
+                    PdfCol { header: "To Advance", x_mm: 106.0, max_chars: 13, bold: false },
+                    PdfCol { header: "Net Paid (Rs.)", x_mm: 136.0, max_chars: 14, bold: true },
+                    PdfCol { header: "Notes", x_mm: 168.0, max_chars: 20, bold: false },
                 ],
                 rows: pay_rows,
                 totals: None,
-                empty_note: "No salary payments recorded.",
+                empty_note: "No wage payments recorded.",
             },
             PdfSection {
-                heading: format!("Advances Given ({})", advances.len()),
+                heading: format!("Advances Given ({})", adv_rows.len()),
                 cols: vec![
                     PdfCol { header: "Date", x_mm: 12.0, max_chars: 11, bold: false },
                     PdfCol { header: "Method", x_mm: 36.0, max_chars: 10, bold: false },
@@ -1271,35 +1301,31 @@ pub fn export_worker_statement_xlsx(
     labour_id: &str,
 ) -> AppResult<ExportResult> {
     let biz = get_business_profile(conn)?;
-    let list = labour_for_export(conn, None, Some(labour_id))?;
-    let worker = list
-        .staff
-        .into_iter()
-        .find(|w| w.id == labour_id)
-        .ok_or_else(|| AppError::NotFound("Worker not found".into()))?;
-    let payments = list_labour_payments(conn, Some(labour_id), None)?;
-    let advances = list_labour_advance_entries(conn, Some(labour_id))?;
+    let detail = get_worker_payroll_detail(conn, labour_id)?;
 
-    let pay_rows: Vec<Vec<XlsxCell>> = payments
+    let pay_rows: Vec<Vec<XlsxCell>> = detail
+        .payments
         .iter()
+        .filter(|p| !p.is_reversed)
         .map(|p| {
             vec![
                 XlsxCell::Date(p.payment_date.clone()),
                 XlsxCell::Text(p.month.clone()),
                 XlsxCell::Text(p.payment_method.to_ascii_uppercase()),
-                XlsxCell::InrPaise(p.base_earned_paise),
-                XlsxCell::InrPaise(p.overtime_paise),
-                XlsxCell::InrPaise(p.bonus_paise),
+                XlsxCell::InrPaise(p.settled_wages_paise),
+                XlsxCell::InrPaise(p.excess_to_advance_paise),
+                XlsxCell::InrPaise(p.overtime_paise + p.bonus_paise),
                 XlsxCell::InrPaise(p.deduction_paise),
-                XlsxCell::InrPaise(p.advance_deducted_paise),
                 XlsxCell::InrPaise(p.net_paid_paise),
                 XlsxCell::Text(p.notes.clone()),
             ]
         })
         .collect();
 
-    let adv_rows: Vec<Vec<XlsxCell>> = advances
+    let adv_rows: Vec<Vec<XlsxCell>> = detail
+        .advances
         .iter()
+        .filter(|a| !a.is_reversed)
         .map(|a| {
             vec![
                 XlsxCell::Date(a.entry_date.clone()),
@@ -1310,42 +1336,73 @@ pub fn export_worker_statement_xlsx(
         })
         .collect();
 
-    let slug = sanitize_slug(&worker.name);
+    let att_rows: Vec<Vec<XlsxCell>> = detail
+        .recent_attendance_months
+        .iter()
+        .map(|m| {
+            vec![
+                XlsxCell::Text(m.month.clone()),
+                XlsxCell::Int(m.present_days),
+                XlsxCell::Int(m.half_days),
+                XlsxCell::Int(m.absent_days),
+                XlsxCell::Int(m.unmarked_days),
+                XlsxCell::InrPaise(m.earned_paise),
+            ]
+        })
+        .collect();
+
+    let slug = sanitize_slug(&detail.name);
     render_xlsx_report(
         format!("hisab_worker_statement_{}_{}.xlsx", slug, Utc::now().format("%Y%m%d")),
         vec![
             XlsxSheetSpec {
                 name: "Summary & Payouts".into(),
-                title: format!("{} — Worker Statement ({})", biz.name, worker.name),
+                title: format!("{} — Worker Statement ({})", biz.name, detail.name),
                 subtitle: format!(
-                    "Role: {} | Wage: {} ({}) | Due: {} | Advance: {}",
-                    worker.role,
-                    format_inr_plain(worker.salary_paise),
-                    worker.wage_type,
-                    format_inr_plain(worker.due_paise),
-                    format_inr_plain(worker.advance_paise)
+                    "Role: {} | Daily Rate: {} ({}) | Due: {} | Available Advance: {}",
+                    detail.role,
+                    format_inr_plain(detail.current_daily_rate_paise),
+                    detail.wage_type,
+                    format_inr_plain(detail.outstanding_wages_paise),
+                    format_inr_plain(detail.available_advance_paise)
                 ),
-                widths: vec![13.0, 10.0, 10.0, 15.0, 12.0, 12.0, 12.0, 14.0, 15.0, 24.0],
+                widths: vec![13.0, 10.0, 10.0, 15.0, 14.0, 12.0, 12.0, 15.0, 24.0],
                 headers: vec![
                     "Date",
                     "Month",
                     "Method",
-                    "Base Earned",
-                    "Overtime",
-                    "Bonus",
+                    "Settled Due",
+                    "To Advance",
+                    "OT + Bonus",
                     "Deduction",
-                    "Adv Deducted",
                     "Net Paid (INR)",
                     "Notes",
                 ],
                 rows: pay_rows,
                 totals: None,
-                empty_note: "No salary payments.",
+                empty_note: "No wage payments.",
+            },
+            XlsxSheetSpec {
+                name: "3-Month Attendance".into(),
+                title: format!("{} — {} 3-Month Attendance", biz.name, detail.name),
+                subtitle: format!(
+                    "Lifetime Earned: {} | Advance Applied: {}",
+                    format_inr_plain(detail.lifetime_earned_paise),
+                    format_inr_plain(detail.total_advance_applied_paise)
+                ),
+                widths: vec![14.0, 10.0, 10.0, 10.0, 10.0, 16.0],
+                headers: vec!["Month", "Present", "Half Days", "Absent", "Unmarked", "Earned (INR)"],
+                rows: att_rows,
+                totals: None,
+                empty_note: "No attendance recorded.",
             },
             XlsxSheetSpec {
                 name: "Advances".into(),
-                title: format!("{} — {} Advances", biz.name, worker.name),
-                subtitle: format!("Open Advance Balance: {}", format_inr_plain(worker.advance_paise)),
+                title: format!("{} — {} Advances", biz.name, detail.name),
+                subtitle: format!(
+                    "Available Advance Balance: {}",
+                    format_inr_plain(detail.available_advance_paise)
+                ),
                 widths: vec![13.0, 12.0, 16.0, 36.0],
                 headers: vec!["Date", "Method", "Amount (INR)", "Notes"],
                 rows: adv_rows,

@@ -514,7 +514,34 @@ pub(super) fn get_expense_accrual(
         rusqlite::params_from_iter(lp_binds.iter()),
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let payroll_expenses_paise = (att_earned_paise + monthly_or_extra_payroll + pay_adjustments).max(0);
+    // Also include finalized + retention-purged monthly attendance summaries whose daily rows were pruned
+    let mut sum_clauses = vec!["retention_purged_at IS NOT NULL".to_string()];
+    let mut sum_binds: Vec<String> = Vec::new();
+    if let Some(s) = start_date.map(str::trim).filter(|v| !v.is_empty()) {
+        if s.len() >= 7 {
+            sum_binds.push(s[..7].to_string());
+            sum_clauses.push(format!("year_month >= ?{}", sum_binds.len()));
+        }
+    }
+    if let Some(e) = end_date.map(str::trim).filter(|v| !v.is_empty()) {
+        if e.len() >= 7 {
+            sum_binds.push(e[..7].to_string());
+            sum_clauses.push(format!("year_month <= ?{}", sum_binds.len()));
+        }
+    }
+    let purged_summary_paise: i64 = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(earned_wages_paise + overtime_paise), 0)
+             FROM labour_monthly_summaries WHERE {}",
+            sum_clauses.join(" AND ")
+        ),
+        rusqlite::params_from_iter(sum_binds.iter()),
+        |r| r.get(0),
+    )?;
+
+    let payroll_expenses_paise =
+        (att_earned_paise + purged_summary_paise + monthly_or_extra_payroll + pay_adjustments)
+            .max(0);
 
     Ok(ExpenseAccrual {
         operating_expenses_paise,

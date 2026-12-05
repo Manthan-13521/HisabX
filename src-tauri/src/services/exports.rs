@@ -1644,6 +1644,43 @@ pub fn export_full_json(conn: &Connection) -> AppResult<ExportResult> {
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let mut wh_stmt = conn.prepare(
+        "SELECT labour_id, effective_from, wage_type, daily_rate_paise, notes, created_at FROM labour_wage_history",
+    )?;
+    let payroll_wage_history = wh_stmt
+        .query_map([], |r| {
+            Ok(serde_json::json!({
+                "labourId": r.get::<_, String>(0)?,
+                "effectiveFrom": r.get::<_, String>(1)?,
+                "wageType": r.get::<_, String>(2)?,
+                "dailyRatePaise": r.get::<_, i64>(3)?,
+                "notes": r.get::<_, String>(4)?,
+                "createdAt": r.get::<_, String>(5)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut ms_stmt = conn.prepare(
+        "SELECT labour_id, year_month, present_days, half_days, absent_days, unmarked_days, earned_wages_paise, overtime_paise, is_finalized, finalized_at, retention_purged_at FROM labour_monthly_summaries",
+    )?;
+    let payroll_monthly_summaries = ms_stmt
+        .query_map([], |r| {
+            Ok(serde_json::json!({
+                "labourId": r.get::<_, String>(0)?,
+                "yearMonth": r.get::<_, String>(1)?,
+                "presentDays": r.get::<_, i64>(2)?,
+                "halfDays": r.get::<_, i64>(3)?,
+                "absentDays": r.get::<_, i64>(4)?,
+                "unmarkedDays": r.get::<_, i64>(5)?,
+                "earnedWagesPaise": r.get::<_, i64>(6)?,
+                "overtimePaise": r.get::<_, i64>(7)?,
+                "isFinalized": r.get::<_, i64>(8)? != 0,
+                "finalizedAt": r.get::<_, Option<String>>(9)?,
+                "retentionPurgedAt": r.get::<_, Option<String>>(10)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
     let tx_count: i64 = conn.query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get(0))?;
     let inv_count: i64 = conn.query_row("SELECT COUNT(*) FROM invoices", [], |r| r.get(0))?;
     let exp_count: i64 = conn.query_row("SELECT COUNT(*) FROM expenses", [], |r| r.get(0))?;
@@ -1657,6 +1694,8 @@ pub fn export_full_json(conn: &Connection) -> AppResult<ExportResult> {
         "customers": customers,
         "productCatalog": product_catalog,
         "payrollStaff": payroll_staff,
+        "payrollWageHistory": payroll_wage_history,
+        "payrollMonthlySummaries": payroll_monthly_summaries,
         "transactionsCount": tx_count,
         "invoicesCount": inv_count,
         "expensesCount": exp_count,

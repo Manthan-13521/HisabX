@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 pub const HISAB_INITIAL_SQL: &str = include_str!("../migrations/001_hisab_initial.sql");
 pub const HISAB_MIGRATION_002_SQL: &str = include_str!("../migrations/002_hisab_cloud_backup.sql");
-pub const SCHEMA_VERSION: i64 = 2;
+pub const HISAB_MIGRATION_003_SQL: &str =
+    include_str!("../migrations/003_hisab_payroll_attendance_upgrade.sql");
+pub const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -203,6 +205,73 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![2, "002_hisab_cloud_backup", now_str],
+                )?;
+            }
+            if current_version < 3 {
+                let now_str = Utc::now().to_rfc3339();
+                let ist_today = chrono::Utc::now()
+                    .with_timezone(&chrono_tz::Asia::Kolkata)
+                    .format("%Y-%m-%d")
+                    .to_string();
+                tx.execute_batch(HISAB_MIGRATION_003_SQL)?;
+
+                // Backfill effective wage history for existing workers (use earliest attendance date
+                // if present so historical edits continue using the worker's rate).
+                let mut st = tx.prepare(
+                    "SELECT ls.id, ls.wage_type, ls.salary_paise, ls.created_at,
+                            (SELECT MIN(la.att_date) FROM labour_attendance la WHERE la.labour_id = ls.id)
+                     FROM labour_staff ls
+                     WHERE NOT EXISTS (
+                        SELECT 1 FROM labour_wage_history lwh WHERE lwh.labour_id = ls.id
+                     )",
+                )?;
+                let existing_staff = st
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(st);
+
+                for (lid, wt, sal, created_at, min_att) in existing_staff {
+                    let created_day = created_at
+                        .get(..10)
+                        .filter(|s| s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-')
+                        .unwrap_or(&ist_today);
+                    let eff = match min_att {
+                        Some(ref ad) if ad.as_str() < created_day => ad.as_str(),
+                        _ => created_day,
+                    };
+                    tx.execute(
+                        "INSERT OR IGNORE INTO labour_wage_history (id, labour_id, effective_from, wage_type, daily_rate_paise, notes, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'Initial wage rate', ?6)",
+                        rusqlite::params![
+                            uuid::Uuid::new_v4().to_string(),
+                            lid,
+                            eff,
+                            wt,
+                            sal,
+                            now_str
+                        ],
+                    )?;
+                }
+
+                // Initialize baseline settled amount on legacy non-reversed payouts
+                tx.execute(
+                    "UPDATE labour_payments
+                     SET settled_wages_paise = net_paid_paise
+                     WHERE is_reversed = 0 AND settled_wages_paise = 0 AND excess_to_advance_paise = 0 AND net_paid_paise > 0",
+                    [],
+                )?;
+
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![3, "003_hisab_payroll_attendance_upgrade", now_str],
                 )?;
             }
             tx.commit()?;

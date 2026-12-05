@@ -199,9 +199,11 @@ pub fn compute_dataset_fingerprint(conn: &Connection) -> AppResult<String> {
         ("inv", "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM invoices"),
         ("exp", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM expenses"),
         ("lab", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM labour_staff"),
-        ("att", "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM labour_attendance"),
+        ("lwh", "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM labour_wage_history"),
+        ("lms", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM labour_monthly_summaries"),
+        ("att", "SELECT COUNT(*), COALESCE(MAX(CASE WHEN updated_at != '' THEN updated_at ELSE created_at END), '') FROM labour_attendance"),
         ("adv", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM labour_advance_entries"),
-        ("pay", "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM labour_payments"),
+        ("pay", "SELECT COUNT(*), COALESCE(MAX(COALESCE(reversed_at, created_at)), '') FROM labour_payments"),
         ("doc", "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM attachments WHERE status='COMMITTED'"),
     ];
     let mut h = Sha256::new();

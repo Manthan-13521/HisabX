@@ -244,6 +244,12 @@ impl AppState {
                     Err(e) => startup_warnings.push(format!("Attachment reconciliation warning: {e}")),
                 }
 
+                if let Err(err) = crate::services::labour::reconcile_and_prune_attendance_retention(&mut conn) {
+                    let warn = format!("Attendance retention cleanup could not complete: {err}");
+                    let _ = crate::services::labour::set_retention_warning(&conn, Some(&warn));
+                    startup_warnings.push(warn);
+                }
+
                 if let Err(err) = backup::cleanup_finished_restores(&paths.data_dir) {
                     startup_warnings.push(format!("Restore staging cleanup could not finish: {err}"));
                 } else if let Err(err) = backup::enforce_managed_retention(&paths) {

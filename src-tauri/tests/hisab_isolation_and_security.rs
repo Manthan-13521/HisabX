@@ -144,7 +144,8 @@ fn schema_isolation_and_zero_excluded_tables() {
             let diag = health::get_diagnostics(conn, &state.paths)?;
             assert!(diag.db_integrity_ok);
             assert!(diag.foreign_key_ok);
-            assert_eq!(diag.schema_version, 2);
+            assert_eq!(diag.schema_version, hisab_desktop_lib::db::SCHEMA_VERSION);
+            assert_eq!(diag.schema_version, 3);
             assert_eq!(diag.app_version, "1.0.0");
             assert_eq!(
                 diag.source_baseline,

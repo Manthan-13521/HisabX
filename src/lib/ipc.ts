@@ -531,10 +531,15 @@ export interface LabourPaymentRecord {
   bonusPaise: number;
   deductionPaise: number;
   advanceDeductedPaise: number;
+  settledWagesPaise: number;
+  excessToAdvancePaise: number;
   netPaidPaise: number;
   paymentMethod: PaymentMethod;
   paymentDate: string;
   notes: string;
+  isReversed: boolean;
+  reversedAt?: string | null;
+  reversalReason: string;
   createdAt: string;
 }
 
@@ -547,7 +552,165 @@ export interface LabourAdvanceEntryRecord {
   amountPaise: number;
   paymentMethod: PaymentMethod;
   notes: string;
+  isReversed: boolean;
+  reversedAt?: string | null;
+  reversalReason: string;
   createdAt: string;
+}
+
+export type AttendanceStatus = "present" | "absent" | "half_day" | "unmarked";
+
+export interface PayrollMonthTab {
+  month: string;
+  year: number;
+  monthNum: number;
+  label: string;
+  shortLabel: string;
+  daysInMonth: number;
+  isCurrent: boolean;
+}
+
+export interface PayrollDashboardSummary {
+  totalActiveWorkers: number;
+  presentToday: number;
+  halfDayToday: number;
+  absentToday: number;
+  unmarkedToday: number;
+  currentMonthEarnedPaise: number;
+  selectedMonthEarnedPaise: number;
+  totalOutstandingWagesPaise: number;
+  totalWorkerAdvancesPaise: number;
+  totalPaidSelectedMonthPaise: number;
+  totalLifetimePaidPaise: number;
+  retentionCutoffMonth: string;
+  lastRetentionAt?: string | null;
+  retentionWarning?: string | null;
+}
+
+export interface PayrollDayCell {
+  day: number;
+  date: string;
+  status: AttendanceStatus;
+  rateSnapshotPaise: number;
+  earnedPaise: number;
+  overtimePaise: number;
+  editable: boolean;
+}
+
+export interface PayrollRegisterWorkerRow {
+  id: string;
+  name: string;
+  role: string;
+  phone: string;
+  wageType: "DAILY" | "MONTHLY";
+  currentDailyRatePaise: number;
+  notes: string;
+  todayStatus: AttendanceStatus;
+  days: PayrollDayCell[];
+  presentDays: number;
+  halfDays: number;
+  absentDays: number;
+  unmarkedDays: number;
+  payableDaysX2: number;
+  monthEarnedPaise: number;
+  previousBalanceNetPaise: number;
+  monthPaymentsCashPaise: number;
+  monthAdvancesGivenPaise: number;
+  advanceAppliedPaise: number;
+  lifetimeEarnedPaise: number;
+  lifetimePaidPaise: number;
+  lifetimeAdvancesGivenPaise: number;
+  availableAdvancePaise: number;
+  outstandingWagesPaise: number;
+  statusLabel: string;
+}
+
+export interface PayrollRegisterResponse {
+  activeMonths: PayrollMonthTab[];
+  selectedMonth: string;
+  daysInMonth: number;
+  todayDate: string;
+  todayDay?: number | null;
+  summary: PayrollDashboardSummary;
+  workers: PayrollRegisterWorkerRow[];
+}
+
+export interface LabourWageHistoryRecord {
+  id: string;
+  labourId: string;
+  effectiveFrom: string;
+  wageType: "DAILY" | "MONTHLY";
+  dailyRatePaise: number;
+  notes: string;
+  createdAt: string;
+}
+
+export interface LabourMonthlySummaryRecord {
+  id: string;
+  labourId: string;
+  yearMonth: string;
+  presentDays: number;
+  halfDays: number;
+  absentDays: number;
+  unmarkedDays: number;
+  earnedWagesPaise: number;
+  overtimePaise: number;
+  isFinalized: boolean;
+  finalizedAt?: string | null;
+  retentionPurgedAt?: string | null;
+}
+
+export interface WorkerAttendanceDayDetail {
+  date: string;
+  status: AttendanceStatus;
+  rateSnapshotPaise: number;
+  earnedPaise: number;
+  overtimePaise: number;
+}
+
+export interface WorkerAttendanceMonthDetail {
+  month: string;
+  label: string;
+  presentDays: number;
+  halfDays: number;
+  absentDays: number;
+  unmarkedDays: number;
+  earnedPaise: number;
+  overtimePaise: number;
+  records: WorkerAttendanceDayDetail[];
+}
+
+export interface WorkerPayrollDetailResponse {
+  id: string;
+  name: string;
+  role: string;
+  phone: string;
+  wageType: "DAILY" | "MONTHLY";
+  currentDailyRatePaise: number;
+  notes: string;
+  isActive: boolean;
+  lifetimeEarnedPaise: number;
+  totalCashPaidPaise: number;
+  totalAdvancesGivenPaise: number;
+  totalAdvanceAppliedPaise: number;
+  outstandingWagesPaise: number;
+  availableAdvancePaise: number;
+  statusLabel: string;
+  wageHistory: LabourWageHistoryRecord[];
+  recentAttendanceMonths: WorkerAttendanceMonthDetail[];
+  monthlySummaries: LabourMonthlySummaryRecord[];
+  payments: LabourPaymentRecord[];
+  advances: LabourAdvanceEntryRecord[];
+}
+
+export interface DateAttendanceRecord {
+  labourId: string;
+  name: string;
+  role: string;
+  wageType: "DAILY" | "MONTHLY";
+  effectiveDailyRatePaise: number;
+  status: AttendanceStatus;
+  overtimePaise: number;
 }
 
 export interface DateRangeFilter {
@@ -1029,6 +1192,23 @@ export const ipc = {
   }) => authedInvoke<LabourAdvanceEntryRecord>("cmd_add_labour_advance_entry", { input }),
   listLabourAdvanceEntries: (labourId?: string) =>
     authedInvoke<LabourAdvanceEntryRecord[]>("cmd_list_labour_advance_entries", { labourId }),
+  getPayrollRegister: (params: { month?: string; search?: string } = {}) =>
+    authedInvoke<PayrollRegisterResponse>("cmd_get_payroll_register", params),
+  getAttendanceForDate: (date: string) =>
+    authedInvoke<DateAttendanceRecord[]>("cmd_get_attendance_for_date", { date }),
+  setWorkerWageRate: (input: {
+    labourId: string;
+    dailyRatePaise: number;
+    wageType?: "DAILY" | "MONTHLY";
+    effectiveFrom?: string;
+    notes?: string;
+  }) => authedInvoke<void>("cmd_set_worker_wage_rate", { input }),
+  getWorkerPayrollDetail: (labourId: string) =>
+    authedInvoke<WorkerPayrollDetailResponse>("cmd_get_worker_payroll_detail", { labourId }),
+  reverseLabourPayment: (paymentId: string, reason?: string) =>
+    authedInvoke<void>("cmd_reverse_labour_payment", { paymentId, reason }),
+  reverseLabourAdvance: (advanceId: string, reason?: string) =>
+    authedInvoke<void>("cmd_reverse_labour_advance", { advanceId, reason }),
 
   // Dashboard & Analysis
   getDashboardStats: (filter: DateRangeFilter = {}) =>

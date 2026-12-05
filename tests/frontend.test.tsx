@@ -185,7 +185,7 @@ const samplePaymentTx: TransactionRecord = {
 };
 
 function installDefaultInvokeMocks() {
-  invokeMock.mockImplementation((cmd: string) => {
+  invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
     switch (cmd) {
       case "cmd_get_dashboard_stats":
         return Promise.resolve({
@@ -328,6 +328,128 @@ function installDefaultInvokeMocks() {
           totalAmountPaise: 1500000,
           paidAmountPaise: 0,
           unpaidAmountPaise: 1500000,
+        });
+      case "cmd_get_payroll_register":
+        return Promise.resolve({
+          activeMonths: [
+            { month: "2026-10", year: 2026, monthNum: 10, label: "October 2026", shortLabel: "Oct 2026", daysInMonth: 31, isCurrent: false },
+            { month: "2026-11", year: 2026, monthNum: 11, label: "November 2026", shortLabel: "Nov 2026", daysInMonth: 30, isCurrent: false },
+            { month: "2026-12", year: 2026, monthNum: 12, label: "December 2026", shortLabel: "Dec 2026", daysInMonth: 31, isCurrent: true },
+          ],
+          selectedMonth: (args as { month?: string })?.month || "2026-12",
+          daysInMonth: 31,
+          todayDate: "2026-12-05",
+          todayDay: 5,
+          summary: {
+            totalActiveWorkers: 1,
+            presentToday: 1,
+            halfDayToday: 0,
+            absentToday: 0,
+            unmarkedToday: 0,
+            currentMonthEarnedPaise: 500000,
+            selectedMonthEarnedPaise: 500000,
+            totalOutstandingWagesPaise: 300000,
+            totalWorkerAdvancesPaise: 100000,
+            totalPaidSelectedMonthPaise: 200000,
+            totalLifetimePaidPaise: 200000,
+            retentionCutoffMonth: "2026-10",
+            lastRetentionAt: null,
+            retentionWarning: null,
+          },
+          workers: [
+            {
+              id: "lab_1",
+              name: "Ramesh Kumar",
+              role: "Operator",
+              phone: "9900112233",
+              wageType: "DAILY",
+              currentDailyRatePaise: 50000,
+              notes: "",
+              todayStatus: "present",
+              days: Array.from({ length: 31 }, (_, i) => ({
+                day: i + 1,
+                date: `2026-12-${String(i + 1).padStart(2, "0")}`,
+                status: i < 10 ? "present" : "unmarked",
+                rateSnapshotPaise: 50000,
+                earnedPaise: i < 10 ? 50000 : 0,
+                overtimePaise: 0,
+                editable: true,
+              })),
+              presentDays: 10,
+              halfDays: 0,
+              absentDays: 0,
+              unmarkedDays: 21,
+              payableDaysX2: 20,
+              monthEarnedPaise: 500000,
+              previousBalanceNetPaise: 0,
+              monthPaymentsCashPaise: 200000,
+              monthAdvancesGivenPaise: 0,
+              advanceAppliedPaise: 0,
+              lifetimeEarnedPaise: 500000,
+              lifetimePaidPaise: 200000,
+              lifetimeAdvancesGivenPaise: 0,
+              availableAdvancePaise: 0,
+              outstandingWagesPaise: 300000,
+              statusLabel: "DUE",
+            },
+          ],
+        });
+      case "cmd_get_attendance_for_date":
+        return Promise.resolve([
+          {
+            labourId: "lab_1",
+            name: "Ramesh Kumar",
+            role: "Operator",
+            wageType: "DAILY",
+            effectiveDailyRatePaise: 50000,
+            status: "present",
+            overtimePaise: 0,
+          },
+        ]);
+      case "cmd_get_worker_payroll_detail":
+        return Promise.resolve({
+          id: "lab_1",
+          name: "Ramesh Kumar",
+          role: "Operator",
+          phone: "9900112233",
+          wageType: "DAILY",
+          currentDailyRatePaise: 50000,
+          notes: "",
+          isActive: true,
+          lifetimeEarnedPaise: 500000,
+          totalCashPaidPaise: 200000,
+          totalAdvancesGivenPaise: 0,
+          totalAdvanceAppliedPaise: 0,
+          outstandingWagesPaise: 300000,
+          availableAdvancePaise: 0,
+          statusLabel: "DUE",
+          wageHistory: [
+            {
+              id: "wh_1",
+              labourId: "lab_1",
+              effectiveFrom: "1970-01-01",
+              wageType: "DAILY",
+              dailyRatePaise: 50000,
+              notes: "Initial wage rate",
+              createdAt: "2026-12-01T00:00:00Z",
+            },
+          ],
+          recentAttendanceMonths: [
+            {
+              month: "2026-12",
+              label: "December 2026",
+              presentDays: 10,
+              halfDays: 0,
+              absentDays: 0,
+              unmarkedDays: 21,
+              earnedPaise: 500000,
+              overtimePaise: 0,
+              records: [],
+            },
+          ],
+          monthlySummaries: [],
+          payments: [],
+          advances: [],
         });
       case "cmd_get_labour_list":
         return Promise.resolve({
@@ -759,10 +881,27 @@ describe("Hisab primary pages render & core interactions", () => {
     expect(screen.getByRole("button", { name: /Mark Paid/i })).toBeInTheDocument();
   });
 
-  it("renders Payroll page with daily/monthly staff and balance figures", async () => {
+  it("renders Payroll page with 3-month attendance register, month tabs, bulk modal, and excess pay preview", async () => {
     wrap(<LabourPage />);
     expect(await screen.findByText("Ramesh Kumar")).toBeInTheDocument();
     expect(screen.getByText("Add Worker")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /October 2026/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /November 2026/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /December 2026/i })).toBeInTheDocument();
+
+    // Open Bulk Attendance modal
+    fireEvent.click(screen.getByRole("button", { name: /Mark Today's Attendance/i }));
+    expect(await screen.findByText(/Mark Bulk Daily Attendance/i)).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /Mark All Present/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
+
+    // Open Pay Wages modal and verify overpayment excess preview
+    fireEvent.click(screen.getByRole("button", { name: /^Pay Wages$/i }));
+    const amtInput = await screen.findByLabelText(/Cash \/ Payout Amount/i);
+    fireEvent.change(amtInput, { target: { value: "4500" } });
+    expect(
+      await screen.findByText(/Excess Converted to Worker Advance/i)
+    ).toBeInTheDocument();
   });
 
   it("renders Invoices page with GST / Non-GST invoice history", async () => {

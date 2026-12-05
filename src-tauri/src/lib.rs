@@ -596,6 +596,93 @@ fn cmd_list_labour_advance_entries(
         .map_err(|e| e.to_ipc_string())
 }
 
+#[tauri::command]
+fn cmd_get_payroll_register(
+    token: String,
+    month: Option<String>,
+    search: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<PayrollRegisterResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::get_payroll_register(conn, month.as_deref(), search.as_deref())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_attendance_for_date(
+    token: String,
+    date: String,
+    state: tauri::State<AppState>,
+) -> Result<Vec<DateAttendanceRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::get_attendance_for_date(conn, &date)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_set_worker_wage_rate(
+    token: String,
+    input: SetWorkerWageRateInput,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::set_worker_wage_rate(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_worker_payroll_detail(
+    token: String,
+    labour_id: String,
+    state: tauri::State<AppState>,
+) -> Result<WorkerPayrollDetailResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::get_worker_payroll_detail(conn, &labour_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_reverse_labour_payment(
+    token: String,
+    payment_id: String,
+    reason: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::reverse_labour_payment(conn, &payment_id, reason.as_deref())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_reverse_labour_advance(
+    token: String,
+    advance_id: String,
+    reason: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::reverse_labour_advance(conn, &advance_id, reason.as_deref())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // DASHBOARD & ANALYSIS
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1449,6 +1536,12 @@ pub fn run() {
             cmd_list_labour_payments,
             cmd_add_labour_advance_entry,
             cmd_list_labour_advance_entries,
+            cmd_get_payroll_register,
+            cmd_get_attendance_for_date,
+            cmd_set_worker_wage_rate,
+            cmd_get_worker_payroll_detail,
+            cmd_reverse_labour_payment,
+            cmd_reverse_labour_advance,
             cmd_get_dashboard_stats,
             cmd_get_analysis,
             cmd_get_trial_balance,
