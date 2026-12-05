@@ -1286,6 +1286,26 @@ export const ipc = {
       pin,
       includeCloud,
     }),
+  getRetentionPolicy: () => authedInvoke<RetentionPolicySnapshot>("cmd_get_retention_policy"),
+  getWorkerDataStatus: (labourId: string) =>
+    authedInvoke<WorkerDataStatus>("cmd_get_worker_data_status", { labourId }),
+  toggleWorkerLegalHold: (labourId: string, legalHold: boolean, reason?: string) =>
+    authedInvoke<void>("cmd_toggle_worker_legal_hold", {
+      labourId,
+      legalHold,
+      reason,
+    }),
+  checkAttachmentDuplicates: (dataB64: string) =>
+    authedInvoke<AttachmentDuplicateHit[]>("cmd_check_attachment_duplicates", { dataB64 }),
+  checkDuplicatePayment: (params: {
+    customerId: string;
+    amountPaise: number;
+    txDate: string;
+    referenceNo?: string;
+    attachmentId?: string;
+  }) => authedInvoke<DuplicatePaymentCheckResult>("cmd_check_duplicate_payment", params),
+  runMaintenanceScheduler: () =>
+    authedInvoke<MaintenanceSchedulerReport>("cmd_run_maintenance_scheduler"),
 
   // Dual Cloud Backup & Disaster Recovery
   getCloudOverview: () => authedInvoke<CloudBackupOverview>("cmd_get_cloud_overview"),
@@ -1690,7 +1710,10 @@ export interface CleanupPreviewRequest {
     | "PERMANENT_DELETE_CUSTOMER"
     | "CLEAN_SETTLED_PARTIES"
     | "DELETE_RECORDS_BEFORE_DATE"
-    | "CLOSE_FINANCIAL_PERIOD";
+    | "CLOSE_FINANCIAL_PERIOD"
+    | "RESET_WORKER_LEDGER"
+    | "DELETE_WORKER_BEFORE_DATE"
+    | "PERMANENT_DELETE_WORKER";
   customerId?: string;
   cutoffDate?: string;
   periodKey?: string;
@@ -1794,4 +1817,66 @@ export function formatBytes(bytes: number): string {
     idx++;
   }
   return `${val < 10 && idx > 0 ? val.toFixed(1) : Math.round(val)} ${units[idx]}`;
+}
+
+export interface RetentionPolicySnapshot {
+  entityType: string;
+  gstRegistrationType: string;
+  gstEarliestDeletableDate?: string | null;
+  companiesActEarliestDeletableDate?: string | null;
+  effectiveStatutoryCutoffDate?: string | null;
+  localBackupLimitCombined: number;
+  googleDriveBackupLimit: number;
+  r2BackupLimit: number;
+  payrollActiveMonths: number;
+}
+
+export interface WorkerDataStatus {
+  labourId: string;
+  workerName: string;
+  wageType: string;
+  outstandingWagesPaise: number;
+  availableAdvancePaise: number;
+  legalHold: boolean;
+  legalHoldReason: string;
+  paymentCount: number;
+  advanceCount: number;
+  attendanceCount: number;
+  canPermanentDelete: boolean;
+  blockers: string[];
+}
+
+export interface AttachmentDuplicateHit {
+  attachmentId: string;
+  originalFilename: string;
+  matchKind: string;
+  hammingDistance: number;
+  createdAt: string;
+}
+
+export interface DuplicatePaymentCandidate {
+  txId: string;
+  customerId: string;
+  customerName: string;
+  txDate: string;
+  amountPaise: number;
+  paymentMethod?: string | null;
+  referenceNo: string;
+  matchReason: string;
+}
+
+export interface DuplicatePaymentCheckResult {
+  hasPotentialDuplicate: boolean;
+  hasExactUtrMatch: boolean;
+  historicalFingerprintMatch: boolean;
+  candidates: DuplicatePaymentCandidate[];
+}
+
+export interface MaintenanceSchedulerReport {
+  ranTasks: string[];
+  vacuumRecommended: boolean;
+  reclaimableBytes: number;
+  reclaimablePct: number;
+  eligibleCleanupRecommendation?: string | null;
+  ranAt: string;
 }

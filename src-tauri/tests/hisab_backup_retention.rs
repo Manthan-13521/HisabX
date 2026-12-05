@@ -129,20 +129,31 @@ fn pre_restore_retention_is_independent_and_retains_latest_three() {
     let initial_backups = backup::list_backups(&state.paths, None).unwrap();
     assert_eq!(initial_backups.len(), 3);
 
-    // Perform 5 consecutive restores -> each produces a pre_restore_* snapshot, keeping strictly latest 3
-    for i in 0..5 {
-        let target = &initial_backups[i % initial_backups.len()].path;
-        state.restore_from_backup_folder(Path::new(target)).unwrap();
+    // Stage one external copy of a valid backup so combined rotation inside backups_dir
+    // can safely evict older internal backups across 5 consecutive restores.
+    let ext_dir = tempfile::tempdir().unwrap();
+    let ext_bkp = ext_dir.path().join("external_restore_source");
+    std::fs::create_dir_all(ext_bkp.join("attachments").join("objects")).unwrap();
+    for fname in ["hisab.db", "manifest.json"] {
+        std::fs::copy(Path::new(&initial_backups[0].path).join(fname), ext_bkp.join(fname)).unwrap();
+    }
+
+    // Perform 5 consecutive restores -> combined local retention keeps strictly latest 3
+    for _ in 0..5 {
+        state.restore_from_backup_folder(&ext_bkp).unwrap();
         thread::sleep(std::time::Duration::from_millis(10));
     }
 
     let disk_backups = count_managed_dirs(&state.paths.backups_dir, "hisab_backup_");
     let disk_pre_restores = count_managed_dirs(&state.paths.backups_dir, "pre_restore_");
-    assert_eq!(disk_backups.len(), 3, "Regular backups must stay at 3 independently");
-    assert_eq!(disk_pre_restores.len(), 3, "Strictly 3 pre-restore snapshots must remain on disk");
+    assert_eq!(
+        disk_backups.len() + disk_pre_restores.len(),
+        3,
+        "Combined local backups (regular + pre-restore) must stay at strictly 3"
+    );
 
     let listed_pre = backup::list_pre_restores(&state.paths).unwrap();
-    assert_eq!(listed_pre.len(), 3);
+    assert_eq!(listed_pre.len(), disk_pre_restores.len());
     assert!(listed_pre.iter().all(|p| p.valid));
 }
 

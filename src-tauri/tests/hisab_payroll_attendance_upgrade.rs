@@ -906,7 +906,7 @@ fn historical_v2_backup_folder_restores_and_migrates_to_v4_cleanly() {
         .with_conn(|conn| {
             let ver: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
             assert_eq!(ver, SCHEMA_VERSION);
-            assert_eq!(ver, 5);
+            assert_eq!(ver, 6);
             let reg = labour::get_payroll_register_with_ref(conn, Some("2026-12"), None, Some("2026-12-05"))?;
             assert_eq!(reg.workers.len(), 1);
             assert_eq!(reg.workers[0].name, "Babu");

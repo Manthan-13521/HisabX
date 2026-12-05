@@ -145,7 +145,7 @@ fn schema_isolation_and_zero_excluded_tables() {
             assert!(diag.db_integrity_ok);
             assert!(diag.foreign_key_ok);
             assert_eq!(diag.schema_version, hisab_desktop_lib::db::SCHEMA_VERSION);
-            assert_eq!(diag.schema_version, 5);
+            assert_eq!(diag.schema_version, 6);
             assert_eq!(diag.app_version, "1.0.0");
             assert_eq!(
                 diag.source_baseline,

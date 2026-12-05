@@ -183,11 +183,15 @@ pub fn store_attachment_bytes(
     }
 
     let mut thumb_rel: Option<String> = None;
+    let mut dhash_hex = String::new();
     if mime_type.starts_with("image/") {
         let t_rel = format!("thumbs/{}/{}.png", prefix, sha256);
         let t_abs = paths.attachments_dir.join(&t_rel);
         if t_abs.exists() || generate_thumbnail(bytes, &t_abs) {
             thumb_rel = Some(t_rel);
+        }
+        if let Some(dh) = compute_image_dhash(bytes) {
+            dhash_hex = dh;
         }
     }
 
@@ -196,8 +200,8 @@ pub fn store_attachment_bytes(
     conn.execute(
         "INSERT INTO attachments (
             id, sha256, original_filename, mime_type, size_bytes,
-            relative_path, thumbnail_path, status, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'COMMITTED', ?8)",
+            relative_path, thumbnail_path, status, dhash, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'COMMITTED', ?8, ?9)",
         params![
             id,
             sha256,
@@ -206,6 +210,7 @@ pub fn store_attachment_bytes(
             bytes.len() as i64,
             rel_path,
             thumb_rel,
+            dhash_hex,
             now
         ],
     )?;
@@ -491,4 +496,256 @@ pub fn reconcile_attachments(conn: &Connection, paths: &DbPaths) -> AppResult<Ve
     }
 
     Ok(warnings)
+}
+
+/// Computes a 64-bit difference hash (dHash) over a 9x8 grayscale thumbnail for lightweight
+/// similarity detection on resized/recompressed/cropped payment screenshots.
+pub fn compute_image_dhash(bytes: &[u8]) -> Option<String> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let small = img.grayscale().resize_exact(9, 8, FilterType::Triangle).to_luma8();
+    let mut bits: u64 = 0;
+    let mut idx = 0u32;
+    for y in 0..8 {
+        for x in 0..8 {
+            let left = small.get_pixel(x, y)[0];
+            let right = small.get_pixel(x + 1, y)[0];
+            if left > right {
+                bits |= 1u64 << idx;
+            }
+            idx += 1;
+        }
+    }
+    Some(format!("{:016x}", bits))
+}
+
+pub fn dhash_hamming_distance(a: &str, b: &str) -> Option<u32> {
+    if a.len() != 16 || b.len() != 16 {
+        return None;
+    }
+    let va = u64::from_str_radix(a, 16).ok()?;
+    let vb = u64::from_str_radix(b, 16).ok()?;
+    Some((va ^ vb).count_ones())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentDuplicateHit {
+    pub attachment_id: String,
+    pub original_filename: String,
+    pub match_kind: String, // "EXACT_SHA256" | "SIMILAR_IMAGE"
+    pub hamming_distance: u32,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicatePaymentCandidate {
+    pub tx_id: String,
+    pub customer_id: String,
+    pub customer_name: String,
+    pub tx_date: String,
+    pub amount_paise: i64,
+    pub payment_method: Option<String>,
+    pub reference_no: String,
+    pub match_reason: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicatePaymentCheckResult {
+    pub has_potential_duplicate: bool,
+    pub has_exact_utr_match: bool,
+    pub historical_fingerprint_match: bool,
+    pub candidates: Vec<DuplicatePaymentCandidate>,
+}
+
+pub fn check_attachment_duplicates(
+    conn: &Connection,
+    bytes: &[u8],
+) -> AppResult<Vec<AttachmentDuplicateHit>> {
+    let sha = sha256_bytes(bytes);
+    let mut hits = Vec::new();
+    let mut st = conn.prepare(
+        "SELECT id, original_filename, created_at FROM attachments WHERE sha256 = ?1 AND status = 'COMMITTED'",
+    )?;
+    for r in st
+        .query_map([&sha], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        .flatten()
+    {
+        hits.push(AttachmentDuplicateHit {
+            attachment_id: r.0,
+            original_filename: r.1,
+            match_kind: "EXACT_SHA256".into(),
+            hamming_distance: 0,
+            created_at: r.2,
+        });
+    }
+    if hits.is_empty() {
+        if let Some(dhash) = compute_image_dhash(bytes) {
+            let mut sim_st = conn.prepare(
+                "SELECT id, original_filename, dhash, created_at FROM attachments WHERE dhash != '' AND status = 'COMMITTED'",
+            )?;
+            for r in sim_st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .flatten()
+            {
+                if let Some(dist) = dhash_hamming_distance(&dhash, &r.2) {
+                    if dist <= 8 {
+                        hits.push(AttachmentDuplicateHit {
+                            attachment_id: r.0,
+                            original_filename: r.1,
+                            match_kind: "SIMILAR_IMAGE".into(),
+                            hamming_distance: dist,
+                            created_at: r.3,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(hits)
+}
+
+pub fn compute_payment_fingerprint(
+    customer_id: &str,
+    amount_paise: i64,
+    tx_date: &str,
+    reference_no: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(
+        format!(
+            "{}|{}|{}|{}",
+            customer_id.trim(),
+            amount_paise,
+            tx_date.trim(),
+            reference_no.trim().to_uppercase()
+        )
+        .as_bytes(),
+    );
+    hex::encode(hasher.finalize())
+}
+
+pub fn find_duplicate_payment_candidates(
+    conn: &Connection,
+    customer_id: &str,
+    amount_paise: i64,
+    tx_date: &str,
+    reference_no: &str,
+    attachment_id: Option<&str>,
+) -> AppResult<DuplicatePaymentCheckResult> {
+    let ref_trimmed = reference_no.trim();
+    let mut candidates = Vec::new();
+    let mut has_exact_utr_match = false;
+
+    if !ref_trimmed.is_empty() {
+        let mut st = conn.prepare(
+            "SELECT t.id, t.customer_id, c.name, t.tx_date, t.amount_paise, t.payment_method, t.reference_no
+             FROM transactions t
+             JOIN customers c ON c.id = t.customer_id
+             WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
+               AND LOWER(t.reference_no) = LOWER(?1)
+             LIMIT 5",
+        )?;
+        for r in st
+            .query_map([ref_trimmed], |r| {
+                Ok(DuplicatePaymentCandidate {
+                    tx_id: r.get(0)?,
+                    customer_id: r.get(1)?,
+                    customer_name: r.get(2)?,
+                    tx_date: r.get(3)?,
+                    amount_paise: r.get(4)?,
+                    payment_method: r.get(5)?,
+                    reference_no: r.get(6)?,
+                    match_reason: "Exact UTR / Reference No. match".into(),
+                })
+            })?
+            .flatten()
+        {
+            has_exact_utr_match = true;
+            candidates.push(r);
+        }
+    }
+
+    let mut st2 = conn.prepare(
+        "SELECT t.id, t.customer_id, c.name, t.tx_date, t.amount_paise, t.payment_method, t.reference_no
+         FROM transactions t
+         JOIN customers c ON c.id = t.customer_id
+         WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
+           AND t.customer_id = ?1 AND t.amount_paise = ?2 AND t.tx_date = ?3
+         LIMIT 5",
+    )?;
+    for r in st2
+        .query_map(params![customer_id, amount_paise, tx_date], |r| {
+            Ok(DuplicatePaymentCandidate {
+                tx_id: r.get(0)?,
+                customer_id: r.get(1)?,
+                customer_name: r.get(2)?,
+                tx_date: r.get(3)?,
+                amount_paise: r.get(4)?,
+                payment_method: r.get(5)?,
+                reference_no: r.get(6)?,
+                match_reason: "Same party, amount & date".into(),
+            })
+        })?
+        .flatten()
+    {
+        if !candidates.iter().any(|c| c.tx_id == r.tx_id) {
+            candidates.push(r);
+        }
+    }
+
+    if let Some(aid) = attachment_id.filter(|s| !s.trim().is_empty()) {
+        let mut st3 = conn.prepare(
+            "SELECT t.id, t.customer_id, c.name, t.tx_date, t.amount_paise, t.payment_method, t.reference_no
+             FROM transactions t
+             JOIN customers c ON c.id = t.customer_id
+             WHERE t.is_reversed = 0 AND t.receipt_attachment_id = ?1
+             LIMIT 5",
+        )?;
+        for r in st3
+            .query_map([aid], |r| {
+                Ok(DuplicatePaymentCandidate {
+                    tx_id: r.get(0)?,
+                    customer_id: r.get(1)?,
+                    customer_name: r.get(2)?,
+                    tx_date: r.get(3)?,
+                    amount_paise: r.get(4)?,
+                    payment_method: r.get(5)?,
+                    reference_no: r.get(6)?,
+                    match_reason: "Same attachment receipt".into(),
+                })
+            })?
+            .flatten()
+        {
+            if !candidates.iter().any(|c| c.tx_id == r.tx_id) {
+                candidates.push(r);
+            }
+        }
+    }
+
+    let fp = compute_payment_fingerprint(customer_id, amount_paise, tx_date, ref_trimmed);
+    let now_str = Utc::now().to_rfc3339();
+    let historical_fingerprint_match: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM historical_payment_fingerprints
+             WHERE fingerprint_hash = ?1 AND expires_at >= ?2",
+            params![fp, now_str],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+
+    Ok(DuplicatePaymentCheckResult {
+        has_potential_duplicate: !candidates.is_empty() || historical_fingerprint_match,
+        has_exact_utr_match,
+        historical_fingerprint_match,
+        candidates,
+    })
 }

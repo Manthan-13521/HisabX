@@ -12,7 +12,9 @@ pub const HISAB_MIGRATION_004_SQL: &str =
     include_str!("../migrations/004_hisab_payroll_advance_idempotency.sql");
 pub const HISAB_MIGRATION_005_SQL: &str =
     include_str!("../migrations/005_hisab_smart_data_management.sql");
-pub const SCHEMA_VERSION: i64 = 5;
+pub const HISAB_MIGRATION_006_SQL: &str =
+    include_str!("../migrations/006_hisab_unified_data_management.sql");
+pub const SCHEMA_VERSION: i64 = 6;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -293,6 +295,14 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![5, "005_hisab_smart_data_management", now_str],
+                )?;
+            }
+            if current_version < 6 {
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute_batch(HISAB_MIGRATION_006_SQL)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![6, "006_hisab_unified_data_lifecycle", now_str],
                 )?;
             }
             tx.commit()?;

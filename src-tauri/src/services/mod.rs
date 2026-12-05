@@ -15,6 +15,7 @@ pub mod pdf;
 pub mod product_catalog;
 pub mod report_exports;
 pub mod report_layout;
+pub mod retention_policy;
 
 use crate::error::{AppError, AppResult};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};

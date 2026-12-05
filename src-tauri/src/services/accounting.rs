@@ -251,6 +251,248 @@ pub fn post_journal_entry_in_tx(tx: &Connection, input: PostJournalInput) -> App
     Ok(entry_id)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct JournalConsolidationStats {
+    pub journals_removed: i64,
+    pub lines_removed: i64,
+    pub consolidated_journals_touched: i64,
+}
+
+/// Safely consolidates individual `journal_entries` & `journal_lines` linked to deleted
+/// operational records (`source_id IN (...)`) into daily `(entry_date, source_type, is_complete_cost)`
+/// consolidated journals, preserving separate gross debit and credit totals per account.
+pub fn consolidate_journals_for_sources_in_tx(
+    tx: &Connection,
+    source_ids: &[String],
+    now_str: &str,
+) -> AppResult<JournalConsolidationStats> {
+    use std::collections::{BTreeMap, HashSet};
+
+    if source_ids.is_empty() {
+        return Ok(JournalConsolidationStats::default());
+    }
+
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _cleanup_src_ids (id TEXT PRIMARY KEY);
+         DELETE FROM _cleanup_src_ids;",
+    )?;
+    {
+        let mut ins = tx.prepare("INSERT OR IGNORE INTO _cleanup_src_ids (id) VALUES (?1)")?;
+        for sid in source_ids {
+            ins.execute([sid])?;
+        }
+    }
+    let mut candidate_je_ids = HashSet::<String>::new();
+    {
+        let mut st = tx.prepare(
+            "SELECT id FROM journal_entries
+             WHERE consolidation_key IS NULL AND source_id IN (SELECT id FROM _cleanup_src_ids)",
+        )?;
+        for je_id in st.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+            candidate_je_ids.insert(je_id);
+        }
+    }
+    tx.execute_batch("DELETE FROM _cleanup_src_ids;")?;
+    if candidate_je_ids.is_empty() {
+        return Ok(JournalConsolidationStats::default());
+    }
+
+    // Load all reversal links once in O(R) instead of O(N^2) per-row queries
+    let mut parent_by_child = std::collections::HashMap::<String, String>::new();
+    let mut children_by_parent = std::collections::HashMap::<String, Vec<String>>::new();
+    {
+        let mut st = tx.prepare(
+            "SELECT id, reversal_of_entry_id FROM journal_entries WHERE reversal_of_entry_id IS NOT NULL",
+        )?;
+        for r in st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .flatten()
+        {
+            parent_by_child.insert(r.0.clone(), r.1.clone());
+            children_by_parent.entry(r.1).or_default().push(r.0);
+        }
+    }
+
+    for eid in &candidate_je_ids.clone() {
+        if let Some(children) = children_by_parent.get(eid) {
+            for ch in children {
+                candidate_je_ids.insert(ch.clone());
+            }
+        }
+    }
+
+    // Do not delete any journal whose reversal_of_entry_id points to a NON-candidate (or vice versa)
+    let mut safe_je_ids = Vec::new();
+    for eid in &candidate_je_ids {
+        if let Some(target) = parent_by_child.get(eid) {
+            if !candidate_je_ids.contains(target) {
+                continue;
+            }
+        }
+        if let Some(children) = children_by_parent.get(eid) {
+            if children.iter().any(|c| !candidate_je_ids.contains(c)) {
+                continue;
+            }
+        }
+        safe_je_ids.push(eid.clone());
+    }
+
+    if safe_je_ids.is_empty() {
+        return Ok(JournalConsolidationStats::default());
+    }
+
+    // Aggregate (entry_date, entry_date_epoch_ms, source_type, is_complete_cost) -> (account_id, is_debit) -> amount_paise
+    #[derive(Default)]
+    struct ConsGroup {
+        epoch_ms: i64,
+        // account_id -> (debit_sum, credit_sum)
+        acc_totals: BTreeMap<String, (i64, i64)>,
+        merged_count: i64,
+    }
+    let mut groups: BTreeMap<(String, String, i64), ConsGroup> = BTreeMap::new();
+    let mut lines_removed = 0i64;
+
+    let mut st_je = tx.prepare_cached(
+        "SELECT entry_date, entry_date_epoch_ms, source_type, is_complete_cost
+         FROM journal_entries WHERE id = ?1",
+    )?;
+    let mut l_st = tx.prepare_cached(
+        "SELECT account_id, debit_paise, credit_paise FROM journal_lines WHERE entry_id = ?1",
+    )?;
+    for eid in &safe_je_ids {
+        let (edate, eepoch, stype, comp): (String, i64, String, i64) =
+            st_je.query_row([eid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let g = groups.entry((edate, stype, comp)).or_insert_with(|| ConsGroup {
+            epoch_ms: eepoch,
+            acc_totals: BTreeMap::new(),
+            merged_count: 0,
+        });
+        g.merged_count += 1;
+
+        for r in l_st
+            .query_map([eid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            })?
+            .flatten()
+        {
+            lines_removed += 1;
+            let entry = g.acc_totals.entry(r.0).or_insert((0, 0));
+            entry.0 += r.1;
+            entry.1 += r.2;
+        }
+    }
+
+    let mut touched_journals = 0i64;
+    let mut next_entry_no: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(entry_no), 0) + 1 FROM journal_entries",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut st_find_cons = tx.prepare_cached(
+        "SELECT id FROM journal_entries WHERE consolidation_key = ?1 AND consolidation_key IS NOT NULL",
+    )?;
+    let mut st_ins_cons = tx.prepare_cached(
+        "INSERT INTO journal_entries (
+            id, entry_no, entry_date, entry_date_epoch_ms, source_type, source_id,
+            narration, is_reversed, reversal_of_entry_id, is_complete_cost,
+            idempotency_key, consolidation_key, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 0, NULL, ?7, ?8, ?8, ?9)",
+    )?;
+    let mut st_find_dr = tx.prepare_cached(
+        "SELECT id FROM journal_lines WHERE entry_id = ?1 AND account_id = ?2 AND debit_paise > 0 LIMIT 1",
+    )?;
+    let mut st_find_cr = tx.prepare_cached(
+        "SELECT id FROM journal_lines WHERE entry_id = ?1 AND account_id = ?2 AND credit_paise > 0 LIMIT 1",
+    )?;
+    let mut st_upd_dr = tx.prepare_cached("UPDATE journal_lines SET debit_paise = debit_paise + ?1 WHERE id = ?2")?;
+    let mut st_upd_cr = tx.prepare_cached("UPDATE journal_lines SET credit_paise = credit_paise + ?1 WHERE id = ?2")?;
+    let mut st_ins_line = tx.prepare_cached(
+        "INSERT INTO journal_lines (id, entry_id, account_id, party_id, debit_paise, credit_paise)
+         VALUES (?1, ?2, ?3, NULL, ?4, ?5)",
+    )?;
+
+    for ((edate, stype, comp), g) in groups {
+        let cons_key = format!("CONS:{}:{}:{}", edate, stype, comp);
+        let existing_id: Option<String> = st_find_cons.query_row([&cons_key], |r| r.get(0)).optional()?;
+
+        let cons_entry_id = if let Some(eid) = existing_id {
+            eid
+        } else {
+            let entry_no = next_entry_no;
+            next_entry_no += 1;
+            let new_id = Uuid::new_v4().to_string();
+            let cons_stype = if stype.starts_with("CONS_") {
+                stype.clone()
+            } else {
+                format!("CONS_{}", stype)
+            };
+            st_ins_cons.execute(params![
+                new_id,
+                entry_no,
+                edate,
+                g.epoch_ms,
+                cons_stype,
+                format!("Consolidated {} entries for {}", stype, edate),
+                comp,
+                cons_key,
+                now_str
+            ])?;
+            new_id
+        };
+        touched_journals += 1;
+
+        for (acc_id, (dr_add, cr_add)) in g.acc_totals {
+            if dr_add > 0 {
+                let existing_dr: Option<String> =
+                    st_find_dr.query_row(params![cons_entry_id, acc_id], |r| r.get(0)).optional()?;
+                if let Some(lid) = existing_dr {
+                    st_upd_dr.execute(params![dr_add, lid])?;
+                } else {
+                    st_ins_line.execute(params![Uuid::new_v4().to_string(), cons_entry_id, acc_id, dr_add, 0])?;
+                }
+            }
+            if cr_add > 0 {
+                let existing_cr: Option<String> =
+                    st_find_cr.query_row(params![cons_entry_id, acc_id], |r| r.get(0)).optional()?;
+                if let Some(lid) = existing_cr {
+                    st_upd_cr.execute(params![cr_add, lid])?;
+                } else {
+                    st_ins_line.execute(params![Uuid::new_v4().to_string(), cons_entry_id, acc_id, 0, cr_add])?;
+                }
+            }
+        }
+    }
+    tx.execute(
+        "UPDATE business_profile SET gl_next_entry_seq = ?1 WHERE id = 1",
+        params![next_entry_no],
+    )?;
+
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _cleanup_je_ids (id TEXT PRIMARY KEY);
+         DELETE FROM _cleanup_je_ids;",
+    )?;
+    {
+        let mut ins = tx.prepare("INSERT OR IGNORE INTO _cleanup_je_ids (id) VALUES (?1)")?;
+        for eid in &safe_je_ids {
+            ins.execute([eid])?;
+        }
+    }
+    tx.execute_batch(
+        "UPDATE journal_entries SET reversal_of_entry_id = NULL
+         WHERE reversal_of_entry_id IS NOT NULL
+           AND (reversal_of_entry_id IN (SELECT id FROM _cleanup_je_ids)
+                OR id IN (SELECT id FROM _cleanup_je_ids));
+         DELETE FROM journal_entries WHERE id IN (SELECT id FROM _cleanup_je_ids);
+         DELETE FROM _cleanup_je_ids;",
+    )?;
+
+    Ok(JournalConsolidationStats {
+        journals_removed: safe_je_ids.len() as i64,
+        lines_removed,
+        consolidated_journals_touched: touched_journals,
+    })
+}
+
 pub fn reverse_journal_by_source_in_tx(
     tx: &Connection,
     source_type: &str,
@@ -570,8 +812,28 @@ pub(super) fn get_expense_accrual(
         |r| r.get(0),
     )?;
 
+    let mut hist_pay_clauses = vec!["1=1".to_string()];
+    let mut hist_pay_binds: Vec<i64> = Vec::new();
+    if let Some(s) = sms {
+        hist_pay_binds.push(s);
+        hist_pay_clauses.push(format!("summary_date_epoch_ms >= ?{}", hist_pay_binds.len()));
+    }
+    if let Some(e) = ems {
+        hist_pay_binds.push(e);
+        hist_pay_clauses.push(format!("summary_date_epoch_ms < ?{}", hist_pay_binds.len()));
+    }
+    let hist_payroll_earned_paise: i64 = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(earned_wages_paise), 0)
+             FROM historical_payroll_daily_summaries WHERE {}",
+            hist_pay_clauses.join(" AND ")
+        ),
+        rusqlite::params_from_iter(hist_pay_binds.iter()),
+        |r| r.get(0),
+    )?;
+
     let payroll_expenses_paise =
-        (att_earned_paise + purged_summary_paise + monthly_or_extra_payroll + pay_adjustments)
+        (att_earned_paise + purged_summary_paise + monthly_or_extra_payroll + pay_adjustments + hist_payroll_earned_paise)
             .max(0);
 
     Ok(ExpenseAccrual {
@@ -819,10 +1081,30 @@ pub(super) fn get_cash_disbursements(
         |r| r.get(0),
     )?;
 
+    let mut hist_pay_clauses = vec!["1=1".to_string()];
+    let mut hist_pay_binds: Vec<i64> = Vec::new();
+    if let Some(s) = start_ms {
+        hist_pay_binds.push(s);
+        hist_pay_clauses.push(format!("summary_date_epoch_ms >= ?{}", hist_pay_binds.len()));
+    }
+    if let Some(e) = end_exclusive_ms {
+        hist_pay_binds.push(e);
+        hist_pay_clauses.push(format!("summary_date_epoch_ms < ?{}", hist_pay_binds.len()));
+    }
+    let (hist_pay_net, hist_adv_given): (i64, i64) = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(payments_net_paise), 0), COALESCE(SUM(advances_given_paise), 0)
+             FROM historical_payroll_daily_summaries WHERE {}",
+            hist_pay_clauses.join(" AND ")
+        ),
+        rusqlite::params_from_iter(hist_pay_binds.iter()),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
     Ok(CashDisbursements {
         expense_payments_paise,
-        payroll_payments_paise,
-        payroll_advances_paise,
+        payroll_payments_paise: payroll_payments_paise + hist_pay_net,
+        payroll_advances_paise: payroll_advances_paise + hist_adv_given,
     })
 }
 

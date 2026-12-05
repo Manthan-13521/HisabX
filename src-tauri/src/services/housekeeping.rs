@@ -2,6 +2,9 @@
 
 use crate::db::DbPaths;
 use crate::error::{AppError, AppResult};
+use crate::services::retention_policy::{
+    TECH_ERROR_LOG_RETENTION_DAYS, VACUUM_MIN_RECLAIMABLE_BYTES, VACUUM_MIN_RECLAIMABLE_PCT,
+};
 use crate::state::AppState;
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection};
@@ -141,6 +144,17 @@ pub fn run_automatic_housekeeping(
             [&now_str],
         )
         .unwrap_or(0) as i64;
+
+    let _ = conn.execute(
+        "DELETE FROM historical_payment_fingerprints WHERE expires_at < ?1",
+        [&now_str],
+    );
+
+    let tech_cutoff = (now - Duration::days(TECH_ERROR_LOG_RETENTION_DAYS)).to_rfc3339();
+    let _ = conn.execute(
+        "DELETE FROM audit_log WHERE log_category = 'TECHNICAL' AND created_at < ?1",
+        [&tech_cutoff],
+    );
 
     // Queue stale STAGING attachments older than 24h for deletion and delete DB rows
     let mut stale_paths: Vec<(String, String, Option<String>)> = Vec::new();
@@ -410,5 +424,122 @@ pub fn optimize_database(state: &AppState) -> AppResult<OptimizeDbResult> {
         reclaimed_bytes,
         free_disk_bytes_before,
         optimized_at: now_str,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaintenanceSchedulerReport {
+    pub ran_tasks: Vec<String>,
+    pub vacuum_recommended: bool,
+    pub reclaimable_bytes: u64,
+    pub reclaimable_pct: u64,
+    pub eligible_cleanup_recommendation: Option<String>,
+    pub ran_at: String,
+}
+
+/// Runs due periodic maintenance tasks (daily housekeeping, weekly SQLite optimize,
+/// monthly storage analysis, 6-monthly cleanup eligibility review, annual FY closing prompt)
+/// without overlapping or auto-deleting protected financial data.
+pub fn run_due_maintenance_tasks(
+    conn: &Connection,
+    paths: &DbPaths,
+) -> AppResult<MaintenanceSchedulerReport> {
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let mut ran_tasks = Vec::new();
+
+    let is_due = |task_key: &str| -> bool {
+        let next_due: Option<String> = conn
+            .query_row(
+                "SELECT next_due_at FROM maintenance_scheduler_state WHERE task_key = ?1",
+                [task_key],
+                |r| r.get(0),
+            )
+            .ok();
+        match next_due {
+            Some(d) => d <= now_str,
+            None => true,
+        }
+    };
+
+    let record_run = |task_key: &str, days_ahead: i64, summary: &str| {
+        let next = (now + Duration::days(days_ahead)).to_rfc3339();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO maintenance_scheduler_state (task_key, last_run_at, next_due_at, last_status, summary_json)
+             VALUES (?1, ?2, ?3, 'OK', ?4)",
+            params![task_key, now_str, next, summary],
+        );
+    };
+
+    if is_due("daily_housekeeping") {
+        let _ = run_automatic_housekeeping(conn, paths);
+        record_run("daily_housekeeping", 1, "{}");
+        ran_tasks.push("daily_housekeeping".into());
+    }
+
+    if is_due("weekly_sqlite_maintenance") {
+        let _ = conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
+        record_run("weekly_sqlite_maintenance", 7, "{}");
+        ran_tasks.push("weekly_sqlite_maintenance".into());
+    }
+
+    let page_count: u64 = conn
+        .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        .max(1) as u64;
+    let freelist_count: u64 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        .max(0) as u64;
+    let page_size: u64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(4096)
+        .max(0) as u64;
+    let reclaimable_bytes = freelist_count.saturating_mul(page_size);
+    let reclaimable_pct = (freelist_count.saturating_mul(100)) / page_count;
+    let vacuum_recommended = reclaimable_bytes >= VACUUM_MIN_RECLAIMABLE_BYTES
+        || (page_count > 256 && reclaimable_pct >= VACUUM_MIN_RECLAIMABLE_PCT);
+
+    if is_due("monthly_storage_review") {
+        record_run(
+            "monthly_storage_review",
+            30,
+            &format!("{{\"reclaimableBytes\":{},\"vacuumRecommended\":{}}}", reclaimable_bytes, vacuum_recommended),
+        );
+        ran_tasks.push("monthly_storage_review".into());
+    }
+
+    let mut eligible_rec = None;
+    if is_due("semiannual_cleanup_review") {
+        let old_tx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM transactions WHERE tx_date < date('now', '-365 days') AND category != 'OPENING'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if old_tx > 0 {
+            eligible_rec = Some(format!(
+                "{} historical transaction(s) older than 1 year are eligible for review in Settings → Data Management.",
+                old_tx
+            ));
+        }
+        record_run("semiannual_cleanup_review", 180, "{}");
+        ran_tasks.push("semiannual_cleanup_review".into());
+    }
+
+    if is_due("annual_period_review") {
+        record_run("annual_period_review", 365, "{}");
+        ran_tasks.push("annual_period_review".into());
+    }
+
+    Ok(MaintenanceSchedulerReport {
+        ran_tasks,
+        vacuum_recommended,
+        reclaimable_bytes,
+        reclaimable_pct,
+        eligible_cleanup_recommendation: eligible_rec,
+        ran_at: now_str,
     })
 }

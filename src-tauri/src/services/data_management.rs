@@ -4,15 +4,17 @@
 use crate::auth;
 use crate::db::DbPaths;
 use crate::error::{AppError, AppResult};
-use crate::services::accounting::get_trial_balance;
+use crate::services::accounting::{consolidate_journals_for_sources_in_tx, get_trial_balance};
 use crate::services::customers::compute_customer_financials;
 use crate::services::health::count_balance_mismatches;
 use crate::services::housekeeping::{
     dir_size_bytes, measure_temp_bytes, run_automatic_housekeeping,
 };
+use crate::services::labour::{compute_attendance_day_earned, compute_worker_ledger_totals};
+use crate::services::retention_policy::get_retention_policy_snapshot;
 use crate::services::{ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms, parse_date_key};
 use crate::state::AppState;
-use chrono::{Duration, Months, Utc};
+use chrono::{Duration, Utc};
 use chrono_tz::Asia::Kolkata;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -129,6 +131,23 @@ pub struct CustomerDataStatus {
     pub blockers: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerDataStatus {
+    pub labour_id: String,
+    pub worker_name: String,
+    pub wage_type: String,
+    pub outstanding_wages_paise: i64,
+    pub available_advance_paise: i64,
+    pub legal_hold: bool,
+    pub legal_hold_reason: String,
+    pub payment_count: i64,
+    pub advance_count: i64,
+    pub attendance_count: i64,
+    pub can_permanent_delete: bool,
+    pub blockers: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CleanupPreviewRequest {
@@ -197,21 +216,8 @@ pub struct CleanupExecuteResult {
 }
 
 fn gst_retention_cutoff_date(conn: &Connection) -> AppResult<Option<String>> {
-    let gst_reg: String = conn
-        .query_row(
-            "SELECT gst_registration_type FROM business_profile WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or_else(|_| "UNREGISTERED".to_string());
-    if gst_reg.eq_ignore_ascii_case("UNREGISTERED") {
-        return Ok(None);
-    }
-    let today_ist = Utc::now().with_timezone(&Kolkata).date_naive();
-    let cutoff = today_ist
-        .checked_sub_months(Months::new(72))
-        .unwrap_or(today_ist);
-    Ok(Some(cutoff.format("%Y-%m-%d").to_string()))
+    let snap = get_retention_policy_snapshot(conn)?;
+    Ok(snap.effective_statutory_cutoff_date)
 }
 
 fn protected_gst_tx_ids(conn: &Connection) -> AppResult<HashSet<String>> {
@@ -497,6 +503,85 @@ pub fn toggle_customer_legal_hold(
     Ok(())
 }
 
+pub fn toggle_worker_legal_hold(
+    conn: &mut Connection,
+    labour_id: &str,
+    legal_hold: bool,
+    reason: &str,
+) -> AppResult<()> {
+    let now = Utc::now().to_rfc3339();
+    let updated = conn.execute(
+        "UPDATE labour_staff SET legal_hold = ?1, legal_hold_reason = ?2, updated_at = ?3 WHERE id = ?4",
+        params![i64::from(legal_hold), reason.trim(), now, labour_id],
+    )?;
+    if updated == 0 {
+        return Err(AppError::NotFound("Worker not found".into()));
+    }
+    Ok(())
+}
+
+pub fn get_worker_data_status(conn: &Connection, labour_id: &str) -> AppResult<WorkerDataStatus> {
+    let (worker_name, wage_type, hold_int, hold_reason): (String, String, i64, String) = conn
+        .query_row(
+            "SELECT name, wage_type, legal_hold, legal_hold_reason FROM labour_staff WHERE id = ?1",
+            [labour_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("Worker not found".into()))?;
+    let legal_hold = hold_int != 0;
+    let ledger = compute_worker_ledger_totals(conn, labour_id)?;
+
+    let payment_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM labour_payments WHERE labour_id = ?1",
+        [labour_id],
+        |r| r.get(0),
+    )?;
+    let advance_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM labour_advance_entries WHERE staff_id = ?1",
+        [labour_id],
+        |r| r.get(0),
+    )?;
+    let attendance_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM labour_attendance WHERE labour_id = ?1",
+        [labour_id],
+        |r| r.get(0),
+    )?;
+
+    let mut blockers = Vec::new();
+    if legal_hold {
+        blockers.push(format!(
+            "Legal Hold is active{}",
+            if hold_reason.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", hold_reason)
+            }
+        ));
+    }
+    if ledger.outstanding_wages_paise > 0 {
+        blockers.push("Worker has unpaid outstanding wages; settle or use Reset Worker Ledger instead.".into());
+    }
+    if ledger.available_advance_paise > 0 {
+        blockers.push("Worker has an unadjusted advance balance; recover or use Reset Worker Ledger instead.".into());
+    }
+
+    Ok(WorkerDataStatus {
+        labour_id: labour_id.to_string(),
+        worker_name,
+        wage_type,
+        outstanding_wages_paise: ledger.outstanding_wages_paise,
+        available_advance_paise: ledger.available_advance_paise,
+        legal_hold,
+        legal_hold_reason: hold_reason,
+        payment_count,
+        advance_count,
+        attendance_count,
+        can_permanent_delete: blockers.is_empty(),
+        blockers,
+    })
+}
+
 pub fn get_customer_data_status(
     conn: &Connection,
     customer_id: &str,
@@ -566,6 +651,7 @@ pub fn get_customer_data_status(
 
 struct TxEvalResult {
     eligible_tx_ids: Vec<String>,
+    attachment_ids: HashSet<String>,
     protected_skipped: i64,
     items_count: i64,
     summary_amount_paise: i64,
@@ -600,7 +686,7 @@ fn evaluate_tx_scope(
     }
 
     let sql = format!(
-        "SELECT t.id, t.amount_paise, t.is_reversed, c.legal_hold
+        "SELECT t.id, t.amount_paise, t.is_reversed, c.legal_hold, t.receipt_attachment_id
          FROM transactions t
          JOIN customers c ON c.id = t.customer_id
          WHERE {}",
@@ -608,6 +694,7 @@ fn evaluate_tx_scope(
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut eligible_tx_ids = Vec::new();
+    let mut attachment_ids = HashSet::new();
     let mut protected_skipped = 0i64;
     let mut summary_amount_paise = 0i64;
 
@@ -618,34 +705,56 @@ fn evaluate_tx_scope(
                 r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
             ))
         })?
         .flatten()
     {
-        let (id, amt, is_rev, hold) = row;
+        let (id, amt, is_rev, hold, att_opt) = row;
         if (respect_customer_legal_hold && hold != 0) || protected_gst.contains(&id) {
             protected_skipped += 1;
             continue;
         }
         eligible_tx_ids.push(id);
+        if let Some(aid) = att_opt {
+            if !aid.is_empty() {
+                attachment_ids.insert(aid);
+            }
+        }
         if is_rev == 0 {
             summary_amount_paise = summary_amount_paise.saturating_add(amt);
         }
     }
 
-    let mut items_count = 0i64;
-    if !eligible_tx_ids.is_empty() {
+    let items_count: i64 = if eligible_tx_ids.is_empty() {
+        0
+    } else if protected_skipped == 0 {
+        conn.query_row(
+            &format!(
+                "SELECT COUNT(*)
+                 FROM transaction_items ti
+                 JOIN transactions t ON t.id = ti.transaction_id
+                 JOIN customers c ON c.id = t.customer_id
+                 WHERE {}",
+                clauses.join(" AND ")
+            ),
+            rusqlite::params_from_iter(binds.iter()),
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    } else {
         let mut item_stmt =
             conn.prepare("SELECT COUNT(*) FROM transaction_items WHERE transaction_id = ?1")?;
+        let mut cnt = 0i64;
         for tid in &eligible_tx_ids {
-            items_count += item_stmt
-                .query_row([tid], |r| r.get::<_, i64>(0))
-                .unwrap_or(0);
+            cnt += item_stmt.query_row([tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
         }
-    }
+        cnt
+    };
 
     Ok(TxEvalResult {
         eligible_tx_ids,
+        attachment_ids,
         protected_skipped,
         items_count,
         summary_amount_paise,
@@ -880,6 +989,7 @@ pub fn preview_cleanup(
             expenses_to_delete = exp_ids.len() as i64;
             protected_tx_skipped = eval.protected_skipped;
             summary_amount_paise = eval.summary_amount_paise.saturating_add(exp_amt);
+            attachment_ids.extend(eval.attachment_ids);
             tx_ids_for_att = eval.eligible_tx_ids;
             exp_ids_for_att = exp_ids;
             if transactions_to_delete == 0 && expenses_to_delete == 0 {
@@ -944,6 +1054,69 @@ pub fn preview_cleanup(
             scope_label = format!("Close Financial Period {} ({} to {})", lbl, start, end);
             report_impact_note = "Period will be locked against backdated edits, closing snapshots recorded, and eligible period transactions/expenses permanently summarized and deleted.".into();
         }
+        "RESET_WORKER_LEDGER" | "DELETE_WORKER_BEFORE_DATE" | "PERMANENT_DELETE_WORKER" => {
+            let wid = req
+                .customer_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::Validation("workerId (customerId) is required".into()))?;
+            let status = get_worker_data_status(conn, wid)?;
+            target_customer_name = Some(status.worker_name.clone());
+            let net_bal = status.outstanding_wages_paise - status.available_advance_paise;
+            before_balance_paise = net_bal;
+            after_balance_paise = net_bal;
+            if status.legal_hold {
+                blockers.push(format!(
+                    "Legal Hold is enabled for '{}'. Disable Legal Hold first.",
+                    status.worker_name
+                ));
+            }
+            if op == "PERMANENT_DELETE_WORKER" {
+                for b in &status.blockers {
+                    if !blockers.contains(b) {
+                        blockers.push(b.clone());
+                    }
+                }
+                parties_to_delete = 1;
+            }
+            let cutoff = if op == "DELETE_WORKER_BEFORE_DATE" {
+                let c = req
+                    .cutoff_date
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| AppError::Validation("cutoffDate is required".into()))?;
+                parse_date_key(c)?;
+                Some(c.to_string())
+            } else {
+                None
+            };
+            let pay_cnt: i64 = match cutoff.as_deref() {
+                Some(c) => conn.query_row(
+                    "SELECT COUNT(*) FROM labour_payments WHERE labour_id = ?1 AND payment_date < ?2",
+                    params![wid, c],
+                    |r| r.get(0),
+                )?,
+                None => status.payment_count,
+            };
+            let adv_cnt: i64 = match cutoff.as_deref() {
+                Some(c) => conn.query_row(
+                    "SELECT COUNT(*) FROM labour_advance_entries WHERE staff_id = ?1 AND entry_date < ?2",
+                    params![wid, c],
+                    |r| r.get(0),
+                )?,
+                None => status.advance_count,
+            };
+            transactions_to_delete = pay_cnt + adv_cnt;
+            protected_tx_skipped = 0;
+            scope_label = match op.as_str() {
+                "RESET_WORKER_LEDGER" => format!("Reset Worker Ledger — {}", status.worker_name),
+                "DELETE_WORKER_BEFORE_DATE" => format!("Delete Worker Records Before {} — {}", cutoff.as_deref().unwrap_or(""), status.worker_name),
+                _ => format!("Permanently Delete Worker — {}", status.worker_name),
+            };
+            report_impact_note = "Worker wage/advance balances are preserved via opening_net_balance_paise, historical payroll expenses & cash flow are preserved in historical_payroll_daily_summaries, and linked journals are consolidated.".into();
+        }
         other => {
             return Err(AppError::Validation(format!(
                 "Unsupported cleanup operation: {}",
@@ -953,17 +1126,19 @@ pub fn preview_cleanup(
     }
 
     // Estimate attachment unreferencing & bytes
-    for tid in &tx_ids_for_att {
-        if let Ok(Some(aid)) = conn
-            .query_row(
-                "SELECT receipt_attachment_id FROM transactions WHERE id = ?1",
-                [tid],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .map(|o| o.flatten())
-        {
-            attachment_ids.insert(aid);
+    if tx_ids_for_att.len() <= 2000 {
+        for tid in &tx_ids_for_att {
+            if let Ok(Some(aid)) = conn
+                .query_row(
+                    "SELECT receipt_attachment_id FROM transactions WHERE id = ?1",
+                    [tid],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map(|o| o.flatten())
+            {
+                attachment_ids.insert(aid);
+            }
         }
     }
     for eid in &exp_ids_for_att {
@@ -1078,6 +1253,21 @@ fn summarize_and_delete_transactions(
     let mut attachment_ids = Vec::new();
     let mut total_summary_amount = 0i64;
 
+    let mut st_tx = tx.prepare_cached(
+        "SELECT tx_date, category, transaction_type, doc_kind,
+                amount_paise, paid_amount_paise, outward_freight_paise,
+                cgst_paise, sgst_paise, igst_paise, subtotal_paise,
+                payment_method, receipt_attachment_id, is_reversed,
+                total_direct_cost_paise
+         FROM transactions WHERE id = ?1",
+    )?;
+    let mut st_items = tx.prepare_cached(
+        "SELECT
+            COALESCE(SUM(CASE WHEN direct_cost_paise IS NOT NULL THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN direct_cost_paise IS NULL THEN 1 ELSE 0 END), 0)
+         FROM transaction_items WHERE transaction_id = ?1",
+    )?;
+
     for tid in tx_ids {
         let row: Option<(
             String,
@@ -1095,14 +1285,8 @@ fn summarize_and_delete_transactions(
             Option<String>,
             i64,
             i64,
-        )> = tx
+        )> = st_tx
             .query_row(
-                "SELECT tx_date, category, transaction_type, doc_kind,
-                        amount_paise, paid_amount_paise, outward_freight_paise,
-                        cgst_paise, sgst_paise, igst_paise, subtotal_paise,
-                        payment_method, receipt_attachment_id, is_reversed,
-                        total_direct_cost_paise
-                 FROM transactions WHERE id = ?1",
                 [tid],
                 |r| {
                     Ok((
@@ -1153,6 +1337,7 @@ fn summarize_and_delete_transactions(
         }
         total_summary_amount = total_summary_amount.saturating_add(amt);
         let pm_key = pm.unwrap_or_default().trim().to_lowercase();
+        let fp_date = tx_date.clone();
         let b = buckets.entry((tx_date, pm_key)).or_default();
         match (cat.as_str(), ttype.as_str(), doc_kind.as_str()) {
             ("SALE", "sent", _) => {
@@ -1165,11 +1350,7 @@ fn summarize_and_delete_transactions(
                 b.cgst_paise += cgst;
                 b.sgst_paise += sgst;
                 b.igst_paise += igst;
-                let (costed, uncosted): (i64, i64) = tx.query_row(
-                    "SELECT
-                        COALESCE(SUM(CASE WHEN direct_cost_paise IS NOT NULL THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN direct_cost_paise IS NULL THEN 1 ELSE 0 END), 0)
-                     FROM transaction_items WHERE transaction_id = ?1",
+                let (costed, uncosted): (i64, i64) = st_items.query_row(
                     [tid],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
@@ -1183,9 +1364,35 @@ fn summarize_and_delete_transactions(
             }
             ("PAYMENT", "received", _) => {
                 b.payments_received_paise += amt;
+                if let Ok((cid, ref_no)) = tx.query_row(
+                    "SELECT customer_id, reference_no FROM transactions WHERE id = ?1",
+                    [tid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                ) {
+                    let fp = crate::storage::compute_payment_fingerprint(&cid, amt, &fp_date, &ref_no);
+                    let exp_at = (Utc::now() + Duration::days(730)).to_rfc3339();
+                    let _ = tx.execute(
+                        "INSERT INTO historical_payment_fingerprints (id, fingerprint_hash, tx_date, amount_paise, expires_at, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![Uuid::new_v4().to_string(), fp, fp_date, amt, exp_at, now_str],
+                    );
+                }
             }
             ("PAYMENT", "paid" | "sent", _) => {
                 b.payments_given_paise += amt;
+                if let Ok((cid, ref_no)) = tx.query_row(
+                    "SELECT customer_id, reference_no FROM transactions WHERE id = ?1",
+                    [tid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                ) {
+                    let fp = crate::storage::compute_payment_fingerprint(&cid, amt, &fp_date, &ref_no);
+                    let exp_at = (Utc::now() + Duration::days(730)).to_rfc3339();
+                    let _ = tx.execute(
+                        "INSERT INTO historical_payment_fingerprints (id, fingerprint_hash, tx_date, amount_paise, expires_at, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![Uuid::new_v4().to_string(), fp, fp_date, amt, exp_at, now_str],
+                    );
+                }
             }
             (_, _, "ADJ_RECEIVABLE") => {
                 b.adj_receivable_paise += amt;
@@ -1264,20 +1471,31 @@ fn summarize_and_delete_transactions(
         )?;
     }
 
-    // Clear reversal self-FKs and non-protected invoice links for rows being deleted
-    for tid in tx_ids {
-        tx.execute(
-            "UPDATE transactions SET reversal_of_tx_id = NULL WHERE reversal_of_tx_id = ?1 OR id = ?1",
-            [tid],
-        )?;
-        tx.execute(
-            "UPDATE invoices SET linked_sale_tx_id = NULL WHERE linked_sale_tx_id = ?1",
-            [tid],
-        )?;
+    // Consolidate linked accounting journals BEFORE deleting operational rows
+    let _jcons = consolidate_journals_for_sources_in_tx(tx, tx_ids, now_str)?;
+
+    // Clear reversal self-FKs and non-protected invoice links in O(N) via temp table
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _cleanup_tx_ids (id TEXT PRIMARY KEY);
+         DELETE FROM _cleanup_tx_ids;",
+    )?;
+    {
+        let mut ins = tx.prepare("INSERT OR IGNORE INTO _cleanup_tx_ids (id) VALUES (?1)")?;
+        for tid in tx_ids {
+            ins.execute([tid])?;
+        }
     }
-    for tid in tx_ids {
-        tx.execute("DELETE FROM transactions WHERE id = ?1", [tid])?;
-    }
+    tx.execute_batch(
+        "UPDATE transactions SET reversal_of_tx_id = NULL
+         WHERE reversal_of_tx_id IS NOT NULL
+           AND (reversal_of_tx_id IN (SELECT id FROM _cleanup_tx_ids)
+                OR id IN (SELECT id FROM _cleanup_tx_ids));
+         UPDATE invoices SET linked_sale_tx_id = NULL
+         WHERE linked_sale_tx_id IS NOT NULL
+           AND linked_sale_tx_id IN (SELECT id FROM _cleanup_tx_ids);
+         DELETE FROM transactions WHERE id IN (SELECT id FROM _cleanup_tx_ids);
+         DELETE FROM _cleanup_tx_ids;",
+    )?;
 
     Ok((total_summary_amount, attachment_ids))
 }
@@ -1337,6 +1555,9 @@ fn summarize_and_delete_expenses(
             params![sid, sdate, epoch, cat, tot, paid, cnt, now_str],
         )?;
     }
+
+    // Consolidate linked accounting journals BEFORE deleting operational expense rows
+    let _jcons = consolidate_journals_for_sources_in_tx(tx, exp_ids, now_str)?;
 
     for eid in exp_ids {
         tx.execute(
@@ -1762,6 +1983,215 @@ pub fn execute_cleanup(
                         parsed_req.notes.as_deref().unwrap_or("")
                     ],
                 )?;
+            }
+            "RESET_WORKER_LEDGER" | "DELETE_WORKER_BEFORE_DATE" | "PERMANENT_DELETE_WORKER" => {
+                let wid = parsed_req.customer_id.as_deref().unwrap();
+                let before_ledger = compute_worker_ledger_totals(&tx, wid)?;
+                before_bal = before_ledger.outstanding_wages_paise - before_ledger.available_advance_paise;
+
+                let cutoff = if op == "DELETE_WORKER_BEFORE_DATE" {
+                    parsed_req.cutoff_date.as_deref()
+                } else {
+                    None
+                };
+
+                let wage_type: String = tx.query_row(
+                    "SELECT wage_type FROM labour_staff WHERE id = ?1",
+                    [wid],
+                    |r| r.get(0),
+                )?;
+
+                let mut pay_ids = Vec::new();
+                let mut daily_buckets: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
+                {
+                    let sql = if cutoff.is_some() {
+                        "SELECT id, payment_date, base_earned_paise, overtime_paise, bonus_paise, deduction_paise, net_paid_paise, is_reversed
+                         FROM labour_payments WHERE labour_id = ?1 AND payment_date < ?2"
+                    } else {
+                        "SELECT id, payment_date, base_earned_paise, overtime_paise, bonus_paise, deduction_paise, net_paid_paise, is_reversed
+                         FROM labour_payments WHERE labour_id = ?1"
+                    };
+                    let mut st = tx.prepare(sql)?;
+                    let rows = if let Some(c) = cutoff {
+                        st.query_map(params![wid, c], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?, r.get::<_, i64>(7)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        st.query_map([wid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?, r.get::<_, i64>(7)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                    };
+                    for (pid, pdate, base, ot, bonus, ded, net_paid, is_rev) in rows {
+                        pay_ids.push(pid);
+                        if is_rev == 0 {
+                            let extra = if wage_type == "MONTHLY" { base } else { 0 } + ot + bonus - ded;
+                            let b = daily_buckets.entry(pdate).or_insert((0, 0, 0));
+                            b.0 += extra;
+                            b.1 += net_paid;
+                            sum_amt = sum_amt.saturating_add(net_paid);
+                        }
+                    }
+                }
+
+                let mut adv_ids = Vec::new();
+                {
+                    let sql = if cutoff.is_some() {
+                        "SELECT id, entry_date, amount_paise, is_reversed
+                         FROM labour_advance_entries WHERE staff_id = ?1 AND entry_date < ?2"
+                    } else {
+                        "SELECT id, entry_date, amount_paise, is_reversed
+                         FROM labour_advance_entries WHERE staff_id = ?1"
+                    };
+                    let mut st = tx.prepare(sql)?;
+                    let rows = if let Some(c) = cutoff {
+                        st.query_map(params![wid, c], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        st.query_map([wid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                    };
+                    for (aid, edate, amt, is_rev) in rows {
+                        adv_ids.push(aid);
+                        if is_rev == 0 {
+                            let b = daily_buckets.entry(edate).or_insert((0, 0, 0));
+                            b.2 += amt;
+                            sum_amt = sum_amt.saturating_add(amt);
+                        }
+                    }
+                }
+
+                {
+                    let att_sql = if cutoff.is_some() {
+                        "SELECT la.att_date, la.status, COALESCE(la.daily_rate_snapshot_paise, ls.salary_paise), la.overtime_paise
+                         FROM labour_attendance la JOIN labour_staff ls ON ls.id = la.labour_id
+                         WHERE la.labour_id = ?1 AND la.att_date < ?2"
+                    } else {
+                        "SELECT la.att_date, la.status, COALESCE(la.daily_rate_snapshot_paise, ls.salary_paise), la.overtime_paise
+                         FROM labour_attendance la JOIN labour_staff ls ON ls.id = la.labour_id
+                         WHERE la.labour_id = ?1"
+                    };
+                    let mut st = tx.prepare(att_sql)?;
+                    let rows = if let Some(c) = cutoff {
+                        st.query_map(params![wid, c], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        st.query_map([wid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                    };
+                    for (adate, status, rate, ot) in rows {
+                        let earned = compute_attendance_day_earned(&wage_type, &status, rate, ot);
+                        if earned != 0 {
+                            daily_buckets.entry(adate).or_insert((0, 0, 0)).0 += earned;
+                        }
+                    }
+                }
+                {
+                    if let Some(c) = cutoff {
+                        let ym = &c[..7];
+                        let mut st = tx.prepare(
+                            "SELECT year_month, earned_wages_paise, overtime_paise
+                             FROM labour_monthly_summaries
+                             WHERE labour_id = ?1 AND retention_purged_at IS NOT NULL AND year_month < ?2",
+                        )?;
+                        let rows = st
+                            .query_map(params![wid, ym], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        for (ym_row, ew, ot) in rows {
+                            let d = format!("{ym_row}-01");
+                            daily_buckets.entry(d).or_insert((0, 0, 0)).0 += ew + ot;
+                        }
+                    } else {
+                        let mut st = tx.prepare(
+                            "SELECT year_month, earned_wages_paise, overtime_paise
+                             FROM labour_monthly_summaries
+                             WHERE labour_id = ?1 AND retention_purged_at IS NOT NULL",
+                        )?;
+                        let rows = st
+                            .query_map([wid], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        for (ym_row, ew, ot) in rows {
+                            let d = format!("{ym_row}-01");
+                            daily_buckets.entry(d).or_insert((0, 0, 0)).0 += ew + ot;
+                        }
+                    }
+                }
+
+                for (sdate, (earned, pnet, adv)) in daily_buckets {
+                    let epoch = ist_start_of_day_epoch_ms(&sdate)?;
+                    tx.execute(
+                        "INSERT INTO historical_payroll_daily_summaries (
+                            id, summary_date, summary_date_epoch_ms,
+                            earned_wages_paise, payments_net_paise, advances_given_paise,
+                            created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                         ON CONFLICT(summary_date) DO UPDATE SET
+                            earned_wages_paise = earned_wages_paise + excluded.earned_wages_paise,
+                            payments_net_paise = payments_net_paise + excluded.payments_net_paise,
+                            advances_given_paise = advances_given_paise + excluded.advances_given_paise,
+                            updated_at = excluded.updated_at",
+                        params![Uuid::new_v4().to_string(), sdate, epoch, earned, pnet, adv, now_str],
+                    )?;
+                }
+
+                let mut all_source_ids = pay_ids.clone();
+                all_source_ids.extend(adv_ids.clone());
+                let _ = consolidate_journals_for_sources_in_tx(&tx, &all_source_ids, &now_str)?;
+
+                del_tx_count = (pay_ids.len() + adv_ids.len()) as i64;
+                for pid in &pay_ids {
+                    tx.execute("UPDATE labour_payments SET reversal_of_id = NULL WHERE reversal_of_id = ?1 OR id = ?1", [pid])?;
+                }
+                for pid in &pay_ids {
+                    tx.execute("DELETE FROM labour_payments WHERE id = ?1", [pid])?;
+                }
+                for aid in &adv_ids {
+                    tx.execute("UPDATE labour_advance_entries SET reversal_of_id = NULL WHERE reversal_of_id = ?1 OR id = ?1", [aid])?;
+                }
+                for aid in &adv_ids {
+                    tx.execute("DELETE FROM labour_advance_entries WHERE id = ?1", [aid])?;
+                }
+                if let Some(c) = cutoff {
+                    tx.execute("DELETE FROM labour_attendance WHERE labour_id = ?1 AND att_date < ?2", params![wid, c])?;
+                    tx.execute("DELETE FROM labour_monthly_summaries WHERE labour_id = ?1 AND year_month < ?2", params![wid, &c[..7]])?;
+                } else {
+                    tx.execute("DELETE FROM labour_attendance WHERE labour_id = ?1", [wid])?;
+                    tx.execute("DELETE FROM labour_monthly_summaries WHERE labour_id = ?1", [wid])?;
+                }
+
+                if op == "PERMANENT_DELETE_WORKER" {
+                    tx.execute("DELETE FROM labour_wage_history WHERE labour_id = ?1", [wid])?;
+                    tx.execute("DELETE FROM labour_staff WHERE id = ?1", [wid])?;
+                    del_party_count = 1;
+                    after_bal = 0;
+                } else {
+                    tx.execute("UPDATE labour_staff SET opening_net_balance_paise = 0 WHERE id = ?1", [wid])?;
+                    let rem_ledger = compute_worker_ledger_totals(&tx, wid)?;
+                    let rem_net = rem_ledger.outstanding_wages_paise - rem_ledger.available_advance_paise;
+                    let needed_opening = before_bal - rem_net;
+                    tx.execute(
+                        "UPDATE labour_staff SET opening_net_balance_paise = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![needed_opening, now_str, wid],
+                    )?;
+                    let final_ledger = compute_worker_ledger_totals(&tx, wid)?;
+                    after_bal = final_ledger.outstanding_wages_paise - final_ledger.available_advance_paise;
+                    if after_bal != before_bal {
+                        return Err(AppError::Internal("Worker carry-forward balance mismatch".into()));
+                    }
+                }
             }
             _ => unreachable!(),
         }

@@ -28,6 +28,7 @@ import {
 } from "../lib/ipc";
 import { useAuth } from "../lib/auth";
 import { Modal } from "../components/Modal";
+import { ManageWorkerRecordsModal } from "../components/ManageWorkerRecordsModal";
 import { ExportActionButtons } from "../components/ExportActionButtons";
 import {
   BulkAttendanceModal,
@@ -105,6 +106,7 @@ export function LabourPage() {
   const [advInitialWorkerId, setAdvInitialWorkerId] = useState<string | null>(null);
   const [rateWorker, setRateWorker] = useState<PayrollRegisterWorkerRow | null>(null);
   const [detailWorkerId, setDetailWorkerId] = useState<string | null>(null);
+  const [manageWorker, setManageWorker] = useState<{ id: string; name: string } | null>(null);
 
   useEffect(() => {
     if (searchParams.get("shortcut") === "new") {
@@ -630,6 +632,14 @@ export function LabourPage() {
                         </button>
                         <button
                           type="button"
+                          onClick={() => setManageWorker({ id: w.id, name: w.name })}
+                          className="px-1.5 py-0.5 rounded-lg border border-border text-[10px] text-muted hover:text-rose-500"
+                          title="Manage Worker Records & Ledger Reset"
+                        >
+                          Reset
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => archiveMut.mutate(w.id)}
                           className="p-1 rounded-lg text-muted hover:text-rose-500"
                           title="Archive Worker"
@@ -847,6 +857,16 @@ export function LabourPage() {
         onClose={() => setDetailWorkerId(null)}
         onSuccess={invalidateAll}
       />
+
+      {manageWorker && (
+        <ManageWorkerRecordsModal
+          open={Boolean(manageWorker)}
+          onClose={() => setManageWorker(null)}
+          labourId={manageWorker.id}
+          workerName={manageWorker.name}
+          onChanged={invalidateAll}
+        />
+      )}
     </div>
   );
 }

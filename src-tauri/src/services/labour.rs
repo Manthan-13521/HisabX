@@ -169,7 +169,7 @@ fn lookup_effective_wage_rate_in_tx(
 }
 
 #[derive(Debug, Clone, Default)]
-struct WorkerLedgerTotals {
+pub(crate) struct WorkerLedgerTotals {
     pub lifetime_earned_paise: i64,
     pub total_cash_paid_paise: i64,
     pub total_advances_given_paise: i64,
@@ -178,11 +178,11 @@ struct WorkerLedgerTotals {
     pub advance_applied_paise: i64,
 }
 
-fn compute_worker_ledger_totals(conn: &Connection, labour_id: &str) -> AppResult<WorkerLedgerTotals> {
-    let wage_type: String = conn.query_row(
-        "SELECT wage_type FROM labour_staff WHERE id = ?1",
+pub(crate) fn compute_worker_ledger_totals(conn: &Connection, labour_id: &str) -> AppResult<WorkerLedgerTotals> {
+    let (wage_type, opening_net_balance_paise): (String, i64) = conn.query_row(
+        "SELECT wage_type, opening_net_balance_paise FROM labour_staff WHERE id = ?1",
         [labour_id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
     let live_att_earned_paise: i64 = conn.query_row(
@@ -232,7 +232,7 @@ fn compute_worker_ledger_totals(conn: &Connection, labour_id: &str) -> AppResult
     let lifetime_earned_paise =
         (live_att_earned_paise + purged_summary_earned_paise + payment_extra_earned_paise).max(0);
     let total_outflow = total_cash_paid_paise + total_advances_given_paise;
-    let net_balance = lifetime_earned_paise - total_outflow;
+    let net_balance = opening_net_balance_paise + lifetime_earned_paise - total_outflow;
     let outstanding_wages_paise = net_balance.max(0);
     let available_advance_paise = (-net_balance).max(0);
     let total_adv_pool = total_advances_given_paise + total_excess_to_advance_paise;
@@ -1661,8 +1661,15 @@ pub fn get_payroll_register_with_ref(
             params![id, selected_month],
             |r| r.get(0),
         )?;
+        let worker_opening_net: i64 = conn
+            .query_row(
+                "SELECT opening_net_balance_paise FROM labour_staff WHERE id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         let previous_balance_net_paise =
-            (prev_att_earned + prev_sum_earned + prev_pay_extra) - (prev_cash_paid + prev_adv_given);
+            worker_opening_net + (prev_att_earned + prev_sum_earned + prev_pay_extra) - (prev_cash_paid + prev_adv_given);
 
         let month_earned_paise = (sel_att_earned + sel_pay_extra).max(0);
         summary.selected_month_earned_paise += month_earned_paise;

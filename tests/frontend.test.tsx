@@ -666,6 +666,18 @@ function installDefaultInvokeMocks() {
           closedPeriods: [],
           recentAudits: [],
         });
+      case "cmd_get_retention_policy":
+        return Promise.resolve({
+          entityType: "PROPRIETORSHIP",
+          gstRegistrationType: "REGULAR_ITC",
+          gstEarliestDeletableDate: "2019-04-01",
+          companiesActEarliestDeletableDate: null,
+          effectiveStatutoryCutoffDate: "2019-04-01",
+          localBackupLimitCombined: 3,
+          googleDriveBackupLimit: 2,
+          r2BackupLimit: 2,
+          payrollActiveMonths: 3,
+        });
       case "cmd_get_cloud_overview":
         return Promise.resolve({
           autoCloudEnabled: true,

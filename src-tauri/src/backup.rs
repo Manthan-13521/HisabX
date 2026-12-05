@@ -685,10 +685,85 @@ pub fn apply_pre_restore_retention(paths: &DbPaths) -> AppResult<usize> {
     Ok(removed)
 }
 
-/// Enforces rolling 3-backup and 3-pre-restore retention in Hisab's managed backups folder.
+/// Enforces the final combined local retention policy: latest 3 completed local backup
+/// generations (`hisab_backup_*` + `pre_restore_*` combined) in Hisab's managed backups folder.
+/// Never runs while a restore is pending/active.
 pub fn enforce_managed_retention(paths: &DbPaths) -> AppResult<(usize, usize)> {
-    let backups_removed = apply_backup_retention(paths)?;
-    let pre_restores_removed = apply_pre_restore_retention(paths)?;
+    if has_active_restore_work(paths)? {
+        return Ok((0, 0));
+    }
+    let Some(canonical_root) = validate_managed_backups_root(paths)? else {
+        return Ok((0, 0));
+    };
+
+    #[derive(Clone)]
+    struct CombinedEntry {
+        ts: DateTime<Utc>,
+        mod_time: SystemTime,
+        name: String,
+        path: PathBuf,
+        is_pre_restore: bool,
+    }
+
+    let mut combined = Vec::new();
+    for entry in fs::read_dir(&paths.backups_dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("hisab_backup_") {
+            if let Some((dt, _, vp)) = verify_backup_candidate_for_retention(&p) {
+                let mt = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                combined.push(CombinedEntry {
+                    ts: dt,
+                    mod_time: mt,
+                    name,
+                    path: vp,
+                    is_pre_restore: false,
+                });
+            }
+        } else if name.starts_with("pre_restore_") {
+            if regular_file(&p.join("hisab.db")).is_ok() {
+                let (dt, mt, nm) = parse_pre_restore_order_key(&name, &meta);
+                combined.push(CombinedEntry {
+                    ts: dt,
+                    mod_time: mt,
+                    name: nm,
+                    path: p,
+                    is_pre_restore: true,
+                });
+            }
+        }
+    }
+
+    combined.sort_by(|a, b| {
+        b.ts.cmp(&a.ts)
+            .then_with(|| b.mod_time.cmp(&a.mod_time))
+            .then_with(|| b.name.cmp(&a.name))
+    });
+
+    let mut backups_removed = 0usize;
+    let mut pre_restores_removed = 0usize;
+    for item in combined.into_iter().skip(RETENTION_KEEP_COUNT) {
+        let prefix = if item.is_pre_restore {
+            "pre_restore_"
+        } else {
+            "hisab_backup_"
+        };
+        if safe_remove_managed_dir(&canonical_root, &item.path, prefix) {
+            if item.is_pre_restore {
+                pre_restores_removed += 1;
+            } else {
+                backups_removed += 1;
+            }
+        }
+    }
     Ok((backups_removed, pre_restores_removed))
 }
 

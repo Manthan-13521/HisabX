@@ -1595,6 +1595,110 @@ async fn cmd_replace_backups_with_sanitized(
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
+#[tauri::command]
+fn cmd_get_retention_policy(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<services::retention_policy::RetentionPolicySnapshot, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            services::retention_policy::get_retention_policy_snapshot(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_worker_data_status(
+    token: String,
+    labour_id: String,
+    state: tauri::State<AppState>,
+) -> Result<services::data_management::WorkerDataStatus, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            services::data_management::get_worker_data_status(conn, &labour_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_toggle_worker_legal_hold(
+    token: String,
+    labour_id: String,
+    legal_hold: bool,
+    reason: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            services::data_management::toggle_worker_legal_hold(
+                conn,
+                &labour_id,
+                legal_hold,
+                reason.as_deref().unwrap_or(""),
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_check_attachment_duplicates(
+    token: String,
+    data_b64: String,
+    state: tauri::State<AppState>,
+) -> Result<Vec<storage::AttachmentDuplicateHit>, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64.trim())
+        .map_err(|e| error::AppError::Validation(format!("Invalid base64: {e}")).to_ipc_string())?;
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            storage::check_attachment_duplicates(conn, &bytes)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_check_duplicate_payment(
+    token: String,
+    customer_id: String,
+    amount_paise: i64,
+    tx_date: String,
+    reference_no: Option<String>,
+    attachment_id: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<storage::DuplicatePaymentCheckResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            storage::find_duplicate_payment_candidates(
+                conn,
+                &customer_id,
+                amount_paise,
+                &tx_date,
+                reference_no.as_deref().unwrap_or(""),
+                attachment_id.as_deref(),
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_run_maintenance_scheduler(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<services::housekeeping::MaintenanceSchedulerReport, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            services::housekeeping::run_due_maintenance_tasks(conn, &state.paths)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // APP ENTRY POINT
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1763,6 +1867,12 @@ pub fn run() {
             cmd_clean_unnecessary_files,
             cmd_optimize_database,
             cmd_replace_backups_with_sanitized,
+            cmd_get_retention_policy,
+            cmd_get_worker_data_status,
+            cmd_toggle_worker_legal_hold,
+            cmd_check_attachment_duplicates,
+            cmd_check_duplicate_payment,
+            cmd_run_maintenance_scheduler,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Hisab Desktop")

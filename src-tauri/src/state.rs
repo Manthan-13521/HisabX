@@ -421,6 +421,10 @@ impl AppState {
                 }
             }
         }
+        let _ = self.with_conn(|conn| {
+            let _ = crate::services::housekeeping::run_due_maintenance_tasks(conn, &self.paths)?;
+            Ok(())
+        });
     }
 
     pub fn with_conn<F, T>(&self, f: F) -> AppResult<T>

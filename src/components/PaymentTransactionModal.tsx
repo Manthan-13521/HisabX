@@ -9,6 +9,7 @@ import {
   parseIpcError,
   rupeesToPaise,
   todayIST,
+  type DuplicatePaymentCheckResult,
   type PaymentMethod,
 } from "../lib/ipc";
 import { useAuth } from "../lib/auth";
@@ -46,6 +47,8 @@ export function PaymentTransactionModal({
   const [notes, setNotes] = useState("");
   const [receiptId, setReceiptId] = useState<string | undefined>(undefined);
   const [receiptName, setReceiptName] = useState("");
+  const [dupAttNotice, setDupAttNotice] = useState<string | null>(null);
+  const [dupPayWarning, setDupPayWarning] = useState<DuplicatePaymentCheckResult | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -58,6 +61,8 @@ export function PaymentTransactionModal({
     setNotes("");
     setReceiptId(undefined);
     setReceiptName("");
+    setDupAttNotice(null);
+    setDupPayWarning(null);
   }, [open, fixedCustomer?.id, initialType]);
 
   const createMutation = useMutation({
@@ -89,6 +94,17 @@ export function PaymentTransactionModal({
   const handleUploadReceipt = async (file: File) => {
     try {
       const b64 = await fileToBase64(file);
+      const dupHits = await ipc.checkAttachmentDuplicates(b64).catch(() => []);
+      if (dupHits.length > 0) {
+        const hit = dupHits[0];
+        setDupAttNotice(
+          hit.matchKind === "EXACT_SHA256"
+            ? `Identical file already stored (${hit.originalFilename}); reusing single physical copy.`
+            : `Visually similar image detected (${hit.originalFilename}, distance ${hit.hammingDistance}). Verify this is not a duplicate payment screenshot.`,
+        );
+      } else {
+        setDupAttNotice(null);
+      }
       const att = await ipc.storeAttachmentBase64(file.name, b64);
       setReceiptId(att.id);
       setReceiptName(att.originalFilename);
@@ -98,11 +114,30 @@ export function PaymentTransactionModal({
     }
   };
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!(fixedCustomer?.id || customerId) || rupeesToPaise(amount) <= 0) {
+    const cid = fixedCustomer?.id || customerId;
+    const amtPaise = rupeesToPaise(amount);
+    if (!cid || amtPaise <= 0) {
       toast.error("Customer and positive amount required");
       return;
+    }
+    if (!dupPayWarning) {
+      try {
+        const dup = await ipc.checkDuplicatePayment({
+          customerId: cid,
+          amountPaise: amtPaise,
+          txDate: date,
+          referenceNo: referenceNo.trim() || undefined,
+          attachmentId: receiptId,
+        });
+        if (dup.hasPotentialDuplicate) {
+          setDupPayWarning(dup);
+          return;
+        }
+      } catch {
+        // Proceed if check fails gracefully in isolated mocks
+      }
     }
     createMutation.mutate();
   };
@@ -237,6 +272,35 @@ export function PaymentTransactionModal({
           />
         </label>
 
+        {dupAttNotice && (
+          <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-500 text-xs">
+            {dupAttNotice}
+          </div>
+        )}
+
+        {dupPayWarning && (
+          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs space-y-1.5">
+            <div className="font-semibold text-amber-500">
+              Possible Duplicate Payment Detected
+              {dupPayWarning.hasExactUtrMatch ? " (Exact UTR / Reference Match)" : ""}
+            </div>
+            {dupPayWarning.historicalFingerprintMatch && (
+              <div className="text-amber-500">
+                Matches a previously recorded &amp; cleaned-up payment fingerprint.
+              </div>
+            )}
+            {dupPayWarning.candidates.map((c) => (
+              <div key={c.txId} className="text-foreground">
+                • {c.txDate} — {c.customerName} — {c.matchReason}{" "}
+                {c.referenceNo ? `(Ref: ${c.referenceNo})` : ""}
+              </div>
+            ))}
+            <div className="text-muted">
+              Click &quot;Confirm Separate Payment&quot; below to save anyway, or Cancel to review.
+            </div>
+          </div>
+        )}
+
         <div className="flex justify-end gap-2 pt-2">
           <button
             type="button"
@@ -250,7 +314,11 @@ export function PaymentTransactionModal({
             disabled={createMutation.isPending}
             className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold disabled:opacity-50"
           >
-            {createMutation.isPending ? "Saving..." : "Save Payment"}
+            {createMutation.isPending
+              ? "Saving..."
+              : dupPayWarning
+              ? "Confirm Separate Payment"
+              : "Save Payment"}
           </button>
         </div>
       </form>

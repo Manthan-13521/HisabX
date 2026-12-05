@@ -35,6 +35,11 @@ export function DataManagementSection() {
     queryFn: () => ipc.getDataManagementOverview(),
   });
 
+  const { data: policy } = useQuery({
+    queryKey: ["retention-policy-snapshot"],
+    queryFn: () => ipc.getRetentionPolicy(),
+  });
+
   const [activeOp, setActiveOp] = useState<GlobalOp | null>(null);
   const [cutoffDate, setCutoffDate] = useState(todayIST());
   const [periodKey, setPeriodKey] = useState("FY2024-25");
@@ -283,6 +288,22 @@ export function DataManagementSection() {
               Replace Backups with Sanitized Backup
             </button>
           </div>
+
+          {policy && (
+            <div className="p-3 rounded-xl bg-background border border-border text-xs flex flex-wrap items-center justify-between gap-2">
+              <div className="text-muted">
+                <span className="font-semibold text-foreground">Statutory Policy:</span>{" "}
+                {policy.entityType} | GST: {policy.gstRegistrationType}{" "}
+                {policy.effectiveStatutoryCutoffDate
+                  ? `(Protected from ${policy.effectiveStatutoryCutoffDate} onward)`
+                  : "(No statutory date lock)"}
+              </div>
+              <div className="text-muted">
+                Backup Limits: {policy.localBackupLimitCombined} Local Combined ·{" "}
+                {policy.googleDriveBackupLimit} Drive · {policy.r2BackupLimit} R2
+              </div>
+            </div>
+          )}
 
           {/* Closed Periods & Audit History */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
