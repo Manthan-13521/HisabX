@@ -672,6 +672,8 @@ pub struct AddLabourAdvanceEntryInput {
     pub entry_date: Option<String>,
     pub payment_method: Option<String>,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

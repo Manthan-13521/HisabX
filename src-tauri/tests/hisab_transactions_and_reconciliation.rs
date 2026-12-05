@@ -362,6 +362,7 @@ fn expenses_payroll_and_analysis_distinguish_accrual_pnl_from_cash_flow() {
                     entry_date: Some("2026-02-03".into()),
                     payment_method: Some("cash".into()),
                     notes: Some("Midweek advance".into()),
+                    idempotency_key: None,
                 },
             )?;
             labour::pay_labour(

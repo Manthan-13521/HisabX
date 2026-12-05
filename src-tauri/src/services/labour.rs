@@ -370,6 +370,33 @@ pub fn reconcile_and_prune_attendance_retention(conn: &mut Connection) -> AppRes
     reconcile_and_prune_attendance_retention_at(conn, &cur_month)
 }
 
+/// Fast rollover guard for continuously running desktop sessions and Payroll views:
+/// only runs full retention summarization/pruning when `payroll_retention_cutoff` lags behind
+/// the active 3-month window or unpruned expired attendance rows exist.
+pub fn reconcile_retention_if_month_changed(conn: &mut Connection) -> AppResult<usize> {
+    let cur_month = ist_today_str()[..7].to_string();
+    let active_tabs = active_three_months_for(&cur_month)?;
+    let target_cutoff = &active_tabs[0].month;
+    let stored_cutoff: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_metadata WHERE key = 'payroll_retention_cutoff'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let has_expired: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM labour_attendance WHERE substr(att_date, 1, 7) < ?1",
+            [target_cutoff],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if stored_cutoff.as_deref() == Some(target_cutoff.as_str()) && !has_expired {
+        return Ok(0);
+    }
+    reconcile_and_prune_attendance_retention_at(conn, &cur_month)
+}
+
 /// Strictly retains daily `labour_attendance` only for the 3 active months
 /// (`reference_month - 2 ..= reference_month`). Older daily records are summarized into
 /// `labour_monthly_summaries`, verified against pre-purge earned wage totals, and pruned atomically.
@@ -436,6 +463,7 @@ pub fn reconcile_and_prune_attendance_retention_at(
         drop(st);
 
         let mut expected_month_total: i64 = 0;
+        let mut expected_day_rows: i64 = 0;
         for (lid, p, h, a, earned, ot) in &rows {
             // Check if a previously purged summary row already existed for this (lid, ym)
             let prev: Option<(i64, i64, i64, i64, i64, Option<String>)> = tx
@@ -454,6 +482,7 @@ pub fn reconcile_and_prune_attendance_retention_at(
             };
             let unmarked = (total_days - (fp + fh + fa)).max(0);
             expected_month_total += fearned + fot;
+            expected_day_rows += fp + fh + fa;
 
             tx.execute(
                 "INSERT INTO labour_monthly_summaries (
@@ -475,19 +504,20 @@ pub fn reconcile_and_prune_attendance_retention_at(
             )?;
         }
 
-        // Verify summarized financial total matches exact expected sum for all affected workers before delete
-        let actual_summary_total: i64 = tx.query_row(
-            "SELECT COALESCE(SUM(earned_wages_paise + overtime_paise), 0)
+        // Verify both summarized financial total AND recorded attendance day counts match pre-purge records before delete
+        let (actual_summary_total, actual_day_rows): (i64, i64) = tx.query_row(
+            "SELECT COALESCE(SUM(earned_wages_paise + overtime_paise), 0),
+                    COALESCE(SUM(present_days + half_days + absent_days), 0)
              FROM labour_monthly_summaries
              WHERE year_month = ?1
                AND labour_id IN (SELECT DISTINCT labour_id FROM labour_attendance WHERE att_date LIKE ?2)",
             params![ym, like],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if actual_summary_total != expected_month_total {
+        if actual_summary_total != expected_month_total || actual_day_rows != expected_day_rows {
             return Err(AppError::DatabaseCorrupted(format!(
-                "Attendance retention verification mismatch for {}: summary={} vs attendance={}",
-                ym, actual_summary_total, expected_month_total
+                "Attendance retention verification mismatch for {}: summary={}p/{}d vs attendance={}p/{}d",
+                ym, actual_summary_total, actual_day_rows, expected_month_total, expected_day_rows
             )));
         }
 
@@ -871,6 +901,42 @@ pub fn add_labour_advance_entry(
     conn: &mut Connection,
     input: AddLabourAdvanceEntryInput,
 ) -> AppResult<LabourAdvanceEntryRecord> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(ref idem) = input.idempotency_key {
+        let trimmed = idem.trim();
+        if !trimmed.is_empty() {
+            if let Some(existing) = tx
+                .query_row(
+                    "SELECT a.id, a.staff_id, ls.name, a.entry_date, a.year_month, a.amount_paise, a.payment_method,
+                            a.notes, a.is_reversed, a.reversed_at, a.reversal_reason, a.created_at
+                     FROM labour_advance_entries a
+                     JOIN labour_staff ls ON ls.id = a.staff_id
+                     WHERE a.idempotency_key = ?1",
+                    [trimmed],
+                    |r| {
+                        Ok(LabourAdvanceEntryRecord {
+                            id: r.get(0)?,
+                            staff_id: r.get(1)?,
+                            staff_name: r.get(2)?,
+                            entry_date: r.get(3)?,
+                            year_month: r.get(4)?,
+                            amount_paise: r.get(5)?,
+                            payment_method: r.get(6)?,
+                            notes: r.get(7)?,
+                            is_reversed: r.get::<_, i64>(8)? != 0,
+                            reversed_at: r.get(9)?,
+                            reversal_reason: r.get(10)?,
+                            created_at: r.get(11)?,
+                        })
+                    },
+                )
+                .optional()?
+            {
+                return Ok(existing);
+            }
+        }
+    }
+
     if input.amount_paise <= 0 {
         return Err(AppError::Validation("Advance amount must be positive".into()));
     }
@@ -878,7 +944,6 @@ pub fn add_labour_advance_entry(
     let (entry_date, entry_epoch) = parse_tx_date(input.entry_date.as_deref())?;
     let year_month = entry_date[..7].to_string();
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let staff_name: Option<String> = tx
         .query_row("SELECT name FROM labour_staff WHERE id = ?1", [&input.labour_id], |r| r.get(0))
         .optional()?;
@@ -891,10 +956,11 @@ pub fn add_labour_advance_entry(
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     let notes = input.notes.unwrap_or_default().trim().to_string();
+    let idem_bind = input.idempotency_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
     tx.execute(
-        "INSERT INTO labour_advance_entries (id, staff_id, entry_date, entry_date_epoch_ms, year_month, amount_paise, payment_method, notes, is_reversed, reversal_of_id, reversed_at, reversal_reason, created_at, updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,NULL,NULL,'',?9,?9)",
-        params![id, input.labour_id, entry_date, entry_epoch, year_month, input.amount_paise, pm, notes, now],
+        "INSERT INTO labour_advance_entries (id, staff_id, entry_date, entry_date_epoch_ms, year_month, amount_paise, payment_method, notes, is_reversed, reversal_of_id, reversed_at, reversal_reason, idempotency_key, created_at, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,NULL,NULL,'',?9,?10,?10)",
+        params![id, input.labour_id, entry_date, entry_epoch, year_month, input.amount_paise, pm, notes, idem_bind, now],
     )?;
 
     let after = compute_worker_ledger_totals(&tx, &input.labour_id)?;

@@ -178,6 +178,7 @@ fn all_pdf_and_xlsx_exports_succeed_with_expected_columns_and_totals() {
                     entry_date: Some("2026-04-04".into()),
                     payment_method: Some("cash".into()),
                     notes: None,
+                    idempotency_key: None,
                 },
             )?;
 

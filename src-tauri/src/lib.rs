@@ -606,6 +606,10 @@ fn cmd_get_payroll_register(
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
+            if let Err(err) = labour::reconcile_retention_if_month_changed(conn) {
+                let warn = format!("Attendance retention cleanup could not complete: {err}");
+                let _ = labour::set_retention_warning(conn, Some(&warn));
+            }
             labour::get_payroll_register(conn, month.as_deref(), search.as_deref())
         })
         .map_err(|e| e.to_ipc_string())
@@ -1476,6 +1480,7 @@ pub fn run() {
                 loop {
                     use tauri::Manager;
                     let st = app_handle.state::<AppState>();
+                    st.run_payroll_retention_if_due();
                     st.run_auto_backup_if_due();
                     std::thread::sleep(std::time::Duration::from_secs(3600));
                 }

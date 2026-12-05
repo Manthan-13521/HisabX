@@ -451,6 +451,43 @@ function installDefaultInvokeMocks() {
           payments: [],
           advances: [],
         });
+      case "cmd_pay_labour":
+        return Promise.resolve({
+          id: "lpay_1",
+          labourId: "lab_1",
+          staffName: "Ramesh Kumar",
+          month: "2026-12",
+          baseEarnedPaise: 0,
+          overtimePaise: 0,
+          bonusPaise: 0,
+          deductionPaise: 0,
+          advanceDeductedPaise: 0,
+          settledWagesPaise: 300000,
+          excessToAdvancePaise: 150000,
+          netPaidPaise: 450000,
+          paymentMethod: "cash",
+          paymentDate: "2026-12-05",
+          notes: "",
+          isReversed: false,
+          reversedAt: null,
+          reversalReason: "",
+          createdAt: "2026-12-05T10:00:00Z",
+        });
+      case "cmd_add_labour_advance_entry":
+        return Promise.resolve({
+          id: "ladv_1",
+          staffId: "lab_1",
+          staffName: "Ramesh Kumar",
+          entryDate: "2026-12-05",
+          yearMonth: "2026-12",
+          amountPaise: 100000,
+          paymentMethod: "cash",
+          notes: "",
+          isReversed: false,
+          reversedAt: null,
+          reversalReason: "",
+          createdAt: "2026-12-05T10:00:00Z",
+        });
       case "cmd_get_labour_list":
         return Promise.resolve({
           staff: [
@@ -895,13 +932,35 @@ describe("Hisab primary pages render & core interactions", () => {
     expect(await screen.findByRole("button", { name: /Mark All Present/i })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
 
-    // Open Pay Wages modal and verify overpayment excess preview
+    // Open Pay Wages modal and verify overpayment excess preview + double-click idempotency guard
     fireEvent.click(screen.getByRole("button", { name: /^Pay Wages$/i }));
     const amtInput = await screen.findByLabelText(/Cash \/ Payout Amount/i);
     fireEvent.change(amtInput, { target: { value: "4500" } });
     expect(
       await screen.findByText(/Excess Converted to Worker Advance/i)
     ).toBeInTheDocument();
+
+    const payCallsBefore = invokeMock.mock.calls.filter(([c]) => c === "cmd_pay_labour").length;
+    const paySubmit = screen.getByRole("button", { name: /Confirm Wage Payment/i });
+    fireEvent.click(paySubmit);
+    fireEvent.click(paySubmit);
+    await waitFor(() => {
+      const payCallsAfter = invokeMock.mock.calls.filter(([c]) => c === "cmd_pay_labour").length;
+      expect(payCallsAfter - payCallsBefore).toBe(1);
+    });
+
+    // Open Give Advance modal and verify synchronous double-click guard sends only 1 advance call
+    fireEvent.click(screen.getByRole("button", { name: /^Give Advance$/i }));
+    const advAmtInput = await screen.findByLabelText(/Advance Amount/i);
+    fireEvent.change(advAmtInput, { target: { value: "1000" } });
+    const advCallsBefore = invokeMock.mock.calls.filter(([c]) => c === "cmd_add_labour_advance_entry").length;
+    const advSubmit = screen.getByRole("button", { name: /Record Advance/i });
+    fireEvent.click(advSubmit);
+    fireEvent.click(advSubmit);
+    await waitFor(() => {
+      const advCallsAfter = invokeMock.mock.calls.filter(([c]) => c === "cmd_add_labour_advance_entry").length;
+      expect(advCallsAfter - advCallsBefore).toBe(1);
+    });
   });
 
   it("renders Invoices page with GST / Non-GST invoice history", async () => {

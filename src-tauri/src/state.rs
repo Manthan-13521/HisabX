@@ -401,6 +401,24 @@ impl AppState {
         }
     }
 
+    /// Safely finalizes & prunes attendance older than 3 calendar months if a calendar month rollover
+    /// occurred while Hisab remained continuously open.
+    pub fn run_payroll_retention_if_due(&self) {
+        if !self.db_integrity_ok.lock().map(|g| *g).unwrap_or(false) {
+            return;
+        }
+        let res = self.with_conn(crate::services::labour::reconcile_retention_if_month_changed);
+        if let Err(err) = res {
+            let warn = format!("Attendance retention cleanup could not complete: {err}");
+            let _ = self.with_conn(|conn| crate::services::labour::set_retention_warning(conn, Some(&warn)));
+            if let Ok(mut warns) = self.startup_warnings.lock() {
+                if !warns.iter().any(|w| w == &warn) {
+                    warns.push(warn);
+                }
+            }
+        }
+    }
+
     pub fn with_conn<F, T>(&self, f: F) -> AppResult<T>
     where
         F: FnOnce(&mut Connection) -> AppResult<T>,

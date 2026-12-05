@@ -678,9 +678,10 @@ export function LabourPage() {
         {/* Footer info about 3-month retention */}
         <div className="px-4 py-2.5 border-t border-border-subtle bg-background/40 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
           <span>
-            Retaining daily attendance for the latest 3 calendar months (from{" "}
-            {summary?.retentionCutoffMonth ?? selectedMonth}). Older months are automatically
-            summarized while preserving unpaid wages &amp; advances.
+            3-month detailed attendance retention active (from{" "}
+            {summary?.retentionCutoffMonth ?? selectedMonth}). Older daily attendance is verified,
+            summarized permanently &amp; purged while preserving unpaid wages, advances &amp; payouts
+            — export Excel/PDF if multi-year daily muster copies are required.
           </span>
           <span>
             Month Earned Total:{" "}

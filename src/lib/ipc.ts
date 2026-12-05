@@ -1189,6 +1189,7 @@ export const ipc = {
     entryDate?: string;
     paymentMethod?: PaymentMethod;
     notes?: string;
+    idempotencyKey?: string;
   }) => authedInvoke<LabourAdvanceEntryRecord>("cmd_add_labour_advance_entry", { input }),
   listLabourAdvanceEntries: (labourId?: string) =>
     authedInvoke<LabourAdvanceEntryRecord[]>("cmd_list_labour_advance_entries", { labourId }),

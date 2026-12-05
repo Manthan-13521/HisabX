@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { CheckCheck, Loader2, RotateCcw, Search } from "lucide-react";
 import toast from "react-hot-toast";
@@ -293,13 +293,20 @@ export function PayWagesModal({
   const [bonus, setBonus] = useState("");
   const [deduction, setDeduction] = useState("");
 
+  const wasOpenRef = useRef(false);
+  const idemKeyRef = useRef(generateIdempotencyKey());
+  const inFlightRef = useRef(false);
+
   const selectedWorker = useMemo(
     () => workers.find((w) => w.id === workerId) ?? null,
     [workers, workerId]
   );
 
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
+      wasOpenRef.current = true;
+      idemKeyRef.current = generateIdempotencyKey();
+      inFlightRef.current = false;
       const targetId = initialWorkerId || workers[0]?.id || "";
       setWorkerId(targetId);
       const w = workers.find((x) => x.id === targetId);
@@ -315,6 +322,9 @@ export function PayWagesModal({
       setOvertime("");
       setBonus("");
       setDeduction("");
+    } else if (!open) {
+      wasOpenRef.current = false;
+      inFlightRef.current = false;
     }
   }, [open, initialWorkerId, defaultMonth, workers]);
 
@@ -343,9 +353,10 @@ export function PayWagesModal({
         paymentMethod: method,
         paymentDate: payDate,
         notes: notes.trim() || undefined,
-        idempotencyKey: generateIdempotencyKey(),
+        idempotencyKey: idemKeyRef.current,
       }),
     onSuccess: (res) => {
+      inFlightRef.current = false;
       if (res.excessToAdvancePaise > 0) {
         toast.success(
           `Paid ${formatRupees(res.netPaidPaise)}: settled ${formatRupees(res.settledWagesPaise)} due & ${formatRupees(res.excessToAdvancePaise)} added as advance`
@@ -356,7 +367,10 @@ export function PayWagesModal({
       onSuccess();
       onClose();
     },
-    onError: (err) => toast.error(parseIpcError(err)),
+    onError: (err) => {
+      inFlightRef.current = false;
+      toast.error(parseIpcError(err));
+    },
   });
 
   return (
@@ -364,6 +378,7 @@ export function PayWagesModal({
       <form
         onSubmit={(e: FormEvent) => {
           e.preventDefault();
+          if (inFlightRef.current || payMut.isPending) return;
           if (!workerId) {
             toast.error("Select a worker");
             return;
@@ -372,6 +387,7 @@ export function PayWagesModal({
             toast.error("Enter a positive payment amount");
             return;
           }
+          inFlightRef.current = true;
           payMut.mutate();
         }}
         className="space-y-4"
@@ -618,12 +634,22 @@ export function GiveAdvanceModal({
   const [entryDate, setEntryDate] = useState(todayIST());
   const [notes, setNotes] = useState("");
 
+  const wasOpenRef = useRef(false);
+  const idemKeyRef = useRef(generateIdempotencyKey());
+  const inFlightRef = useRef(false);
+
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
+      wasOpenRef.current = true;
+      idemKeyRef.current = generateIdempotencyKey();
+      inFlightRef.current = false;
       setWorkerId(initialWorkerId || workers[0]?.id || "");
       setAmt("");
       setEntryDate(todayIST());
       setNotes("");
+    } else if (!open) {
+      wasOpenRef.current = false;
+      inFlightRef.current = false;
     }
   }, [open, initialWorkerId, workers]);
 
@@ -643,13 +669,18 @@ export function GiveAdvanceModal({
         entryDate,
         paymentMethod: method,
         notes: notes.trim() || undefined,
+        idempotencyKey: idemKeyRef.current,
       }),
     onSuccess: () => {
+      inFlightRef.current = false;
       toast.success("Advance recorded");
       onSuccess();
       onClose();
     },
-    onError: (err) => toast.error(parseIpcError(err)),
+    onError: (err) => {
+      inFlightRef.current = false;
+      toast.error(parseIpcError(err));
+    },
   });
 
   return (
@@ -657,6 +688,7 @@ export function GiveAdvanceModal({
       <form
         onSubmit={(e: FormEvent) => {
           e.preventDefault();
+          if (inFlightRef.current || advMut.isPending) return;
           if (!workerId) {
             toast.error("Select a worker");
             return;
@@ -665,6 +697,7 @@ export function GiveAdvanceModal({
             toast.error("Enter a positive advance amount");
             return;
           }
+          inFlightRef.current = true;
           advMut.mutate();
         }}
         className="space-y-4"

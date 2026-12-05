@@ -477,7 +477,8 @@ pub(super) fn get_expense_accrual(
     let att_earned_paise: i64 = conn.query_row(
         &format!(
             "SELECT COALESCE(SUM(
-                CASE WHEN la.status = 'present' THEN COALESCE(la.daily_rate_snapshot_paise, ls.salary_paise)
+                CASE WHEN ls.wage_type = 'MONTHLY' THEN 0
+                     WHEN la.status = 'present' THEN COALESCE(la.daily_rate_snapshot_paise, ls.salary_paise)
                      WHEN la.status = 'half_day' THEN (COALESCE(la.daily_rate_snapshot_paise, ls.salary_paise) + 1) / 2
                      ELSE 0 END + la.overtime_paise
              ), 0)

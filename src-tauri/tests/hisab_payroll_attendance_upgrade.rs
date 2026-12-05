@@ -272,6 +272,7 @@ fn excess_wage_payment_advance_auto_adjustment_and_reversals_gl_parity() {
                     entry_date: Some("2026-12-10".into()),
                     payment_method: Some("upi".into()),
                     notes: Some("Festival advance".into()),
+                    idempotency_key: None,
                 },
             )?;
             let r4 = labour::get_payroll_register_with_ref(conn, Some("2026-12"), None, Some("2026-12-10"))?;
@@ -386,6 +387,7 @@ fn three_month_retention_rollover_preserves_unpaid_balances_and_pnl_and_backup_r
                     entry_date: Some("2026-09-20".into()),
                     payment_method: Some("cash".into()),
                     notes: Some("Unused advance spanning retention".into()),
+                    idempotency_key: None,
                 },
             )?;
 
@@ -584,6 +586,412 @@ fn retention_failure_or_mismatch_never_deletes_daily_attendance_and_surfaces_war
             labour::set_retention_warning(conn, Some(&err.to_string()))?;
             let reg = labour::get_payroll_register_with_ref(conn, Some("2026-12"), None, Some("2026-12-05"))?;
             assert!(reg.summary.retention_warning.is_some());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn continuous_open_month_rollover_retention_executes_without_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+
+    // Seed expired attendance older than current IST month-2 while AppState stays continuously open
+    state
+        .with_conn(|conn| {
+            let w = mk_worker(conn, "Continuous Worker", "Fitter", 50_000);
+            // Insert 2024-01 present + absent rows (guaranteed older than any active 3-month window)
+            labour::mark_attendance_with_ref(
+                conn,
+                MarkAttendanceInput {
+                    date: "2024-01-10".into(),
+                    records: vec![AttendanceItemInput { labour_id: w.clone(), status: "present".into(), overtime_paise: 0 }],
+                },
+                "2024-02",
+            )?;
+            labour::mark_attendance_with_ref(
+                conn,
+                MarkAttendanceInput {
+                    date: "2024-01-11".into(),
+                    records: vec![AttendanceItemInput { labour_id: w.clone(), status: "absent".into(), overtime_paise: 0 }],
+                },
+                "2024-02",
+            )?;
+            // Simulate continuous open app across rollover: stale cutoff metadata stored from 2024-01
+            conn.execute(
+                "INSERT INTO app_metadata (key, value) VALUES ('payroll_retention_cutoff', '2024-01')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Without recreating AppState, run the continuous background rollover check!
+    state.run_payroll_retention_if_due();
+
+    state
+        .with_conn(|conn| {
+            let remaining_2024: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM labour_attendance WHERE att_date LIKE '2024-01-%'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(remaining_2024, 0, "Expired rows must be pruned without app restart");
+
+            // Verify BOTH present AND absent day counts + earned wages preserved in summary
+            let (p, h, a, earned, purged): (i64, i64, i64, i64, Option<String>) = conn.query_row(
+                "SELECT present_days, half_days, absent_days, earned_wages_paise, retention_purged_at
+                 FROM labour_monthly_summaries WHERE year_month = '2024-01'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            assert_eq!((p, h, a, earned), (1, 0, 1, 50_000));
+            assert!(purged.is_some());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn duplicate_click_idempotency_protects_wage_payments_and_advances() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+
+    state
+        .with_conn(|conn| {
+            let w = mk_worker(conn, "Duplicate Guard Worker", "CNC", 60_000);
+            labour::mark_attendance_with_ref(
+                conn,
+                MarkAttendanceInput {
+                    date: "2026-12-01".into(),
+                    records: vec![AttendanceItemInput { labour_id: w.clone(), status: "present".into(), overtime_paise: 0 }],
+                },
+                "2026-12",
+            )?;
+
+            // Duplicate Pay Wages clicks sharing one idempotency_key
+            let p1 = labour::pay_labour(
+                conn,
+                PayLabourInput {
+                    labour_id: w.clone(),
+                    month: Some("2026-12".into()),
+                    amount_paise: 40_000,
+                    overtime_paise: 0,
+                    bonus_paise: 0,
+                    deduction_paise: 0,
+                    advance_deducted_paise: 0,
+                    payment_method: Some("cash".into()),
+                    payment_date: Some("2026-12-02".into()),
+                    notes: Some("Part pay".into()),
+                    idempotency_key: Some("dup-pay-key-1".into()),
+                },
+            )?;
+            let p2 = labour::pay_labour(
+                conn,
+                PayLabourInput {
+                    labour_id: w.clone(),
+                    month: Some("2026-12".into()),
+                    amount_paise: 40_000,
+                    overtime_paise: 0,
+                    bonus_paise: 0,
+                    deduction_paise: 0,
+                    advance_deducted_paise: 0,
+                    payment_method: Some("cash".into()),
+                    payment_date: Some("2026-12-02".into()),
+                    notes: Some("Part pay".into()),
+                    idempotency_key: Some("dup-pay-key-1".into()),
+                },
+            )?;
+            assert_eq!(p1.id, p2.id);
+
+            // Duplicate Give Advance clicks sharing one idempotency_key
+            let a1 = labour::add_labour_advance_entry(
+                conn,
+                AddLabourAdvanceEntryInput {
+                    labour_id: w.clone(),
+                    amount_paise: 50_000,
+                    entry_date: Some("2026-12-03".into()),
+                    payment_method: Some("upi".into()),
+                    notes: Some("Dup advance test".into()),
+                    idempotency_key: Some("dup-adv-key-1".into()),
+                },
+            )?;
+            let a2 = labour::add_labour_advance_entry(
+                conn,
+                AddLabourAdvanceEntryInput {
+                    labour_id: w.clone(),
+                    amount_paise: 50_000,
+                    entry_date: Some("2026-12-03".into()),
+                    payment_method: Some("upi".into()),
+                    notes: Some("Dup advance test".into()),
+                    idempotency_key: Some("dup-adv-key-1".into()),
+                },
+            )?;
+            assert_eq!(a1.id, a2.id);
+
+            let pay_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM labour_payments", [], |r| r.get(0))?;
+            let adv_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM labour_advance_entries", [], |r| r.get(0))?;
+            assert_eq!(pay_cnt, 1);
+            assert_eq!(adv_cnt, 1);
+
+            // Net balance: earned 60_000 - paid 40_000 - adv 50_000 = -30_000 => 30_000p advance, 0 due
+            let reg = labour::get_payroll_register_with_ref(conn, Some("2026-12"), None, Some("2026-12-05"))?;
+            assert_eq!(reg.workers[0].outstanding_wages_paise, 0);
+            assert_eq!(reg.workers[0].available_advance_paise, 30_000);
+            assert!(accounting::get_trial_balance(conn, None)?.is_balanced);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn attendance_corrections_after_wages_paid_update_due_advances_pnl_and_gl() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+
+    state
+        .with_conn(|conn| {
+            let w = mk_worker(conn, "Post-Pay Correction", "Operator", 50_000); // Rs 500/day
+            // 1. Mark 2 days present (Rs 1,000 earned) and pay exact Rs 1,000
+            for d in ["2026-12-01", "2026-12-02"] {
+                labour::mark_attendance_with_ref(
+                    conn,
+                    MarkAttendanceInput {
+                        date: d.into(),
+                        records: vec![AttendanceItemInput { labour_id: w.clone(), status: "present".into(), overtime_paise: 0 }],
+                    },
+                    "2026-12",
+                )?;
+            }
+            labour::pay_labour(
+                conn,
+                PayLabourInput {
+                    labour_id: w.clone(),
+                    month: Some("2026-12".into()),
+                    amount_paise: 100_000,
+                    overtime_paise: 0,
+                    bonus_paise: 0,
+                    deduction_paise: 0,
+                    advance_deducted_paise: 0,
+                    payment_method: Some("cash".into()),
+                    payment_date: Some("2026-12-02".into()),
+                    notes: None,
+                    idempotency_key: Some("post-pay-1".into()),
+                },
+            )?;
+
+            // 2. Correct Dec 2 from present -> absent AFTER wages were already paid!
+            // Earned drops Rs 1,000 -> Rs 500; Paid stays Rs 1,000 => excess Rs 500 becomes Worker Advance!
+            labour::mark_attendance_with_ref(
+                conn,
+                MarkAttendanceInput {
+                    date: "2026-12-02".into(),
+                    records: vec![AttendanceItemInput { labour_id: w.clone(), status: "absent".into(), overtime_paise: 0 }],
+                },
+                "2026-12",
+            )?;
+            let r_abs = labour::get_payroll_register_with_ref(conn, Some("2026-12"), None, Some("2026-12-05"))?;
+            assert_eq!(r_abs.workers[0].month_earned_paise, 50_000);
+            assert_eq!(r_abs.workers[0].outstanding_wages_paise, 0);
+            assert_eq!(r_abs.workers[0].available_advance_paise, 50_000);
+
+            let ana_abs = analytics::get_analysis(conn, &DateRangeFilter::default())?;
+            assert_eq!(ana_abs.profit_and_loss.payroll_expenses_paise, 50_000);
+            assert_eq!(ana_abs.cash_flow.payroll_payments_paise, 100_000);
+            let tb_abs = accounting::get_trial_balance(conn, None)?;
+            assert!(tb_abs.is_balanced);
+            let dl_abs = tb_abs.rows.iter().find(|r| r.account_id == accounting::ACC_DIRECT_LABOUR).unwrap();
+            let sa_abs = tb_abs.rows.iter().find(|r| r.account_id == accounting::ACC_STAFF_ADVANCE).unwrap();
+            assert_eq!(dl_abs.net_debit_paise, 50_000);
+            assert_eq!(sa_abs.net_debit_paise, 50_000);
+
+            // 3. Correct Dec 1 from present -> unmarked (total earned = 0 -> advance = Rs 1,000)
+            labour::mark_attendance_with_ref(
+                conn,
+                MarkAttendanceInput {
+                    date: "2026-12-01".into(),
+                    records: vec![AttendanceItemInput { labour_id: w.clone(), status: "unmarked".into(), overtime_paise: 0 }],
+                },
+                "2026-12",
+            )?;
+            // 4. Mark Dec 3 & Dec 4 & Dec 5 present (Rs 1,500 earned) -> consumes Rs 1,000 advance, leaves Rs 500 due!
+            for d in ["2026-12-03", "2026-12-04", "2026-12-05"] {
+                labour::mark_attendance_with_ref(
+                    conn,
+                    MarkAttendanceInput {
+                        date: d.into(),
+                        records: vec![AttendanceItemInput { labour_id: w.clone(), status: "present".into(), overtime_paise: 0 }],
+                    },
+                    "2026-12",
+                )?;
+            }
+            let r_final = labour::get_payroll_register_with_ref(conn, Some("2026-12"), None, Some("2026-12-05"))?;
+            assert_eq!(r_final.workers[0].month_earned_paise, 150_000);
+            assert_eq!(r_final.workers[0].available_advance_paise, 0);
+            assert_eq!(r_final.workers[0].outstanding_wages_paise, 50_000);
+
+            let ana_final = analytics::get_analysis(conn, &DateRangeFilter::default())?;
+            assert_eq!(ana_final.profit_and_loss.payroll_expenses_paise, 150_000);
+            let tb_final = accounting::get_trial_balance(conn, None)?;
+            assert!(tb_final.is_balanced);
+            let wp_final = tb_final.rows.iter().find(|r| r.account_id == accounting::ACC_WAGES_PAYABLE).unwrap();
+            assert_eq!(wp_final.net_credit_paise, 50_000);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn historical_v2_backup_folder_restores_and_migrates_to_v4_cleanly() {
+    use hisab_desktop_lib::db::{HISAB_INITIAL_SQL, HISAB_MIGRATION_002_SQL, SCHEMA_VERSION};
+    use hisab_desktop_lib::storage::sha256_file;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+
+    // Create a genuine schema-v2 backup folder externally (e.g. historical pre-upgrade .hbk directory)
+    let ext_bkp = tempfile::tempdir().unwrap();
+    let v2_db_path = ext_bkp.path().join("hisab.db");
+    {
+        let conn = rusqlite::Connection::open(&v2_db_path).unwrap();
+        conn.execute_batch(HISAB_INITIAL_SQL).unwrap();
+        conn.execute_batch(HISAB_MIGRATION_002_SQL).unwrap();
+        conn.execute("INSERT INTO app_metadata (key, value) VALUES ('db_instance_id', 'hist-v2-bkp')", []).unwrap();
+        conn.execute("INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, '001_hisab_initial', '2026-10-01T00:00:00Z')", []).unwrap();
+        conn.execute("INSERT INTO schema_migrations (version, name, applied_at) VALUES (2, '002_hisab_cloud_backup', '2026-10-01T00:00:00Z')", []).unwrap();
+        conn.execute(
+            "INSERT INTO business_profile (id, business_id, name, slug, updated_at) VALUES (1, 'biz_hisab', 'Legacy V2 Mill', 'legacy-v2-mill', '2026-11-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO labour_staff (id, name, name_lower, role, phone, wage_type, salary_paise, notes, is_active, created_at, updated_at)
+             VALUES ('v2_w1', 'Babu', 'babu', 'Turner', '9999900000', 'DAILY', 70000, '', 1, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO labour_attendance (id, labour_id, att_date, status, daily_rate_snapshot_paise, overtime_paise, notes, created_at)
+             VALUES ('v2_a1', 'v2_w1', '2026-12-01', 'present', 70000, 0, '', '2026-12-01T09:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+    let db_sha = sha256_file(&v2_db_path).unwrap();
+    let db_len = std::fs::metadata(&v2_db_path).unwrap().len();
+    std::fs::create_dir_all(ext_bkp.path().join("attachments").join("objects")).unwrap();
+    let manifest = backup::BackupManifest {
+        format_version: 1,
+        app_id: "hisab".into(),
+        backup_id: "hist_v2_backup_001".into(),
+        label: "v2_pre_payroll_upgrade".into(),
+        created_at: "2026-12-02T10:00:00Z".into(),
+        db_sha256: db_sha,
+        db_size_bytes: db_len,
+        attachments: vec![],
+    };
+    std::fs::write(
+        ext_bkp.path().join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // Restore historical v2 backup folder into live v4 AppState!
+    let pre_dir = state.restore_from_backup_folder(ext_bkp.path()).unwrap();
+    assert!(pre_dir.exists());
+
+    state
+        .with_conn(|conn| {
+            let ver: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA_VERSION);
+            assert_eq!(ver, 4);
+            let reg = labour::get_payroll_register_with_ref(conn, Some("2026-12"), None, Some("2026-12-05"))?;
+            assert_eq!(reg.workers.len(), 1);
+            assert_eq!(reg.workers[0].name, "Babu");
+            assert_eq!(reg.workers[0].outstanding_wages_paise, 70_000);
+            assert!(accounting::get_trial_balance(conn, None)?.is_balanced);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn older_summaries_and_custom_date_pnl_remain_accurate_after_payment_reversal_on_pruned_month() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+
+    state
+        .with_conn(|conn| {
+            let w = mk_worker(conn, "Archival Reversal Worker", "Smith", 50_000);
+            // Work 3 days in 2026-09 (Rs 1,500) + pay Rs 1,500 on 2026-09-30
+            for d in ["2026-09-10", "2026-09-11", "2026-09-12"] {
+                labour::mark_attendance_with_ref(
+                    conn,
+                    MarkAttendanceInput {
+                        date: d.into(),
+                        records: vec![AttendanceItemInput { labour_id: w.clone(), status: "present".into(), overtime_paise: 0 }],
+                    },
+                    "2026-10",
+                )?;
+            }
+            let pay = labour::pay_labour(
+                conn,
+                PayLabourInput {
+                    labour_id: w.clone(),
+                    month: Some("2026-09".into()),
+                    amount_paise: 150_000,
+                    overtime_paise: 0,
+                    bonus_paise: 0,
+                    deduction_paise: 0,
+                    advance_deducted_paise: 0,
+                    payment_method: Some("bank".into()),
+                    payment_date: Some("2026-09-30".into()),
+                    notes: Some("Sept settlement".into()),
+                    idempotency_key: Some("sept-settle-1".into()),
+                },
+            )?;
+
+            // Prune 2026-09 upon entering 2027-01
+            let pruned = labour::reconcile_and_prune_attendance_retention_at(conn, "2027-01")?;
+            assert_eq!(pruned, 3);
+
+            // Reverse the Sept 2026 payment AFTER Sept detailed attendance was pruned
+            labour::reverse_labour_payment(conn, &pay.id, Some("Bank transfer bounced"))?;
+
+            // Archived monthly summary still accurately holds Rs 1,500 earned wages
+            let sum_earned: i64 = conn.query_row(
+                "SELECT earned_wages_paise FROM labour_monthly_summaries WHERE labour_id = ?1 AND year_month = '2026-09'",
+                [&w],
+                |r| r.get(0),
+            )?;
+            assert_eq!(sum_earned, 150_000);
+
+            // Worker outstanding due restores cleanly to Rs 1,500
+            let reg = labour::get_payroll_register_with_ref(conn, Some("2027-01"), None, Some("2027-01-05"))?;
+            assert_eq!(reg.workers[0].outstanding_wages_paise, 150_000);
+
+            // Monthly (Sept) AND custom-date Q3-Q4 P&L & Cash Flow remain accurate!
+            let ana_sept = analytics::get_analysis(
+                conn,
+                &DateRangeFilter {
+                    start_date: Some("2026-09-01".into()),
+                    end_date: Some("2026-09-30".into()),
+                },
+            )?;
+            assert_eq!(ana_sept.profit_and_loss.payroll_expenses_paise, 150_000);
+            assert_eq!(ana_sept.cash_flow.payroll_payments_paise, 0);
+
+            let ana_q3_q4 = analytics::get_analysis(
+                conn,
+                &DateRangeFilter {
+                    start_date: Some("2026-09-01".into()),
+                    end_date: Some("2026-12-31".into()),
+                },
+            )?;
+            assert_eq!(ana_q3_q4.profit_and_loss.payroll_expenses_paise, 150_000);
+            assert_eq!(ana_q3_q4.cash_flow.payroll_payments_paise, 0);
+            assert!(accounting::get_trial_balance(conn, None)?.is_balanced);
             Ok(())
         })
         .unwrap();
