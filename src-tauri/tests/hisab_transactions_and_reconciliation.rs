@@ -527,3 +527,89 @@ fn product_received_is_never_treated_as_cogs_and_missing_cost_is_disclosed() {
         })
         .unwrap();
 }
+
+#[test]
+fn audit_invoice_rejection_does_not_create_party_or_persist_invalid_money() {
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(root.path().to_owned()).unwrap();
+    state.with_conn(|conn| {
+        let invoice = GenerateInvoiceInput {
+            invoice_number: "AUDIT-1".into(), invoice_date: "2026-01-10".into(),
+            is_gst_invoice: false, customer_id: None, customer_name: "Original customer".into(),
+            customer_business_name: "".into(), customer_addr1: "".into(), customer_addr2: "".into(),
+            customer_gst: "".into(), bdesc: "".into(), cgst_bps: 0, sgst_bps: 0, igst_bps: 0,
+            discount_paise: 0, transportation_cost_paise: 0, paid_amount_paise: 0,
+            payment_method: None, notes: None, terms: None, bank_name: "".into(),
+            bank_branch: "".into(), bank_account: "".into(), bank_ifsc: "".into(),
+            products: vec![InvoiceProductLine {
+                product_id: None, desc: "Service".into(), unit: "Job".into(), hsn: "".into(),
+                qty_milli: 1000, rate_paise: 100, discount_paise: 0, line_net_paise: None,
+            }],
+        };
+        assert_eq!(exports::generate_invoice_pdf(conn, invoice.clone())?.1.grand_total_paise, 100);
+        for (number, line_discount, bill_discount, freight, paid) in [
+            ("AUDIT-1", 0, 0, 0, 0), // Duplicate number, attempted with a new customer.
+            ("AUDIT-2", 101, 0, 2, 0), // Freight cannot hide an excessive line discount.
+            ("AUDIT-3", 0, 101, 2, 0), // Freight cannot hide an excessive bill discount.
+            ("AUDIT-4", 0, 0, 0, 101), // Paid above the invoice total.
+        ] {
+            let mut invalid = invoice.clone();
+            invalid.invoice_number = number.into();
+            invalid.customer_name = "Never created".into();
+            invalid.products[0].discount_paise = line_discount;
+            invalid.discount_paise = bill_discount;
+            invalid.transportation_cost_paise = freight;
+            invalid.paid_amount_paise = paid;
+            assert!(exports::generate_invoice_pdf(conn, invalid).is_err(), "{number}");
+            let parties: i64 = conn.query_row("SELECT COUNT(*) FROM customers", [], |r| r.get(0))?;
+            let invoices: i64 = conn.query_row("SELECT COUNT(*) FROM invoices", [], |r| r.get(0))?;
+            assert_eq!((parties, invoices), (1, 1), "{number}");
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn audit_sale_tax_and_discount_totals_reject_overflow_before_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(root.path().to_owned()).unwrap();
+    state.with_conn(|conn| {
+        let party = customers::create_customer(conn, CreateCustomerInput {
+            name: "Overflow boundary".into(), phone: None, business_name: None,
+            gst_number: None, address: None, opening_balance_paise: None,
+            opening_date: None, notes: None,
+        })?;
+        let mut input = PostSaleInput {
+            customer_id: party.id, sale_type: "sent".into(),
+            items: vec![SaleItemInput {
+                product_id: None, name: "Audit service".into(), unit: "Job".into(),
+                qty_milli: 1000, price_paise: 100, discount_paise: 0, tax_bps: 0,
+                hsn_code: "".into(), direct_cost_paise: None,
+            }],
+            transportation_cost_paise: 0, bill_discount_paise: 0, cgst_paise: i64::MAX,
+            sgst_paise: 1, igst_paise: 0, paid_amount_paise: 0, payment_method: None,
+            reference_no: "".into(), date: Some("2026-01-01".into()), notes: "".into(),
+            receipt_attachment_id: None, idempotency_key: "audit-overflow".into(),
+        };
+        assert!(matches!(engine::post_sale(conn, input.clone()), Err(AppError::Validation(_))));
+        input.cgst_paise = 0;
+        input.sgst_paise = 0;
+        input.items[0].price_paise = i64::MAX;
+        input.items[0].discount_paise = i64::MAX;
+        input.items.push(SaleItemInput {
+            price_paise: 1, discount_paise: 0, ..input.items[0].clone()
+        });
+        input.bill_discount_paise = 1;
+        assert!(matches!(engine::post_sale(conn, input), Err(AppError::Validation(_))));
+        for query in [
+            "SELECT COUNT(*) FROM transactions",
+            "SELECT COUNT(*) FROM transaction_items",
+            "SELECT COUNT(*) FROM product_catalog",
+            "SELECT COUNT(*) FROM journal_entries",
+            "SELECT current_due_paise FROM customers",
+        ] {
+            assert_eq!(conn.query_row(query, [], |r| r.get::<_, i64>(0))?, 0, "{query}");
+        }
+        Ok(())
+    }).unwrap();
+}

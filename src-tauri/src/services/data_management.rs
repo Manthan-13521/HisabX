@@ -830,7 +830,8 @@ fn evaluate_expense_scope(
     cutoff_exclusive: Option<&str>,
     end_inclusive: Option<&str>,
 ) -> AppResult<(Vec<String>, i64)> {
-    let mut clauses = vec!["1=1".to_string()];
+    // Keep open payables actionable. Daily history has no expense ID to settle.
+    let mut clauses = vec!["(is_paid = 1 OR is_reversed = 1)".to_string()];
     let mut binds: Vec<String> = Vec::new();
     if let Some(s) = start_date {
         binds.push(s.to_string());
@@ -1108,7 +1109,7 @@ pub fn preview_cleanup(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(pkey);
             scope_label = format!("Close Financial Period {} ({} to {})", lbl, start, end);
-            report_impact_note = "Period will be locked against backdated edits, closing snapshots recorded, and eligible period transactions/expenses permanently summarized and deleted.".into();
+            report_impact_note = "Period will be locked against backdated edits. Eligible detail is summarized and deleted. Unpaid expenses stay available for settlement.".into();
         }
         "RESET_WORKER_LEDGER" | "DELETE_WORKER_BEFORE_DATE" | "PERMANENT_DELETE_WORKER" => {
             let wid = req
@@ -1579,15 +1580,15 @@ fn summarize_and_delete_expenses(
     let mut total_amt = 0i64;
 
     for eid in exp_ids {
-        let row: Option<(String, String, i64, i64, i64, Option<String>)> = tx
+        let row: Option<(String, String, i64, i64, i64, Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT expense_date, category, amount_paise, is_paid, is_reversed, receipt_attachment_id
+                "SELECT expense_date, category, amount_paise, is_paid, is_reversed, receipt_attachment_id, paid_date
                  FROM expenses WHERE id = ?1",
                 [eid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()?;
-        let Some((edate, cat, amt, is_paid, is_rev, aid)) = row else {
+        let Some((edate, cat, amt, is_paid, is_rev, aid, paid_date)) = row else {
             continue;
         };
         if let Some(a) = aid {
@@ -1597,12 +1598,13 @@ fn summarize_and_delete_expenses(
             continue;
         }
         total_amt = total_amt.saturating_add(amt);
-        let entry = buckets.entry((edate, cat)).or_insert((0, 0, 0));
+        let entry = buckets.entry((edate.clone(), cat.clone())).or_default();
         entry.0 += amt;
-        if is_paid != 0 {
-            entry.1 += amt;
-        }
         entry.2 += 1;
+        if is_paid != 0 {
+            let settlement_day = paid_date.unwrap_or(edate);
+            buckets.entry((settlement_day, cat)).or_default().1 += amt;
+        }
     }
 
     for ((sdate, cat), (tot, paid, cnt)) in buckets {

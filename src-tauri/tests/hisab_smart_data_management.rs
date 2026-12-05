@@ -1018,3 +1018,68 @@ fn party_cutoff_consolidates_opening_and_preserves_exact_accounting_on_repeat() 
         assert!(hisab_desktop_lib::db::verify_foreign_keys(&conn).unwrap());
     }
 }
+
+#[test]
+fn audit_expense_cash_uses_payment_day_before_and_after_cleanup() {
+    let (_dir, paths, mut conn, account_id) = setup_isolated_db();
+    let expense = create_expense(&mut conn, CreateExpenseInput {
+        expense_date: Some("2010-01-31".into()),
+        category: "Packaging".into(),
+        description: "Month-end packaging invoice".into(),
+        amount_paise: 12_345,
+        payment_method: "bank".into(),
+        is_paid: false,
+        vendor_name: None,
+        receipt_attachment_id: None,
+        notes: None,
+        idempotency_key: Some("audit-cross-month-expense".into()),
+    }).unwrap();
+    hisab_desktop_lib::services::expenses::mark_expense_paid(
+        &mut conn, &expense.id, Some("bank"), Some("2010-02-01"),
+    ).unwrap();
+
+    let open_payable = create_expense(&mut conn, CreateExpenseInput {
+        expense_date: Some("2010-01-30".into()),
+        category: "Packaging".into(),
+        description: "Outstanding supplier bill".into(),
+        amount_paise: 4321,
+        payment_method: "bank".into(),
+        is_paid: false,
+        vendor_name: None,
+        receipt_attachment_id: None,
+        notes: None,
+        idempotency_key: Some("audit-outstanding-payable".into()),
+    }).unwrap();
+    let verify = |db: &Connection| {
+        for (day, accrual, cash) in [("2010-01-31", 12_345, 0), ("2010-02-01", 0, 12_345)] {
+            let pnl = get_profit_and_loss(db, Some(day), Some(day)).unwrap();
+            let flow = get_cash_flow(db, Some(day), Some(day)).unwrap();
+            let dashboard = get_dashboard_stats(db, &DateRangeFilter {
+                start_date: Some(day.into()), end_date: Some(day.into()),
+            }).unwrap();
+            assert_eq!(pnl.operating_expenses_paise, accrual, "{day} accrual");
+            assert_eq!(flow.expense_payments_paise, cash, "{day} expense settlement");
+            assert_eq!(dashboard.net_cash_movement_paise, -cash, "{day} dashboard cash");
+        }
+    };
+    verify(&conn);
+    let preview = preview_cleanup(&conn, CleanupPreviewRequest {
+        operation: "DELETE_RECORDS_BEFORE_DATE".into(),
+        customer_id: None, cutoff_date: Some("2010-02-01".into()), period_key: None,
+        period_label: None, start_date: None, end_date: None, notes: None,
+    }).unwrap();
+    let cleanup = execute_cleanup(&mut conn, &paths, &account_id, CleanupExecuteRequest {
+        preview_id: preview.preview_id, pin: "OwnerPin@2026".into(),
+        confirmation_phrase: CONFIRMATION_PHRASE.into(), acknowledge_backup_copies: true,
+    }).unwrap();
+    assert_eq!(cleanup.deleted_expenses, 1);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM expenses WHERE id = ?1",
+        [&expense.id], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    verify(&conn);
+    let settled = hisab_desktop_lib::services::expenses::mark_expense_paid(
+        &mut conn, &open_payable.id, Some("bank"), Some("2010-02-02"),
+    ).unwrap();
+    assert!(settled.is_paid);
+    assert_eq!(get_cash_flow(&conn, Some("2010-02-02"), Some("2010-02-02"))
+        .unwrap().expense_payments_paise, 4321);
+}

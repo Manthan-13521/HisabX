@@ -298,7 +298,7 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
     }
     let mut hist_exp_day_stmt = conn.prepare(&format!(
         "SELECT summary_date, COALESCE(SUM(total_amount_paise), 0)
-         FROM historical_expense_daily_summaries WHERE {hist_where} GROUP BY summary_date"
+         FROM historical_expense_daily_summaries WHERE {hist_where} AND total_amount_paise <> 0 GROUP BY summary_date"
     ))?;
     for r in hist_exp_day_stmt.query_map(rusqlite::params_from_iter(hist_binds.iter()), |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))

@@ -761,7 +761,7 @@ pub(super) fn get_expense_accrual(
     let mut hist_exp_stmt = conn.prepare(&format!(
         "SELECT category, COALESCE(SUM(total_amount_paise), 0)
          FROM historical_expense_daily_summaries
-         WHERE {}
+         WHERE {} AND total_amount_paise <> 0
          GROUP BY category",
         hist_exp_clauses.join(" AND ")
     ))?;
@@ -1048,16 +1048,22 @@ pub(super) fn get_cash_disbursements(
     start_ms: Option<i64>,
     end_exclusive_ms: Option<i64>,
 ) -> AppResult<CashDisbursements> {
-    // Only PAID expenses affect Cash Flow!
-    let mut exp_clauses = vec!["is_reversed = 0".to_string(), "is_paid = 1".to_string()];
-    let mut exp_binds: Vec<i64> = Vec::new();
+    // Use the settlement date for cash. Legacy paid rows without a paid date
+    // use their posting date, as they did before settlement was tracked.
+    let mut exp_clauses = vec!["is_reversed = 0", "is_paid = 1"];
+    let mut exp_binds = Vec::new();
+    let ist_day = |ms| -> AppResult<String> {
+        let instant = chrono::DateTime::<Utc>::from_timestamp_millis(ms)
+            .ok_or_else(|| AppError::Validation("Invalid cash flow date".into()))?;
+        Ok(instant.with_timezone(&chrono_tz::Asia::Kolkata).format("%Y-%m-%d").to_string())
+    };
     if let Some(s) = start_ms {
-        exp_binds.push(s);
-        exp_clauses.push(format!("expense_date_epoch_ms >= ?{}", exp_binds.len()));
+        exp_binds.push(ist_day(s)?);
+        exp_clauses.push("COALESCE(paid_date, expense_date) >= ?");
     }
     if let Some(e) = end_exclusive_ms {
-        exp_binds.push(e);
-        exp_clauses.push(format!("expense_date_epoch_ms < ?{}", exp_binds.len()));
+        exp_binds.push(ist_day(e)?);
+        exp_clauses.push("COALESCE(paid_date, expense_date) < ?");
     }
     let active_expense_payments_paise: i64 = conn.query_row(
         &format!(

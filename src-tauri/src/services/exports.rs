@@ -502,9 +502,10 @@ pub fn generate_linked_invoice_pdf(
     let mut line_discount_sum = 0i64;
     for it in &sale.items {
         let gross = calc_line_amount_paise(it.qty_milli, it.price_paise)?;
-        let net_line = gross
-            .checked_sub(it.discount_paise)
-            .ok_or_else(|| AppError::Validation("Invoice line discount exceeds gross amount".into()))?;
+        if it.discount_paise > gross {
+            return Err(AppError::Validation("Invoice line discount exceeds gross amount".into()));
+        }
+        let net_line = gross - it.discount_paise;
         line_discount_sum = line_discount_sum
             .checked_add(it.discount_paise)
             .ok_or_else(|| AppError::Validation("Line discount overflow".into()))?;
@@ -667,22 +668,24 @@ fn generate_invoice_pdf_internal(
         if line.rate_paise < 0 || line.discount_paise < 0 {
             return Err(AppError::Validation("Rate and discount cannot be negative".into()));
         }
-        let amt = match line.line_net_paise {
-            Some(net) if net >= 0 => net,
-            Some(_) => return Err(AppError::Validation("Line net amount cannot be negative".into())),
-            None => calc_line_amount_paise(line.qty_milli, line.rate_paise)?
-                .checked_sub(line.discount_paise)
-                .ok_or_else(|| AppError::Validation("Line discount exceeds gross amount".into()))?,
-        };
+        let gross = calc_line_amount_paise(line.qty_milli, line.rate_paise)?;
+        if line.discount_paise > gross {
+            return Err(AppError::Validation("Line discount exceeds gross amount".into()));
+        }
+        let amt = gross - line.discount_paise;
+        if line.line_net_paise.is_some_and(|net| net != amt) {
+            return Err(AppError::Validation("Line net amount must match quantity, rate and discount".into()));
+        }
         subtotal_paise = subtotal_paise
             .checked_add(amt)
             .ok_or_else(|| AppError::Validation("Invoice subtotal overflow".into()))?;
         line_subtotals.push(amt);
     }
 
-    let taxable_base = subtotal_paise
-        .checked_sub(input.discount_paise)
-        .ok_or_else(|| AppError::Validation("Invoice discount exceeds subtotal".into()))?
+    if input.discount_paise > subtotal_paise {
+        return Err(AppError::Validation("Invoice discount exceeds subtotal".into()));
+    }
+    let taxable_base = (subtotal_paise - input.discount_paise)
         .checked_add(input.transportation_cost_paise)
         .ok_or_else(|| AppError::Validation("Invoice taxable base overflow".into()))?;
 
@@ -695,7 +698,9 @@ fn generate_invoice_pdf_internal(
         .and_then(|v| v.checked_add(igst_paise))
         .ok_or_else(|| AppError::Validation("Invoice grand total overflow".into()))?;
 
-    let resolved_cid = resolve_invoice_customer_id(conn, &input)?;
+    if input.paid_amount_paise > grand_total_paise {
+        return Err(AppError::Validation("Paid amount cannot exceed invoice total".into()));
+    }
     let pdf_bytes = render_invoice_pdf_bytes(
         &biz,
         &input,
@@ -747,6 +752,7 @@ fn generate_invoice_pdf_internal(
         )));
     }
 
+    let resolved_cid = resolve_invoice_customer_id(&tx, &input)?;
     tx.execute(
         "INSERT INTO invoices (
             id, invoice_number, customer_id, linked_sale_tx_id, invoice_date, invoice_date_epoch_ms,

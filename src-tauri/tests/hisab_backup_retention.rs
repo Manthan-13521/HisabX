@@ -348,3 +348,34 @@ fn concurrent_backups_serialize_cleanly_and_keep_strictly_three() {
     assert_eq!(disk_backups.len(), 3);
     assert!(state.paths.db_path.exists());
 }
+
+#[test]
+fn audit_corrupt_receipt_and_corrupt_pre_restore_do_not_evict_valid_generations() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_owned()).unwrap();
+    let (valid, damaged, receipt_path) = state.with_conn(|conn| {
+        let receipt = storage::store_attachment_bytes(conn, &state.paths, "receipt.png", VALID_PNG)?;
+        let receipt_path: String = conn.query_row(
+            "SELECT relative_path FROM attachments WHERE id=?1", [&receipt.id], |row| row.get(0),
+        )?;
+        let mut valid = Vec::new();
+        for label in ["old", "middle", "new"] {
+            valid.push(backup::create_backup(conn, &state.paths, None, label)?);
+        }
+        let damaged = backup::create_backup(conn, &state.paths, None, "damaged_receipt")?;
+        Ok((valid, damaged, receipt_path))
+    }).unwrap();
+    let damaged_path = Path::new(&damaged.path).join("attachments").join(receipt_path);
+    let mut bytes = fs::read(&damaged_path).unwrap();
+    bytes[0] ^= 1; // Same length, different checksum.
+    fs::write(&damaged_path, bytes).unwrap();
+
+    let pre = state.paths.backups_dir.join("pre_restore_20990101T000000Z_incomplete");
+    fs::create_dir(&pre).unwrap();
+    fs::write(pre.join("hisab.db"), b"incomplete snapshot").unwrap();
+
+    assert_eq!(backup::apply_backup_retention(&state.paths).unwrap(), 0);
+    assert_eq!(backup::enforce_managed_retention(&state.paths).unwrap(), (0, 0));
+    assert!(valid.iter().all(|backup| Path::new(&backup.path).is_dir()));
+    assert!(pre.is_dir() && Path::new(&damaged.path).is_dir());
+}

@@ -143,7 +143,7 @@ pub fn create_backup(
 
     let result = (|| -> AppResult<BackupEntry> {
         let db_dst_path = temp_dir.join("hisab.db");
-        let attachments = {
+        let (attachments, cleanup_generation) = {
             let mut dst_conn = Connection::open(&db_dst_path)?;
             {
                 let backup = rusqlite::backup::Backup::new(conn, &mut dst_conn)?;
@@ -151,7 +151,8 @@ pub fn create_backup(
             }
             dst_conn.execute("DELETE FROM auth_sessions", [])?;
             verify_db_integrity(&dst_conn)?;
-            committed_backup_attachments(&dst_conn)?
+            let generation = crate::services::data_management::get_cleanup_generation(&dst_conn);
+            (committed_backup_attachments(&dst_conn)?, generation)
         };
 
         let db_size_bytes = fs::metadata(&db_dst_path)?.len();
@@ -184,16 +185,6 @@ pub fn create_backup(
                 )));
             }
         }
-
-        let cleanup_generation: i64 = conn
-            .query_row(
-                "SELECT value FROM app_metadata WHERE key = 'cleanup_generation'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .ok()
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
 
         let manifest = BackupManifest {
             format_version: 1,
@@ -561,39 +552,49 @@ fn safe_remove_managed_dir(
 }
 
 fn verify_backup_candidate_for_retention(path: &Path) -> Option<(DateTime<Utc>, String, PathBuf)> {
-    let manifest_path = path.join("manifest.json");
-    if regular_file(&manifest_path).ok()?.len() > MANIFEST_LIMIT {
+    let manifest = read_manifest(path).ok()?;
+    let created_at = DateTime::parse_from_rfc3339(&manifest.created_at).ok()?.with_timezone(&Utc);
+    // Published regular backups are sealed after creation verifies SQLite.
+    // Check the sealed bytes here without opening the snapshot in WAL mode.
+    let db = path.join("hisab.db");
+    if regular_file(&db).ok()?.len() != manifest.db_size_bytes || sha256_file(&db).ok()? != manifest.db_sha256 {
         return None;
     }
-    let raw = fs::read_to_string(&manifest_path).ok()?;
-    let manifest: BackupManifest = serde_json::from_str(&raw).ok()?;
-    if manifest.format_version != 1 || manifest.app_id != "hisab" {
-        return None;
+    for name in ["hisab.db-wal", "hisab.db-shm", "hisab.db-journal"] {
+        if path.join(name).try_exists().unwrap_or(true) {
+            return None;
+        }
     }
-    let created_dt = DateTime::parse_from_rfc3339(&manifest.created_at)
-        .ok()?
-        .with_timezone(&Utc);
-    let db_path = path.join("hisab.db");
-    let db_meta = regular_file(&db_path).ok()?;
-    if db_meta.len() != manifest.db_size_bytes || sha256_file(&db_path).ok()? != manifest.db_sha256
-    {
-        return None;
+    let attachments = path.join("attachments");
+    for entry in &manifest.attachments {
+        let receipt = receipt_path(&attachments, &entry.relative_path, false).ok()?;
+        check_receipt(&receipt, entry).ok()?;
     }
+    Some((created_at, manifest.backup_id, path.to_path_buf()))
+}
+
+fn verify_pre_restore_candidate(path: &Path) -> AppResult<()> {
+    regular_directory(path)?;
+    let db = path.join("hisab.db");
+    regular_file(&db)?;
     for sidecar in ["hisab.db-wal", "hisab.db-shm", "hisab.db-journal"] {
-        if path.join(sidecar).try_exists().unwrap_or(true) {
-            return None;
+        let sidecar = path.join(sidecar);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(_) => { regular_file(&sidecar)?; }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
     }
-    let attachments_root = path.join("attachments");
-    for att in &manifest.attachments {
-        let rel = validate_safe_rel_path(&att.relative_path).ok()?;
-        let att_file = attachments_root.join(rel);
-        let att_meta = regular_file(&att_file).ok()?;
-        if att_meta.len() != u64::try_from(att.size_bytes).ok()? {
-            return None;
-        }
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    verify_db_integrity(&conn)?;
+    if !verify_foreign_keys(&conn)? {
+        return Err(AppError::Validation("Pre-restore snapshot failed foreign-key integrity check".into()));
     }
-    Some((created_dt, manifest.backup_id, path.to_path_buf()))
+    for entry in committed_backup_attachments(&conn)? {
+        let receipt = receipt_path(path, &entry.relative_path, false)?;
+        check_receipt(&receipt, &entry)?;
+    }
+    Ok(())
 }
 
 /// Strictly retains the latest 3 integrity-verified regular backups (`hisab_backup_*`)
@@ -662,8 +663,8 @@ pub fn apply_pre_restore_retention(paths: &DbPaths) -> AppResult<usize> {
         if !name.starts_with("pre_restore_") {
             continue;
         }
-        // Only count valid snapshots containing a real database file before evicting older ones.
-        if regular_file(&p.join("hisab.db")).is_err() {
+        // A partially written snapshot must not evict a verified generation.
+        if verify_pre_restore_candidate(&p).is_err() {
             continue;
         }
         let order_key = parse_pre_restore_order_key(&name, &meta);
@@ -729,7 +730,7 @@ pub fn enforce_managed_retention(paths: &DbPaths) -> AppResult<(usize, usize)> {
                 });
             }
         } else if name.starts_with("pre_restore_") {
-            if regular_file(&p.join("hisab.db")).is_ok() {
+            if verify_pre_restore_candidate(&p).is_ok() {
                 let (dt, mt, nm) = parse_pre_restore_order_key(&name, &meta);
                 combined.push(CombinedEntry {
                     ts: dt,

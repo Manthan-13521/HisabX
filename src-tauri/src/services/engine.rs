@@ -187,8 +187,13 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
     }
 
     let net_subtotal = lines_net_sum - input.bill_discount_paise;
-    let total_discount = line_discount_sum + input.bill_discount_paise;
-    let total_tax = input.cgst_paise + input.sgst_paise + input.igst_paise;
+    let total_discount = line_discount_sum
+        .checked_add(input.bill_discount_paise)
+        .ok_or_else(|| AppError::Validation("Discount overflow".into()))?;
+    let total_tax = input.cgst_paise
+        .checked_add(input.sgst_paise)
+        .and_then(|combined| combined.checked_add(input.igst_paise))
+        .ok_or_else(|| AppError::Validation("Tax total overflow".into()))?;
     let grand_total = net_subtotal
         .checked_add(input.transportation_cost_paise)
         .and_then(|v| v.checked_add(total_tax))
