@@ -13,14 +13,14 @@ const data = path.join(root, 'hisab-qa-data-'+runId);
 const executable = process.env.HISAB_QA_EXECUTABLE || path.join(root, 'release-acceptance', 'hisab-desktop.exe');
 const artifactDir = path.join(root, 'hisab-qa-artifacts-'+runId);
 const mainDb = path.join(data,'data','hisab.db');
-const report = {appSha256: createHash('sha256').update(fs.readFileSync(executable)).digest('hex'), cases:[], routes:{}, browserErrors:[]};
+const report = {harnessSha256:createHash('sha256').update(fs.readFileSync(__filename)).digest('hex'),appSha256: createHash('sha256').update(fs.readFileSync(executable)).digest('hex'), cases:[], routes:{}, browserErrors:[]};
 assert.match(process.env.HISAB_QA_EXPECTED_SHA256 || '', /^[a-f0-9]{64}$/);
 assert.equal(report.appSha256,process.env.HISAB_QA_EXPECTED_SHA256,'Application hash mismatch');
 const port = Number(process.env.HISAB_QA_PORT || '9564');
 assert.ok(Number.isInteger(port)&&port>1024&&port<65536,'Invalid test port');
 const phase=process.env.HISAB_QA_PHASE || 'full';
-assert.ok(['full','supplier','monitoring','holds','smoke','eligible','payroll','exports','worker-guards','corrections','ipc-negative','recovery-guards','resources'].includes(phase));
-const customer = phase==='supplier'?'QA Fan Supplier':phase==='eligible'?'QA Settled Cleanup Party':'Campaign Electricals';
+assert.ok(['full','supplier','monitoring','holds','smoke','eligible','payroll','exports','worker-guards','corrections','ipc-negative','recovery-guards','resources','response-check','settings','supplier-reset','stale-ui','multi-sale','payment-boundaries','shared-ui','worker-cleanup','payroll-states','auth-settings','party-cutoff'].includes(phase));
+const customer = phase==='party-cutoff'?'QA Cutoff Target':['supplier','supplier-reset','stale-ui','multi-sale','payment-boundaries','shared-ui','worker-cleanup','payroll-states','auth-settings'].includes(phase)?'QA Fan Supplier':phase==='eligible'?'QA Settled Cleanup Party':'Campaign Electricals';
 const pin = 'CampaignDemo#42';
 const initialPin = 'SyntheticQABootstrap#1';
 const initialHash = '$argon2id$v=19$m=19456,t=2,p=1$//nA7tgKaGj/PxCwNjTfYQ$Z8rrG0vLbh037Lut7JVCk7Ge0znVpV2UVb6RHv7n6sk';
@@ -63,7 +63,7 @@ function dbSnapshot() {
   } finally {db.close();}
 }
 
-function auditSnapshot() {
+function auditSnapshot(includeResources = true) {
   if(!fs.existsSync(mainDb)) return null;
   const db=new DatabaseSync(mainDb,{readOnly:true});
   try {
@@ -77,7 +77,7 @@ function auditSnapshot() {
     }
     assert.equal(Object.values(db.prepare('PRAGMA integrity_check').get())[0],'ok');
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
-    const memory=desktop&&desktop.exitCode===null?ps(`Get-Process -Id ${desktop.pid} -ErrorAction Stop | Select-Object WorkingSet64,PrivateMemorySize64,HandleCount | ConvertTo-Json -Compress`):null;
+    const memory=includeResources&&desktop&&desktop.exitCode===null?ps(`Get-Process -Id ${desktop.pid} -ErrorAction Stop | Select-Object WorkingSet64,PrivateMemorySize64,HandleCount | ConvertTo-Json -Compress`):null;
     const files={};
     const walk=dir=>{if(!fs.existsSync(dir))return;for(const e of fs.readdirSync(dir,{withFileTypes:true})) {const file=path.join(dir,e.name);assert.ok(!e.isSymbolicLink(),'Unexpected symlink in test files');if(e.isDirectory())walk(file);else if(e.isFile())files[path.relative(data,file)]=createHash('sha256').update(fs.readFileSync(file)).digest('hex')}};
     walk(path.join(data,'attachments'));walk(path.join(data,'backups'));
@@ -131,6 +131,22 @@ async function launch() {
   }
   assert.ok(page,'The installed Tauri origin did not appear');
   page.setDefaultTimeout(9000);
+  if(process.env.HISAB_QA_ACTION_AUDIT==='1') {
+    const prototype=Object.getPrototypeOf(page.locator('body'));
+    if(!prototype.__hisabActionAudit) {
+      Object.defineProperty(prototype,'__hisabActionAudit',{value:true});
+      for(const operation of ['click','dblclick','fill','check','uncheck','selectOption','press','setInputFiles']) {
+        const original=prototype[operation];
+        prototype[operation]=async function(...args) {
+          const entry={index:(report.actions??=[]).length+1,operation,before:auditSnapshot(false)};report.actions.push(entry);
+          try {const result=await original.apply(this,args);entry.status='completed';return result}
+          catch(error){entry.status='rejected';throw error}
+          finally {entry.after=auditSnapshot(false);entry.completedAt=new Date().toISOString()}
+        };
+      }
+    }
+  }
+
   page.on('pageerror',error=>report.browserErrors.push(error.message));
   page.on('console',msg=>{if(msg.type()==='error')report.browserErrors.push(msg.text())});
   page.on('requestfailed',req=>report.browserErrors.push(req.url()+': '+req.failure()?.errorText));
@@ -374,8 +390,8 @@ async function payrollPhase() {
   });
 }
 
-async function exportsPhase() {
-  assert.ok(fs.existsSync(mainDb));await launch();await login();
+async function exportsPhase({ ready = false, only = process.env.HISAB_QA_ONLY } = {}) {
+  if (!ready) { assert.ok(fs.existsSync(mainDb));await launch();await login(); }
   report.exports=[];
   const save=async(label,scope=page)=>{
     for(const [caption,signature] of [['Export PDF','%PDF-'],['Export Excel','PK']]) {
@@ -386,18 +402,18 @@ async function exportsPhase() {
       report.exports.push({label,filename,bytes:bytes.length});
     }
   };
-  if(!process.env.HISAB_QA_ONLY) for(const [route,label] of [['customers','Customers'],['sales','Sales & Product Transactions'],['payments','Payments'],['expenses','Business Expenses'],['labour','Payroll & Attendance']]) {
+  if(!only) for(const [route,label] of [['customers','Customers'],['sales','Sales & Product Transactions'],['payments','Payments'],['expenses','Business Expenses'],['labour','Payroll & Attendance']]) {
     await run('export '+route+' PDF and Excel without business changes',async()=>{
       const before=dbSnapshot();await go(route,label);await save(route);assert.deepEqual(dbSnapshot(),before);
     });
   }
   await go('analytics','Business Analysis');
-  for(const tab of (process.env.HISAB_QA_ONLY==='fix'?['Expenses','Payroll']:['Business Overview','Profit & Loss','Cash Flow','Customer Balances','Expenses','Payroll','Sales Analysis'])) {
+  for(const tab of (only==='fix'?['Expenses','Payroll']:['Business Overview','Profit & Loss','Cash Flow','Customer Balances','Expenses','Payroll','Sales Analysis'])) {
     await run('export analysis '+tab,async()=>{
       const before=dbSnapshot();await page.getByRole('tab',{name:tab,exact:true}).click();await save('analysis-'+tab.replaceAll(/[^a-zA-Z0-9]/g,'_'));assert.deepEqual(dbSnapshot(),before);
     });
   }
-  if(!process.env.HISAB_QA_ONLY) await run('worker statement PDF and Excel preserve payroll',async()=>{
+  if(!only) await run('worker statement PDF and Excel preserve payroll',async()=>{
     const before=dbSnapshot();await go('labour','Payroll & Attendance');const row=page.getByRole('row').filter({hasText:'QA Correction Worker'});await row.getByTitle('Worker Details & Statement',{exact:true}).click();
     const d=page.getByRole('dialog');await save('worker-statement',d);assert.deepEqual(dbSnapshot(),before);await d.getByRole('button',{name:'Close modal',exact:true}).click();if(await button('Discard',d).count())await button('Discard',d).click();await d.waitFor({state:'hidden'});
   });
@@ -512,7 +528,318 @@ async function resourcesPhase() {
   });
 }
 
+async function responseCheckPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  await run('UI invalid adjustment rejects with captured IPC response and zero financial writes',async()=>{
+    const before=dbSnapshot();await openCustomer();await button('Adjustment').click();const d=page.getByRole('dialog');await d.locator('#adj-amt').fill('0');await d.locator('#adj-notes').fill('QA validation boundary');await button('Post Adjustment',d).click();await page.getByText(/Adjustment amount must be positive/).first().waitFor();
+    const events=await page.evaluate(()=>window.__HISAB_QA_IPC__||[]);assert.ok(events.some(e=>e.command==='cmd_create_adjustment'&&e.status==='rejected'&&e.code==='VALIDATION_ERROR'));
+    assert.deepEqual(dbSnapshot(),before);await button('Cancel',d).click();await d.waitFor({state:'hidden'});
+    const resolved=events.filter(e=>e.status==='resolved');assert.ok(resolved.length>0);assert.ok(resolved.every(e=>/^[0-9a-f]{64}$/.test(e.responseSha256)));report.responseEvents=events;
+  });
+}
+
+async function settingsPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  const query=sql=>{const db=new DatabaseSync(mainDb,{readOnly:true});try{return db.prepare(sql).all().map(r=>({...r}))}finally{db.close()}};
+  await run('catalog prices persist exactly and saving settings preserves financial state',async()=>{
+    const before=dbSnapshot();await go('settings','Business Settings');await page.getByPlaceholder('Product name *',{exact:true}).fill('QA Catalog Motor');await page.getByPlaceholder('Sell Rate ₹',{exact:true}).fill('222.35');await page.getByPlaceholder('Direct Cost ₹ (opt)',{exact:true}).fill('111.15');await button('Add').click();await toast('Product saved to catalog');
+    const row=query("SELECT default_sell_price_paise,default_direct_cost_paise FROM product_catalog WHERE name='QA Catalog Motor'");assert.deepEqual(row,[{default_sell_price_paise:22235,default_direct_cost_paise:11115}]);
+    await button('Save Settings').click();await toast('Business settings saved');assert.deepEqual(dbSnapshot(),before);
+  });
+  await run('JSON summary export reconciles available fields and excludes credentials',async()=>{
+    const before=dbSnapshot();const [download]=await Promise.all([page.waitForEvent('download'),button('Export Full JSON').click()]);const filename=path.join(artifactDir,'summary-export.json');await download.saveAs(filename);const j=JSON.parse(fs.readFileSync(filename,'utf8'));
+    assert.equal(j.app,'Hisab');assert.equal(j.customersCount,before.customers.length);assert.equal(j.transactionsCount,before.transactions.length);assert.equal(j.invoicesCount,before.invoices.length);assert.equal(j.expensesCount,before.expenses.length);
+    assert.deepEqual(j.customers.map(c=>({name:c.name,current_due_paise:c.currentDuePaise})).sort((a,b)=>a.name.localeCompare(b.name)),before.customers.slice().sort((a,b)=>a.name.localeCompare(b.name)));
+    assert.ok(!JSON.stringify(j).includes('passwordHash'));assert.ok(!JSON.stringify(j).includes(pin));assert.deepEqual(dbSnapshot(),before);
+    report.jsonExportScope='Current implementation contains party/catalog/payroll metadata and record counts, not a full transaction-level backup';
+  });
+  await run('shortcut reference and keyboard quick navigation preserve business state',async()=>{
+    const before=dbSnapshot();await page.keyboard.press('F1');await title('Keyboard Shortcuts Reference').waitFor();let d=page.getByRole('dialog');await d.getByRole('button',{name:'Close modal',exact:true}).click();await d.waitFor({state:'hidden'});
+    await page.keyboard.press('Control+k');await title('Quick Navigation (Ctrl+K)').waitFor();await page.getByPlaceholder('Jump to module...').fill('Customers');await page.keyboard.press('Enter');await title('Customers').waitFor();assert.deepEqual(dbSnapshot(),before);
+  });
+  await run('sign out and reauthentication preserve financial records',async()=>{
+    const before=dbSnapshot();await button('Lock / Sign Out').click();await button('Unlock Hisab Vault').waitFor();await login();assert.deepEqual(dbSnapshot(),before);
+  });
+}
+
+async function supplierResetPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  const trial=()=>{const db=new DatabaseSync(mainDb,{readOnly:true});try{return db.prepare('SELECT account_id,SUM(debit_paise) AS debit,SUM(credit_paise) AS credit FROM journal_lines GROUP BY account_id ORDER BY account_id').all().map(r=>({...r}))}finally{db.close()}};
+  let historic;
+  await run('historical supplier payment updates payable exactly',async()=>{
+    const before=dbSnapshot();await openCustomer();await button('Add Payment').click();const d=page.getByRole('dialog');await d.locator('#pay-type').selectOption('paid');await d.locator('#pay-amt').fill('1.23');await d.locator('#pay-date').fill('2010-03-31');await button('Save Payment',d).click();await d.waitFor({state:'hidden'});
+    const after=dbSnapshot();historic=after.transactions.find(r=>!before.transactions.some(b=>b.id===r.id));assert.ok(historic);assert.equal(historic.amount_paise,123);assert.equal(after.customers.find(c=>c.name===customer).current_due_paise,before.customers.find(c=>c.name===customer).current_due_paise+123);
+  });if(!historic)return;
+  await run('supplier reset removes eligible history but preserves exact current rows and account totals',async()=>{
+    const before=dbSnapshot();const beforeTrial=trial();const db=new DatabaseSync(mainDb,{readOnly:true});try{await require('node:sqlite').backup(db,path.join(artifactDir,'supplier-reset-before.db'))}finally{db.close()}
+    await openCustomer();await button('Manage Records').click();const d=page.getByRole('dialog');await button('Preview Impact',d).click();const commit=button('Execute Permanent Cleanup',d);await commit.waitFor();await d.getByRole('checkbox').check();await d.getByPlaceholder('Owner PIN / Password *',{exact:true}).fill(pin);await d.getByPlaceholder('Type DELETE PERMANENTLY *',{exact:true}).fill('DELETE PERMANENTLY');await commit.click();await d.waitFor({state:'hidden'});
+    const after=dbSnapshot();assert.deepEqual(after.customers,before.customers);assert.equal(after.transactions.some(r=>r.id===historic.id),false);for(const tx of before.transactions.filter(r=>r.id!==historic.id))assert.deepEqual(after.transactions.find(r=>r.id===tx.id),tx);assert.deepEqual(trial(),beforeTrial);assert.deepEqual(after.receipts,before.receipts);assert.deepEqual(after.invoices,before.invoices);
+    report.supplierDeletedId=historic.id;
+  });
+  await run('repeated supplier cleanup preview has zero newly eligible details',async()=>{
+    const before=dbSnapshot();await openCustomer();await button('Manage Records').click();const d=page.getByRole('dialog');await button('Preview Impact',d).click();await d.getByText('Transactions:',{exact:false}).first().waitFor();assert.match(await d.innerText(),/Transactions:\s*0/);assert.deepEqual(dbSnapshot(),before);await d.getByRole('button',{name:'Close modal',exact:true}).click();await d.waitFor({state:'hidden'});
+  });
+}
+
+async function staleUiPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  await run('stale cleanup preview rejects after concurrent authenticated metadata update',async()=>{
+    await openCustomer();await button('Add Payment').click();let d=page.getByRole('dialog');await d.locator('#pay-type').selectOption('paid');await d.locator('#pay-amt').fill('2.34');await d.locator('#pay-date').fill('2010-03-31');await button('Save Payment',d).click();await d.waitFor({state:'hidden'});
+    const before=dbSnapshot();const db=new DatabaseSync(mainDb,{readOnly:true});let party;try{party={...db.prepare('SELECT * FROM customers WHERE name=?').get(customer)};await require('node:sqlite').backup(db,path.join(artifactDir,'stale-preview-before.db'))}finally{db.close()}
+    await button('Manage Records').click();d=page.getByRole('dialog');await button('Preview Impact',d).click();const commit=button('Execute Permanent Cleanup',d);await commit.waitFor();
+    // A second authenticated IPC client updates only synthetic notes, modelling a competing caller.
+    await page.evaluate(async ({party,pin})=>{
+      const invoke=window.__TAURI_INTERNALS__.invoke;const session=await invoke('cmd_login',{username:'business',password:pin});
+      try {await invoke('cmd_update_customer',{token:session.token,input:{id:party.id,name:party.name,phone:party.phone,businessName:party.business_name,gstNumber:party.gst_number,address:party.address,notes:'QA concurrent preview mutation'}})}
+      finally{await invoke('cmd_logout',{token:session.token})}
+    },{party,pin});
+    await d.getByRole('checkbox').check();await d.getByPlaceholder('Owner PIN / Password *',{exact:true}).fill(pin);await d.getByPlaceholder('Type DELETE PERMANENTLY *',{exact:true}).fill('DELETE PERMANENTLY');await commit.click();await page.getByText(/Database state changed since preview was generated/).first().waitFor();assert.deepEqual(dbSnapshot(),before);
+    await d.getByRole('button',{name:'Close modal',exact:true}).click();if(await button('Discard',d).count())await button('Discard',d).click();await d.waitFor({state:'hidden'});
+  });
+}
+
+async function multiSalePhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  if(process.env.HISAB_QA_ONLY==='persisted') {
+    await run('persisted multi-line sale exact net subtotal items taxes and journal',async()=>{
+      const db=new DatabaseSync(mainDb,{readOnly:true});try {
+        const txs=db.prepare("SELECT DISTINCT t.* FROM transactions t JOIN transaction_items i ON i.transaction_id=t.id WHERE i.name IN ('QA Multi Fan A','QA Multi Fan B')").all();assert.equal(txs.length,1);const t=txs[0];assert.equal(t.amount_paise,38677);assert.equal(t.subtotal_paise,31543);assert.equal(t.transportation_cost_paise,1234);assert.equal(t.discount_paise,567);assert.equal(t.cgst_paise,2950);assert.equal(t.sgst_paise,2950);assert.equal(t.igst_paise,0);
+        const items=db.prepare('SELECT name,qty_milli,unit,price_paise FROM transaction_items WHERE transaction_id=? ORDER BY line_order').all(t.id).map(r=>({...r}));assert.deepEqual(items,[{name:'QA Multi Fan A',qty_milli:2000,unit:'Pcs',price_paise:10025},{name:'QA Multi Fan B',qty_milli:1500,unit:'Carton',price_paise:8040}]);
+        const balance=db.prepare('SELECT SUM(debit_paise-credit_paise) AS n FROM journal_lines').get();assert.equal(balance.n,0);report.multiSaleId=t.id;
+      }finally{db.close()}
+    });return;
+  }
+
+  await run('two-line decimal sale transport discount GST and custom unit reconcile exactly',async()=>{
+    const before=dbSnapshot();await openCustomer();await button('Add Sale').click();const d=page.getByRole('dialog');await button('Add Product Line',d).click();await button('Add Product Line',d).click();await d.getByRole('button',{name:'Remove product line',exact:true}).last().click();assert.equal(await d.getByPlaceholder('Type or pick product name...').count(),2);
+    await d.getByPlaceholder('Type or pick product name...').nth(0).fill('QA Multi Fan A');await d.getByPlaceholder('Type or pick product name...').nth(1).fill('QA Multi Fan B');
+    const decimals=d.locator('input[inputmode=decimal]');await decimals.nth(0).fill('2');await decimals.nth(1).fill('100.25');await decimals.nth(2).fill('1.5');await decimals.nth(3).fill('80.40');
+    await d.getByLabel('Unit row 2',{exact:true}).selectOption('__CUSTOM__');await d.getByLabel('Custom unit row 2',{exact:true}).fill('Carton');
+    await d.locator('#sale-tr').fill('12.34');await d.locator('#sale-disc').fill('5.67');await d.locator('#sale-cgst').selectOption('9');await d.locator('#sale-sgst').selectOption('9');await d.locator('#sale-igst').selectOption('0');
+    assert.match(await d.innerText(),/386\.77/);assert.deepEqual(dbSnapshot(),before);
+    await button('Save Transaction',d).click();await d.waitFor({state:'hidden'});const after=dbSnapshot();const posted=after.transactions.find(t=>!before.transactions.some(b=>b.id===t.id));assert.ok(posted);assert.equal(posted.amount_paise,38677);assert.equal(after.transactions.length,before.transactions.length+1);
+    for(const party of before.customers)assert.equal(after.customers.find(p=>p.name===party.name).current_due_paise,party.current_due_paise+(party.name===customer?38677:0));
+    const db=new DatabaseSync(mainDb,{readOnly:true});try{const tx=db.prepare('SELECT subtotal_paise,transportation_cost_paise,discount_paise,cgst_paise,sgst_paise,igst_paise FROM transactions WHERE id=?').get(posted.id);assert.deepEqual({...tx},{subtotal_paise:31543,transportation_cost_paise:1234,discount_paise:567,cgst_paise:2950,sgst_paise:2950,igst_paise:0});const items=db.prepare('SELECT qty_milli,unit FROM transaction_items WHERE transaction_id=? ORDER BY rowid').all(posted.id);assert.deepEqual(items.map(r=>({...r})),[{qty_milli:2000,unit:'Pcs'},{qty_milli:1500,unit:'Carton'}]);}finally{db.close()}
+    assert.equal(after.journal.reduce((t,l)=>t+l.debit_paise-l.credit_paise,0),0);report.multiSaleId=posted.id;
+  });
+}
+
+async function paymentBoundariesPhase({ ready = false, only = process.env.HISAB_QA_ONLY } = {}) {
+  if (!ready) { assert.ok(fs.existsSync(mainDb));await launch();await login(); }
+  await run('negative payment and dirty cancellation preserve all financial records',async()=>{
+    const before=dbSnapshot();await openCustomer();await button('Add Payment').click();const d=page.getByRole('dialog');await d.locator('#pay-amt').fill('-5');await button('Save Payment',d).click();await page.getByText('Customer and positive amount required',{exact:true}).first().waitFor();assert.deepEqual(dbSnapshot(),before);await d.getByRole('button',{name:'Close modal',exact:true}).click();await d.getByRole('button',{name:'Close modal',exact:true}).click();assert.ok(await d.isVisible());await button('Keep Editing',d).click();assert.ok(await d.isVisible());assert.equal(await d.locator('#pay-amt').inputValue(),'-5');await d.getByRole('button',{name:'Close modal',exact:true}).click();await button('Discard',d).click();await d.waitFor({state:'hidden'});assert.deepEqual(dbSnapshot(),before);
+  });
+  if(!only) await run('double-click payment save creates exactly one intended posting',async()=>{
+    const before=dbSnapshot();await openCustomer();await button('Add Payment').click();const d=page.getByRole('dialog');await d.locator('#pay-amt').fill('100.01');await d.locator('#pay-notes').fill('QA double click payment');await button('Save Payment',d).dblclick();await d.waitFor({state:'hidden'});
+    const after=dbSnapshot();const added=after.transactions.filter(t=>!before.transactions.some(b=>b.id===t.id));assert.equal(added.length,1);assert.equal(added[0].amount_paise,10001);for(const party of before.customers)assert.equal(after.customers.find(p=>p.name===party.name).current_due_paise,party.current_due_paise-(party.name===customer?10001:0));assert.equal(after.journal.reduce((t,l)=>t+l.debit_paise-l.credit_paise,0),0);
+  });
+}
+
+async function sharedUiPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAAMIM/4EAAB/uBfsL2WiLAAAAAElFTkSuQmCC','base64');const sha=createHash('sha256').update(png).digest('hex');
+  const names=['QA Shared UI A','QA Shared UI B'];let attachmentPath;
+  const query=(sql,...args)=>{const db=new DatabaseSync(mainDb,{readOnly:true});try{return db.prepare(sql).all(...args).map(r=>({...r}))}finally{db.close()}};
+  const open=async name=>{await go('customers','Customers');await page.getByText(name,{exact:true}).first().click();await title(name).waitFor()};
+  await run('create two settled UI ledgers referencing exactly one shared receipt',async()=>{
+    for(const name of names) {
+      await addCustomer(name);await open(name);
+      for(const type of ['received','paid']) {
+        await button('Add Payment').click();const d=page.getByRole('dialog');await d.locator('#pay-type').selectOption(type);await d.locator('#pay-amt').fill('1.01');await d.locator('#pay-date').fill('2010-03-31');
+        if(type==='received') {await d.locator('input[type=file]').setInputFiles({name:'qa-shared-ui.png',mimeType:'image/png',buffer:png});await d.getByText('qa-shared-ui.png',{exact:false}).first().waitFor()}
+        await button('Save Payment',d).click();await Promise.race([d.waitFor({state:'hidden'}),button('Confirm Separate Payment',d).waitFor()]);if(await d.isVisible())await button('Confirm Separate Payment',d).click();await d.waitFor({state:'hidden'});
+      }
+    }
+    const attachments=query('SELECT id,relative_path FROM attachments WHERE sha256=?',sha);assert.equal(attachments.length,1);report.sharedAttachmentId=attachments[0].id;attachmentPath=path.resolve(data,'attachments',attachments[0].relative_path);assert.equal(createHash('sha256').update(fs.readFileSync(attachmentPath)).digest('hex'),sha);
+    assert.equal(query('SELECT id FROM transactions WHERE receipt_attachment_id=?',attachments[0].id).length,2);
+    const db=new DatabaseSync(mainDb,{readOnly:true});try{await require('node:sqlite').backup(db,path.join(artifactDir,'shared-ui-before.db'))}finally{db.close()}
+  });if(!attachmentPath)return;
+  for(let i=0;i<names.length;i++)await run('shared receipt reset '+(i+1)+' preserves protected rows and correct file lifetime',async()=>{
+    const before=dbSnapshot();const ids=query('SELECT t.id FROM transactions t JOIN customers c ON c.id=t.customer_id WHERE c.name=?',names[i]).map(r=>r.id);assert.equal(ids.length,2);
+    await open(names[i]);await button('Manage Records').click();const d=page.getByRole('dialog');await d.getByRole('button',{name:/B\. Fresh Start/}).click();await button('Preview Impact',d).click();const commit=button('Execute Permanent Cleanup',d);await commit.waitFor();await d.getByRole('checkbox').check();await d.getByPlaceholder('Owner PIN / Password *',{exact:true}).fill(pin);await d.getByPlaceholder('Type DELETE PERMANENTLY *',{exact:true}).fill('DELETE PERMANENTLY');await commit.click();await d.waitFor({state:'hidden'});
+    const after=dbSnapshot();assert.deepEqual(after.customers,before.customers);for(const id of ids)assert.equal(after.transactions.some(r=>r.id===id),false);for(const tx of before.transactions.filter(r=>!ids.includes(r.id)))assert.deepEqual(after.transactions.find(r=>r.id===tx.id),tx);
+    const totals=rows=>rows.reduce((a,r)=>[a[0]+r.debit_paise,a[1]+r.credit_paise],[0,0]);assert.deepEqual(totals(after.journal),totals(before.journal));
+    if(i===0){assert.equal(createHash('sha256').update(fs.readFileSync(attachmentPath)).digest('hex'),sha);assert.equal(query('SELECT id FROM attachments WHERE sha256=?',sha).length,1)}else{assert.equal(fs.existsSync(attachmentPath),false);assert.equal(query('SELECT id FROM attachments WHERE sha256=?',sha).length,0)}
+  });
+}
+
+async function workerCleanupPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  const query=(sql,...args)=>{const db=new DatabaseSync(mainDb,{readOnly:true});try{return db.prepare(sql).all(...args).map(r=>({...r}))}finally{db.close()}};
+  const name='QA Carry Cleanup Worker';let id;
+  const open=async()=>{await go('labour','Payroll & Attendance');await page.getByRole('row').filter({hasText:name}).getByTitle('Manage Worker Records & Ledger Reset',{exact:true}).click();return page.getByRole('dialog')};
+  const execute=async d=>{await d.getByRole('checkbox').check();await d.getByPlaceholder('Owner PIN *',{exact:true}).fill(pin);await d.getByPlaceholder('Type DELETE PERMANENTLY *',{exact:true}).fill('DELETE PERMANENTLY');await button('Execute Cleanup',d).click();await d.waitFor({state:'hidden'})};
+  await run('worker historical advance creates exact independent liability',async()=>{
+    await go('labour','Payroll & Attendance');await button('Add Worker').click();let d=page.getByRole('dialog');await d.locator('#w-name').fill(name);await d.locator('#w-sal').fill('500.25');await button('Save Worker',d).click();await d.waitFor({state:'hidden'});
+    id=query('SELECT id FROM labour_staff WHERE name=?',name)[0].id;
+    await page.getByRole('row').filter({hasText:name}).getByTitle('Give Advance',{exact:true}).click();d=page.getByRole('dialog');await d.locator('#adv-amt').fill('25.05');await d.locator('#adv-date').fill('2010-03-31');await button('Record Advance',d).click();await d.waitFor({state:'hidden'});assert.deepEqual(query('SELECT amount_paise,is_reversed FROM labour_advance_entries WHERE staff_id=?',id),[{amount_paise:2505,is_reversed:0}]);
+  });if(!id)return;
+  await run('worker cutoff cleanup deletes only eligible advance and preserves carry and account totals',async()=>{
+    const before=dbSnapshot();const protectedRows=query('SELECT * FROM labour_advance_entries WHERE staff_id<>? ORDER BY id',id);const gross=()=>query('SELECT account_id,SUM(debit_paise) debit,SUM(credit_paise) credit FROM journal_lines GROUP BY account_id ORDER BY account_id');const accounts=gross();
+    const d=await open();await d.getByRole('button',{name:/^Delete Before Date/}).click();await d.locator('input[type=date]').fill('2011-01-01');await button('Preview Impact',d).click();await button('Execute Cleanup',d).waitFor();await execute(d);
+    assert.equal(query('SELECT id FROM labour_advance_entries WHERE staff_id=?',id).length,0);assert.equal(query('SELECT opening_net_balance_paise n FROM labour_staff WHERE id=?',id)[0].n,-2505);assert.deepEqual(query('SELECT * FROM labour_advance_entries WHERE staff_id<>? ORDER BY id',id),protectedRows);assert.deepEqual(gross(),accounts);
+    const after=dbSnapshot();for(const key of ['customers','transactions','expenses','attendance','payroll','invoices','receipts','workers'])assert.deepEqual(after[key],before[key],key);
+  });
+  await run('repeated worker reset preserves advance carry and permanent deletion remains blocked',async()=>{
+    const before=dbSnapshot();let d=await open();await button('Preview Impact',d).click();await button('Execute Cleanup',d).waitFor();await execute(d);assert.equal(query('SELECT opening_net_balance_paise n FROM labour_staff WHERE id=?',id)[0].n,-2505);assert.deepEqual(dbSnapshot(),before);
+    d=await open();await d.getByRole('button',{name:/^Delete Worker/}).click();await button('Preview Impact',d).click();await d.getByText(/^Records to remove:/).waitFor();assert.equal(await button('Execute Cleanup',d).count(),0);await d.getByRole('button',{name:'Close modal',exact:true}).click();await d.waitFor({state:'hidden'});
+  });
+  await run('eligible zero-balance worker permanent deletion preserves all unrelated workers and financial records',async()=>{
+    const blank='QA Empty Delete Worker';await go('labour','Payroll & Attendance');await button('Add Worker').click();let d=page.getByRole('dialog');await d.locator('#w-name').fill(blank);await d.locator('#w-sal').fill('321.09');await button('Save Worker',d).click();await d.waitFor({state:'hidden'});const wid=query('SELECT id FROM labour_staff WHERE name=?',blank)[0].id;
+    const before=dbSnapshot();const protectedRows=query('SELECT * FROM labour_staff WHERE id<>? ORDER BY id',wid);await page.getByRole('row').filter({hasText:blank}).getByTitle('Manage Worker Records & Ledger Reset',{exact:true}).click();d=page.getByRole('dialog');await d.getByRole('button',{name:/^Delete Worker/}).click();await button('Preview Impact',d).click();await button('Execute Cleanup',d).waitFor();await execute(d);
+    assert.equal(query('SELECT id FROM labour_staff WHERE id=?',wid).length,0);assert.equal(query('SELECT id FROM labour_wage_history WHERE labour_id=?',wid).length,0);assert.deepEqual(query('SELECT * FROM labour_staff WHERE id<>? ORDER BY id',wid),protectedRows);const after=dbSnapshot();assert.deepEqual(after.workers,before.workers.filter(r=>r.name!==blank));for(const key of Object.keys(before).filter(k=>k!=='workers'))assert.deepEqual(after[key],before[key],key);
+  });
+}
+
+async function payrollStatesPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  const name='QA Half Day Worker';let id;
+  const query=(sql,...args)=>{const db=new DatabaseSync(mainDb,{readOnly:true});try{return db.prepare(sql).all(...args).map(r=>({...r}))}finally{db.close()}};
+  const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+  await run('bulk attendance four states retain a single row and exact half-paise rounding',async()=>{
+    await go('labour','Payroll & Attendance');let d;if(!process.env.HISAB_QA_ONLY){await button('Add Worker').click();d=page.getByRole('dialog');await d.locator('#w-name').fill(name);await d.locator('#w-sal').fill('500.25');await button('Save Worker',d).click();await d.waitFor({state:'hidden'})}id=query('SELECT id FROM labour_staff WHERE name=?',name)[0].id;
+    const otherAttendance=()=>query('SELECT * FROM labour_attendance WHERE labour_id<>? ORDER BY id',id).map(({updated_at,...row})=>row);const protectedRows=otherAttendance();
+    for(const [label,status] of [['Present','present'],['Absent','absent'],['Unmarked','unmarked'],['Half Day','half_day']]) {
+      await button("Mark Today's Attendance").click();d=page.getByRole('dialog');await d.locator('#bulk-att-search').fill(name);await d.getByRole('group',{name:'Attendance for '+name,exact:true}).getByRole('button',{name:label,exact:true}).click();await button('Save Attendance',d).click();await d.waitFor({state:'hidden'});
+      const rows=query('SELECT status,daily_rate_snapshot_paise rate FROM labour_attendance WHERE labour_id=? AND att_date=?',id,today);if(status==='unmarked')assert.deepEqual(rows,[]);else assert.deepEqual(rows,[{status,rate:50025}]);assert.deepEqual(otherAttendance(),protectedRows);
+    }
+    const row=page.getByRole('row').filter({hasText:name});assert.match(await row.innerText(),/250\.13/);
+  });if(!id)return;
+  await run('half-day wage payment and reversal preserve original and exact net liability',async()=>{
+    await go('labour','Payroll & Attendance');let row=page.getByRole('row').filter({hasText:name});await row.getByTitle('Pay Wages',{exact:true}).click();let d=page.getByRole('dialog');assert.equal(Number(await d.locator('#p-amt').inputValue()),250.13);await button('Confirm Wage Payment',d).click();await d.waitFor({state:'hidden'});
+    const payments=query('SELECT id,net_paid_paise,is_reversed FROM labour_payments WHERE labour_id=?',id);assert.equal(payments.length,1);assert.equal(payments[0].net_paid_paise,25013);assert.equal(payments[0].is_reversed,0);
+    await row.getByTitle('Worker Details & Statement',{exact:true}).click();d=page.getByRole('dialog');await d.getByTitle('Reverse Payment',{exact:true}).click();await toast('Wage payment reversed cleanly');assert.deepEqual(query('SELECT id,net_paid_paise,is_reversed FROM labour_payments WHERE labour_id=?',id),[{...payments[0],is_reversed:1}]);assert.ok(query('SELECT source_type FROM journal_entries WHERE source_id=?',payments[0].id).some(r=>r.source_type==='LABOUR_PAYMENT_REV'));assert.equal(await d.getByTitle('Reverse Payment',{exact:true}).count(),0);await d.getByRole('button',{name:'Close modal',exact:true}).click();await d.waitFor({state:'hidden'});assert.match(await row.innerText(),/250\.13/);assert.equal(dbSnapshot().journal.reduce((sum,r)=>sum+r.debit_paise-r.credit_paise,0),0);
+  });
+  await run('worker profile edit and archive preserve outstanding wages and original history',async()=>{
+    await go('labour','Payroll & Attendance');const row=page.getByRole('row').filter({hasText:name});await row.getByTitle('Edit Worker Profile',{exact:true}).click();const d=page.getByRole('dialog');await d.locator('#w-role').fill('QA half-day operator');await button('Save Worker',d).click();await d.waitFor({state:'hidden'});assert.equal(query('SELECT role FROM labour_staff WHERE id=?',id)[0].role,'QA half-day operator');const before=dbSnapshot();const att=query('SELECT * FROM labour_attendance WHERE labour_id=? ORDER BY id',id);const pays=query('SELECT * FROM labour_payments WHERE labour_id=? ORDER BY id',id);await row.getByTitle('Archive Worker',{exact:true}).click();await toast('Worker archived');assert.equal(query('SELECT is_active FROM labour_staff WHERE id=?',id)[0].is_active,0);assert.deepEqual(query('SELECT * FROM labour_attendance WHERE labour_id=? ORDER BY id',id),att);assert.deepEqual(query('SELECT * FROM labour_payments WHERE labour_id=? ORDER BY id',id),pays);assert.deepEqual(dbSnapshot(),before);await row.waitFor({state:'hidden'});
+  });
+}
+
+async function authSettingsPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  const alternate='QA-Rotated#20261205';
+  const account=()=>{const db=new DatabaseSync(mainDb,{readOnly:true});try{return {...db.prepare('SELECT password_hash,failed_attempts FROM auth_account').get()}}finally{db.close()}};
+  await run('wrong current password and same-password rejection preserve credential and financial records',async()=>{
+    await go('settings','Business Settings');const before=dbSnapshot(),hash=account().password_hash;
+    await page.getByPlaceholder('Current PIN',{exact:true}).fill('IncorrectSynthetic#1');await page.getByPlaceholder('New PIN (6+)',{exact:true}).fill(alternate);await button('Update PIN').click();await page.getByText('Current password is incorrect',{exact:false}).first().waitFor();assert.equal(account().password_hash,hash);assert.equal(account().failed_attempts,1);assert.deepEqual(dbSnapshot(),before);
+    await page.getByPlaceholder('Current PIN',{exact:true}).fill(pin);await page.getByPlaceholder('New PIN (6+)',{exact:true}).fill(pin);await button('Update PIN').click();await page.getByText('New password must differ from current password',{exact:false}).first().waitFor();assert.equal(account().password_hash,hash);assert.deepEqual(dbSnapshot(),before);
+  });
+  await run('UI password rotation revokes competing session and restored password reauthenticates',async()=>{
+    const before=dbSnapshot();await page.evaluate(async pin=>{const s=await window.__TAURI_INTERNALS__.invoke('cmd_login',{username:'business',password:pin});window.__hisabCompetingToken=s.token},pin);
+    const hash=account().password_hash;await page.getByPlaceholder('Current PIN',{exact:true}).fill(pin);await page.getByPlaceholder('New PIN (6+)',{exact:true}).fill(alternate);await button('Update PIN').click();await toast('Password / PIN updated');assert.notEqual(account().password_hash,hash);assert.equal(account().failed_attempts,0);
+    const revoked=await page.evaluate(async()=>{try{await window.__TAURI_INTERNALS__.invoke('cmd_get_business_profile',{token:window.__hisabCompetingToken});return false}catch(error){return JSON.parse(String(error)).code==='UNAUTHORIZED'}finally{delete window.__hisabCompetingToken}});assert.equal(revoked,true);
+    await button('Lock / Sign Out').click();await button('Unlock Hisab Vault').waitFor();await page.getByPlaceholder('Enter password').fill(alternate);await button('Unlock Hisab Vault').click();await button('Lock / Sign Out').waitFor();await go('settings','Business Settings');
+    await page.getByPlaceholder('Current PIN',{exact:true}).fill(alternate);await page.getByPlaceholder('New PIN (6+)',{exact:true}).fill(pin);await button('Update PIN').click();await toast('Password / PIN updated');await button('Lock / Sign Out').click();await button('Unlock Hisab Vault').waitFor();await login();assert.deepEqual(dbSnapshot(),before);
+  });
+}
+
+// Runs only after the normal bootstrap has created a fresh, isolated dataset.
+async function partyCutoffPhase() {
+  const target = 'QA Cutoff Target';
+  const other = 'QA Cutoff Protected Party';
+  const cutoff = '2011-01-01';
+  const query = (sql, ...args) => {
+    const db = new DatabaseSync(mainDb, { readOnly: true });
+    try { return db.prepare(sql).all(...args).map(row => ({ ...row })); }
+    finally { db.close(); }
+  };
+  const openParty = async name => {
+    await go('customers', 'Customers');
+    await page.getByText(name, { exact: true }).first().click();
+    await title(name).waitFor();
+  };
+  const sale = async (date, price) => {
+    await button('Add Sale').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByPlaceholder('Type or pick product name...').fill('QA Cutoff Fan');
+    const fields = dialog.locator('input[inputmode=decimal]');
+    await fields.nth(0).fill('1');
+    await fields.nth(1).fill(price);
+    await dialog.locator('#sale-date').fill(date);
+    await button('Save Transaction', dialog).click();
+    await dialog.waitFor({ state: 'hidden' });
+  };
+  const payment = async amount => {
+    await button('Add Payment').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.locator('#pay-amt').fill(amount);
+    await dialog.locator('#pay-date').fill('2010-07-01');
+    await button('Save Payment', dialog).click();
+    await dialog.waitFor({ state: 'hidden' });
+  };
+
+  const seeded = await run('seed isolated party cutoff fixture through normal UI', async () => {
+    await addCustomer(target, '50');
+    await addCustomer(other, '17');
+    await openParty(target);
+    await sale('2010-06-01', '120');
+    await sale(cutoff, '30');
+    await payment('25');
+    await openParty(other);
+    await payment('2');
+  });
+  if (!seeded) return;
+
+  await run('party cutoff deletes exactly eligible IDs and preserves financial state on repeat', async () => {
+    const { id } = query('SELECT id FROM customers WHERE name=?', target)[0];
+    const rows = () => query("SELECT * FROM transactions WHERE customer_id<>? OR category<>'OPENING' ORDER BY id", id);
+    const original = rows();
+    const eligible = original.filter(row => row.customer_id === id && row.tx_date < cutoff);
+    assert.deepEqual(eligible.map(row => [row.category, row.amount_paise]).sort(), [['PAYMENT', 2500], ['SALE', 12000]]);
+    const eligibleIds = new Set(eligible.map(row => row.id));
+    const protectedRows = original.filter(row => !eligibleIds.has(row.id));
+    assert.equal(protectedRows.length, 3);
+    const before = dbSnapshot();
+    assert.deepEqual(before.customers, [
+      {name: other, current_due_paise: 1700 - 200},
+      {name: target, current_due_paise: 5000 + 12000 - 2500 + 3000},
+    ]);
+    const gross = () => query('SELECT account_id, SUM(debit_paise) debit, SUM(credit_paise) credit FROM journal_lines GROUP BY account_id ORDER BY account_id');
+    const accounts = gross();
+    assert.equal(accounts.reduce((sum, row) => sum + row.debit - row.credit, 0), 0);
+    const items = () => query('SELECT * FROM transaction_items ORDER BY id');
+    const protectedItems = items().filter(row => !eligibleIds.has(row.transaction_id));
+    assert.equal(protectedItems.length, 1);
+    for (const count of [2, 0]) {
+      await openParty(target);
+      await button('Manage Records').click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByRole('button', { name: /^C\. Delete Before Cutoff Date/ }).click();
+      await dialog.locator('input[type=date]').fill(cutoff);
+      await button('Preview Impact', dialog).click();
+      const execute = button('Execute Permanent Cleanup', dialog);
+      await execute.waitFor();
+      assert.match(await dialog.innerText(), new RegExp('Transactions:\\s*' + count + '\\b'));
+      await dialog.getByRole('checkbox').check();
+      await dialog.getByPlaceholder('Owner PIN / Password *', { exact: true }).fill(pin);
+      await dialog.getByPlaceholder('Type DELETE PERMANENTLY *', { exact: true }).fill('DELETE PERMANENTLY');
+      await execute.click();
+      await dialog.waitFor({ state: 'hidden' });
+      const after = dbSnapshot();
+      assert.deepEqual(rows(), protectedRows);
+      assert.deepEqual(items(), protectedItems);
+      assert.deepEqual(query("SELECT doc_kind, amount_paise FROM transactions WHERE customer_id=? AND category='OPENING'", id),
+        [{doc_kind: 'OPENING_RECEIVABLE', amount_paise: 5000 + 12000 - 2500}]);
+      assert.deepEqual(gross(), accounts);
+      for (const key of ['customers', 'workers', 'attendance', 'payroll', 'expenses', 'invoices', 'receipts']) {
+        assert.deepEqual(after[key], before[key], key);
+      }
+    }
+    return { deletedIds: [...eligibleIds], protectedIds: protectedRows.map(row => row.id), carryPaise: 14500, repeatedDeleted: 0 };
+  });
+}
+
 async function main() {
+  if(phase==='auth-settings') return authSettingsPhase();
+  if(phase==='payroll-states') return payrollStatesPhase();
+  if(phase==='worker-cleanup') return workerCleanupPhase();
+  if(phase==='shared-ui') return sharedUiPhase();
+  if(phase==='payment-boundaries') return paymentBoundariesPhase();
+  if(phase==='multi-sale') return multiSalePhase();
+  if(phase==='stale-ui') return staleUiPhase();
+  if(phase==='supplier-reset') return supplierResetPhase();
+  if(phase==='settings') return settingsPhase();
+  if(phase==='response-check') return responseCheckPhase();
   if(phase==='resources') return resourcesPhase();
   if(phase==='recovery-guards') return recoveryGuardsPhase();
   if(phase==='ipc-negative') return ipcNegativePhase();
@@ -560,6 +887,13 @@ async function main() {
     return {startupMs};
   });
   if(!startup) return;
+  if(phase==='party-cutoff') {
+    await partyCutoffPhase();
+    if (report.cases.some(c => c.status === 'FAIL')) return;
+    await paymentBoundariesPhase({ ready: true, only: 'negative' });
+    await exportsPhase({ ready: true, only: 'fix' });
+    return;
+  }
   const routes=[['customers','Customers'],['sales','Sales & Product Transactions'],['payments','Payments'],
     ['expenses','Business Expenses'],['labour','Payroll & Attendance'],['invoice','Invoices'],
     ['analytics','Business Analysis'],['settings','Business Settings'],['dashboard','Dashboard']];

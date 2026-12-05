@@ -1074,6 +1074,29 @@ describe("Modal, QuickNavModal and ShortcutHelpModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps failed-submit drafts protected and requires explicit discard after repeated close", () => {
+    const onClose = vi.fn();
+    wrap(
+      <Modal open title="Rejected Entry" onClose={onClose}>
+        <form onSubmit={(event) => event.preventDefault()} aria-label="Rejected form">
+          <input aria-label="Draft amount" defaultValue="100" />
+          <button type="submit">Try Save</button>
+        </form>
+      </Modal>
+    );
+    fireEvent.input(screen.getByLabelText("Draft amount"), { target: { value: "-5" } });
+    fireEvent.submit(screen.getByRole("form", { name: "Rejected form" }));
+    fireEvent.click(screen.getByLabelText("Close modal"));
+    expect(screen.getByText(/Unsaved changes/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Close modal"));
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Keep Editing" }));
+    expect(screen.getByLabelText("Draft amount")).toHaveValue("-5");
+    fireEvent.click(screen.getByLabelText("Close modal"));
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("opens QuickNavModal on Ctrl+K and ShortcutHelpModal on F1", async () => {
     wrap(
       <>

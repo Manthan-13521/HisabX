@@ -230,7 +230,7 @@ fn all_pdf_and_xlsx_exports_succeed_with_expected_columns_and_totals() {
             assert_valid_hisab_pdf(&report_exports::export_worker_statement_pdf(conn, &worker_id)?);
             assert_valid_xlsx(&report_exports::export_worker_statement_xlsx(conn, &worker_id)?);
 
-            for sec in ["overview", "pnl", "cashflow", "balances", "sales"] {
+            for sec in ["overview", "pnl", "cashflow", "balances", "expenses", "payroll", "sales"] {
                 let inp = AnalysisExportInput {
                     section: sec.into(),
                     start_date: Some("2026-04-01".into()),

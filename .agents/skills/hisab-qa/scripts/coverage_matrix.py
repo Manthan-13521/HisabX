@@ -36,5 +36,5 @@ for key,items in [('commands',commands),('controls',controls)]:
         if item['id'] in old:
             for field in ['status','reason','paths','evidence','frontend_wrappers','ui_call_sites']:
                 if field in old[item['id']]:item[field]=old[item['id']][field]
-result={'schema':1,'scope':'FAIL denotes an unmet coverage requirement unless explicitly identified as a product defect. UI discovery must supplement source inventory; command receipt alone does not prove all paths.','commands':commands,'controls':controls,'requirements':previous.get('requirements',[])}
+result={**previous,'schema':1,'scope':'FAIL denotes an unmet coverage requirement unless explicitly identified as a product defect. UI discovery must supplement source inventory; command receipt alone does not prove all paths.','commands':commands,'controls':controls,'requirements':previous.get('requirements',[])}
 a.output.write_text(json.dumps(result,indent=2)+'\n');print(f'Coverage inventory: {len(commands)} commands, {len(controls)} source control sites')

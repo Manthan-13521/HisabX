@@ -19,7 +19,7 @@ export function Modal({ open, onClose, title, maxWidthClass = "max-w-lg", childr
   onCloseRef.current = onClose;
 
   const attemptClose = () => {
-    if (dirtyRef.current && !confirmDiscard) {
+    if (dirtyRef.current) {
       setConfirmDiscard(true);
       return;
     }
@@ -71,10 +71,6 @@ export function Modal({ open, onClose, title, maxWidthClass = "max-w-lg", childr
       }}
       onInput={() => {
         dirtyRef.current = true;
-        setConfirmDiscard(false);
-      }}
-      onSubmit={() => {
-        dirtyRef.current = false;
         setConfirmDiscard(false);
       }}
       className={`m-auto w-[calc(100%-2rem)] ${maxWidthClass} bg-surface border border-border rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col p-0 text-foreground backdrop:bg-black/60 backdrop:backdrop-blur-sm`}

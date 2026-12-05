@@ -891,3 +891,130 @@ fn shared_receipt_survives_first_party_reset_and_is_removed_after_last_reference
         assert!(hisab_desktop_lib::db::verify_foreign_keys(&conn).unwrap());
     }
 }
+
+#[test]
+fn party_cutoff_consolidates_opening_and_preserves_exact_accounting_on_repeat() {
+    let (_dir, paths, mut conn, account_id) = setup_isolated_db();
+    let party = |db: &mut Connection, name: &str, opening| {
+        create_customer(db, CreateCustomerInput {
+            name: name.into(), phone: None, business_name: None, gst_number: None,
+            address: None, notes: None, opening_balance_paise: Some(opening),
+            opening_date: Some("2009-12-01".into()),
+        }).unwrap()
+    };
+    let target = party(&mut conn, "Cutoff target", 5000);
+    let protected = party(&mut conn, "Other party", 1700);
+    let sale = |db: &mut Connection, date: &str, amount, cost| {
+        post_sale(db, PostSaleInput {
+            customer_id: target.id.clone(), sale_type: "sent".into(),
+            items: vec![SaleItemInput {
+                product_id: None, name: "Test fan".into(), unit: "Pcs".into(),
+                qty_milli: 1000, price_paise: amount, discount_paise: 0,
+                tax_bps: 0, hsn_code: "".into(), direct_cost_paise: Some(cost),
+            }],
+            transportation_cost_paise: 0, bill_discount_paise: 0,
+            cgst_paise: 0, sgst_paise: 0, igst_paise: 0, paid_amount_paise: 0,
+            payment_method: None, reference_no: "".into(), date: Some(date.into()),
+            notes: "".into(), receipt_attachment_id: None,
+            idempotency_key: format!("party-cutoff-sale-{date}"),
+        }).unwrap().tx_id
+    };
+    let payment = |db: &mut Connection, customer: &str, amount| {
+        create_payment(db, CreatePaymentInput {
+            customer_id: customer.into(), payment_type: "received".into(),
+            amount_paise: amount, payment_method: "cash".into(), reference_no: "".into(),
+            date: Some("2010-07-01".into()), notes: None, receipt_attachment_id: None,
+            idempotency_key: format!("party-cutoff-payment-{customer}"), allow_duplicate: false,
+        }).unwrap().0.id
+    };
+
+    let old_sale = sale(&mut conn, "2010-06-01", 12_000, 7000);
+    let old_payment = payment(&mut conn, &target.id, 2500);
+    let boundary_sale = sale(&mut conn, "2011-01-01", 3000, 1800);
+    let other_payment = payment(&mut conn, &protected.id, 200);
+    let non_openings = |db: &Connection| -> Vec<(String, String, String, i64)> {
+        db.prepare("SELECT id, customer_id, tx_date, amount_paise FROM transactions WHERE category <> 'OPENING' ORDER BY id")
+            .unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let item = |db: &Connection, id: &str| -> Vec<(i64, i64, i64)> {
+        db.prepare("SELECT id, qty_milli, price_paise FROM transaction_items WHERE transaction_id=?1 ORDER BY id")
+            .unwrap().query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let balances = |db: &Connection| {
+        [get_customer_by_id(db, &target.id).unwrap().current_due_paise,
+         get_customer_by_id(db, &protected.id).unwrap().current_due_paise]
+    };
+    let original_rows = non_openings(&conn);
+    assert_eq!(original_rows.len(), 4);
+    let kept_rows: Vec<_> = original_rows.into_iter()
+        .filter(|r| r.0 == boundary_sale || r.0 == other_payment).collect();
+    assert_eq!(kept_rows.len(), 2);
+    let kept_item = item(&conn, &boundary_sale);
+    assert_eq!(kept_item.len(), 1);
+    assert_eq!(item(&conn, &old_sale).len(), 1);
+
+    // Independent oracle from the four postings and the two opening balances.
+    let expected_carry = 5000 + 12_000 - 2500;
+    let expected_due = [expected_carry + 3000, 1700 - 200];
+    assert_eq!(balances(&conn), expected_due);
+    let reports = |db: &Connection| {
+        [
+            (None, None, 15_000, 8800, 2700),
+            (Some("2010-01-01"), Some("2010-12-31"), 12_000, 7000, 2700),
+            (Some("2011-01-01"), Some("2011-12-31"), 3000, 1800, 0),
+        ].map(|(start, end, revenue, cost, cash)| {
+            let pnl = get_profit_and_loss(db, start, end).unwrap();
+            let flow = get_cash_flow(db, start, end).unwrap();
+            assert_eq!(pnl.sales_revenue_paise, revenue);
+            assert_eq!(pnl.recorded_direct_cost_paise, cost);
+            assert_eq!(pnl.net_profit_paise, revenue - cost);
+            assert_eq!(flow.total_cash_in_paise, cash);
+            assert_eq!(flow.total_cash_out_paise, 0);
+            assert_eq!(flow.net_cash_flow_paise, cash);
+            (serde_json::to_value(pnl).unwrap(), serde_json::to_value(flow).unwrap())
+        })
+    };
+    let before_reports = reports(&conn);
+    let before_trial = get_trial_balance(&conn, None).unwrap();
+    assert!(before_trial.is_balanced);
+    let before_trial = serde_json::to_value(before_trial).unwrap();
+
+    for expected_deleted in [2, 0] {
+        let preview = preview_cleanup(&conn, CleanupPreviewRequest {
+            operation: "DELETE_CUSTOMER_BEFORE_DATE".into(),
+            customer_id: Some(target.id.clone()), cutoff_date: Some("2011-01-01".into()),
+            period_key: None, period_label: None, start_date: None, end_date: None, notes: None,
+        }).unwrap();
+        assert!(preview.can_execute, "{:?}", preview.blockers);
+        assert_eq!(preview.transactions_to_delete, expected_deleted);
+        let result = execute_cleanup(&mut conn, &paths, &account_id, CleanupExecuteRequest {
+            preview_id: preview.preview_id, pin: "OwnerPin@2026".into(),
+            confirmation_phrase: CONFIRMATION_PHRASE.into(), acknowledge_backup_copies: true,
+        }).unwrap();
+        assert_eq!(result.deleted_transactions, expected_deleted);
+        assert_eq!(result.balance_mismatches, 0);
+        assert!(result.trial_balance_ok);
+        assert_eq!(non_openings(&conn), kept_rows);
+        for id in [&old_sale, &old_payment] {
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM transactions WHERE id=?1", [id],
+                |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
+        assert!(item(&conn, &old_sale).is_empty());
+        assert_eq!(item(&conn, &boundary_sale), kept_item);
+        let openings: Vec<(String, String, i64)> = conn.prepare(
+            "SELECT customer_id, doc_kind, amount_paise FROM transactions WHERE category='OPENING' ORDER BY amount_paise"
+        ).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(openings, vec![
+            (protected.id.clone(), "OPENING_RECEIVABLE".into(), 1700),
+            (target.id.clone(), "OPENING_RECEIVABLE".into(), expected_carry),
+        ]);
+        assert_eq!(balances(&conn), expected_due);
+        assert_eq!(serde_json::to_value(get_trial_balance(&conn, None).unwrap()).unwrap(), before_trial);
+        assert_eq!(reports(&conn), before_reports);
+        hisab_desktop_lib::db::verify_db_integrity(&conn).unwrap();
+        assert!(hisab_desktop_lib::db::verify_foreign_keys(&conn).unwrap());
+    }
+}

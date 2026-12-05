@@ -1802,6 +1802,33 @@ pub fn export_analysis_xlsx(
                 totals: None,
                 empty_note: "No product sales.",
             },
+            XlsxSheetSpec {
+                name: "Expense Analysis".into(),
+                title: format!("{} — Expense Analysis", biz.name),
+                subtitle: format!("Period: {}", period),
+                widths: vec![38.0, 18.0],
+                headers: vec!["Expense Line", "Amount (INR)"],
+                rows: vec![
+                    vec![XlsxCell::Text("Total Expenses".into()), XlsxCell::InrPaise(data.expense_summary.total_amount_paise)],
+                    vec![XlsxCell::Text("Paid Expenses".into()), XlsxCell::InrPaise(data.expense_summary.paid_amount_paise)],
+                    vec![XlsxCell::Text("Unpaid Expenses".into()), XlsxCell::InrPaise(data.expense_summary.unpaid_amount_paise)],
+                ],
+                totals: None, empty_note: "No expenses in period.",
+            },
+            XlsxSheetSpec {
+                name: "Payroll Analysis".into(),
+                title: format!("{} — Payroll Analysis", biz.name),
+                subtitle: format!("Period: {}", period),
+                widths: vec![38.0, 18.0],
+                headers: vec!["Payroll Line", "Amount (INR)"],
+                rows: vec![
+                    vec![XlsxCell::Text("Payroll Expense (Period)".into()), XlsxCell::InrPaise(pnl.payroll_expenses_paise)],
+                    vec![XlsxCell::Text("Salary Paid (Period)".into()), XlsxCell::InrPaise(cf.payroll_payments_paise)],
+                    vec![XlsxCell::Text("Advances Paid (Period)".into()), XlsxCell::InrPaise(cf.payroll_advances_paise)],
+                    vec![XlsxCell::Text("Staff Outstanding Due".into()), XlsxCell::InrPaise(data.payroll_summary.total_due_paise)],
+                ],
+                totals: None, empty_note: "No payroll activity in period.",
+            },
         ],
     )
 }

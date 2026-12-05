@@ -92,3 +92,26 @@ Executed against the installed native x64 binary (`HISAB_DATA_DIR` isolated, `HI
   4. **GNU `cargo test` Runner (`0xc0000139`)**: MinGW UCRT test harness entrypoint quirk (mitigated by 74-test prior suite + 55/55 native UI execution).
 
 - **Final Decision**: **CONDITIONAL GO (Native Windows x64 GNU Build Verified)**
+
+## 7. Merged MSVC release closure — 6 December 2026 IST
+
+The Mac working tree was preserved before a fast-forward to `04a26c6cd456dbf0b77e3bf01b516cb12a347dea`. The merged source retains the native Windows junction guards and the Mac payment draft and analysis export fixes. Sections 1–6 remain the historical native AMD GNU acceptance record. Its 55 real UI cases, NSIS lifecycle, NTFS junction checks and Credential Manager results apply to that build.
+
+| Check | Result and evidence |
+|---|---|
+| Fresh party cutoff, production services | **PASS.** The prior replay reused a dataset whose eligible payment had already been deleted. Its first assertion also expected the old opening entry to survive a cleanup that consolidates opening entries. The new test generates fresh sales, payments and opening balances. It removes exactly the two eligible IDs, preserves the cutoff-day sale and other party's historical payment, and verifies the remaining item rows, per-account trial balance, and all-time and date-bounded P&L and cash flow. |
+| Cutoff oracle in paise | **PASS.** Opening 5,000 + old sale 12,000 − old receipt 2,500 = 14,500 carried forward. The cutoff-day sale adds 3,000 for due of 17,500. The other party remains at 1,500 due. Revenue is 15,000, direct cost is 8,800, and net cash flow is 2,700. Repeat cleanup removes zero detail rows and preserves these values. Cleanup audit metadata and the target opening row identity can change on repeat. |
+| Standard regression | **PASS.** Rust release workspace suite **77 passed, 0 failed, 4 ignored**. The four opt-in checks are disk exhaustion, archive ceiling, million-record scale, and fourteen-year payroll history. TypeScript passed, and Vitest passed **25/25**. |
+| Targeted Windows Playwright | **PASS, 6/6** on Windows 11 ARM with the exact x64 payload extracted from this installer. Fresh PIN rotation, UI fixture creation, exact cutoff/repeat, failed-payment draft protection, Expenses export and Payroll export passed. No browser errors were captured. The four exported files were checked for the expected detail labels and values. |
+| Previous Mac VM evidence | Preserved in the existing campaign report and checkpoint. It includes nonzero export reconciliation, duplicate payment and sale checks, shared receipt lifetime, worker cleanup and wage reversal, password rotation, backup rotation and corrupt restore rejection. Those runs used earlier payloads. The million-record run remains historical evidence. |
+| Coverage boundary | Complete command/control permutations, exhaustive SQL/IPC tracing and long-duration leak testing remain unverified. The 110 registered commands and 377 source control sites are an inventory. The finite 1,000-navigation process sample and diagnostic traces are retained as scoped evidence. |
+| External acceptance | **PENDING.** Native Intel/AMD smoke on this exact MSVC installer, Authenticode signing, live Google Drive/R2 recovery with authorized credentials and any owner-specific statutory clearance. |
+
+**MSVC NSIS installer**
+`src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Hisab_1.0.0_x64-setup.exe`
+
+- Installer size **6,055,490 bytes**. SHA-256 `8cdf10ebcfa83d2d02170c60c35f8f2cc95af37ad4b70458cb44ffb29f7e4c70`.
+- SevenZip NSIS archive integrity passed. The extracted application is Windows PE32+ x86-64 GUI with file and product version **1.0.0**. Payload SHA-256 `446a9049dbd4a457e87a1911113dc2d7383fe36d33a24d7647e084489bf6960b`. The three-byte difference from the raw build executable is Tauri's `UNK` to `NSS` bundle marker.
+- Local checkpoint evidence includes `final-cutoff-rust-retest.log`, `final-rust-regression.log`, `final-frontend.log`, `final-typecheck.log`, `final-msvc-build.log`, `final-installer-integrity.log`, `final-msvc-playwright.json` and `final-msvc-export-verification.log`.
+
+**Release decision: Conditional GO for native MSVC acceptance.** Hold unrestricted distribution until the applicable external release gates above are satisfied.
