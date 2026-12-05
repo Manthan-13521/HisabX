@@ -1,5 +1,8 @@
 //! Tauri IPC command layer — all `#[tauri::command]` handlers for Hisab Desktop V1.0.0.
 
+#[cfg(feature = "qa-instrumentation")]
+pub mod qa_trace;
+
 pub mod auth;
 pub mod backup;
 pub mod cloud;
@@ -1729,6 +1732,8 @@ pub fn run() {
             };
             state::ensure_isolated_data_dir(&data_dir, runtime_default_dir.as_deref())
                 .map_err(|e| format!("Failed isolation check: {e}"))?;
+            #[cfg(feature = "qa-instrumentation")]
+            qa_trace::initialize(&data_dir)?;
             let state = AppState::initialize(data_dir)
                 .map_err(|e| format!("Failed to initialize backend state: {e}"))?;
             app.manage(state);
@@ -1762,7 +1767,10 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+            #[cfg(feature = "qa-instrumentation")]
+            qa_trace::event(serde_json::json!({"kind":"ipc_received","command":invoke.message.command()}));
+            let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             cmd_health_check,
             cmd_login,
             cmd_logout,
@@ -1873,7 +1881,9 @@ pub fn run() {
             cmd_check_attachment_duplicates,
             cmd_check_duplicate_payment,
             cmd_run_maintenance_scheduler,
-        ])
+            ];
+            handler(invoke)
+        })
         .build(tauri::generate_context!())
         .expect("error while building Hisab Desktop")
         .run(|app_handle, event| {

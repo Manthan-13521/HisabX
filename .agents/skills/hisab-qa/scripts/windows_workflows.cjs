@@ -16,9 +16,10 @@ const mainDb = path.join(data,'data','hisab.db');
 const report = {appSha256: createHash('sha256').update(fs.readFileSync(executable)).digest('hex'), cases:[], routes:{}, browserErrors:[]};
 assert.match(process.env.HISAB_QA_EXPECTED_SHA256 || '', /^[a-f0-9]{64}$/);
 assert.equal(report.appSha256,process.env.HISAB_QA_EXPECTED_SHA256,'Application hash mismatch');
-const port = 9564;
+const port = Number(process.env.HISAB_QA_PORT || '9564');
+assert.ok(Number.isInteger(port)&&port>1024&&port<65536,'Invalid test port');
 const phase=process.env.HISAB_QA_PHASE || 'full';
-assert.ok(['full','supplier','monitoring','holds','smoke','eligible'].includes(phase));
+assert.ok(['full','supplier','monitoring','holds','smoke','eligible','payroll','exports','worker-guards','corrections','ipc-negative','recovery-guards','resources'].includes(phase));
 const customer = phase==='supplier'?'QA Fan Supplier':phase==='eligible'?'QA Settled Cleanup Party':'Campaign Electricals';
 const pin = 'CampaignDemo#42';
 const initialPin = 'SyntheticQABootstrap#1';
@@ -149,6 +150,7 @@ async function close(kill = false) {
     const result=await died;
     assert.ok(result.signal==='SIGKILL'||result.code===1, JSON.stringify(result));
   }
+  if(page) {try{report.frontendIpc=(report.frontendIpc||[]).concat(await page.evaluate(()=>window.__HISAB_QA_IPC__||[]))}catch(error){report.ipcCollectionError=String(error)}}
   if(browser){await browser.close().catch(()=>{});browser=undefined;page=undefined;}
   if(!kill && desktop && desktop.exitCode===null && desktop.signalCode===null) {
     ps(`$p=Get-Process -Id ${desktop.pid} -ErrorAction SilentlyContinue;if($p){[void]$p.CloseMainWindow()}`);
@@ -336,7 +338,188 @@ async function eligiblePhase() {
   });
 }
 
+async function payrollPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  const name='QA Correction Worker';
+  const query=(sql,...args)=>{const db=new DatabaseSync(mainDb,{readOnly:true});try{return db.prepare(sql).all(...args).map(r=>({...r}))}finally{db.close()}};
+  let id;
+  if(!process.env.HISAB_QA_ONLY) await run('create worker and advance through UI with exact cash journal',async()=>{
+    await go('labour','Payroll & Attendance');await button('Add Worker').click();
+    let d=page.getByRole('dialog');await d.locator('#w-name').fill(name);await d.locator('#w-sal').fill('600.25');
+    await button('Save Worker',d).click();await d.waitFor({state:'hidden'});
+    id=query('SELECT id FROM labour_staff WHERE name=?',name)[0].id;
+    const row=page.getByRole('row').filter({hasText:name});await row.getByTitle('Give Advance',{exact:true}).click();
+    d=page.getByRole('dialog');await d.locator('#adv-amt').fill('125.25');await button('Record Advance',d).click();await d.waitFor({state:'hidden'});
+    const advances=query('SELECT amount_paise,is_reversed FROM labour_advance_entries WHERE staff_id=?',id);
+    assert.deepEqual(advances,[{amount_paise:12525,is_reversed:0}]);
+    const a=dbSnapshot();assert.equal(a.journal.reduce((t,l)=>t+l.debit_paise-l.credit_paise,0),0);
+  });
+  if(!id)id=query('SELECT id FROM labour_staff WHERE name=?',name)[0]?.id;
+  if(!id)return;
+  await run('advance reversal preserves original and creates exact reversal once',async()=>{
+    await go('labour','Payroll & Attendance');
+    const row=page.getByRole('row').filter({hasText:name});await row.getByTitle('Worker Details & Statement',{exact:true}).click();
+    const d=page.getByRole('dialog');if(await d.getByTitle('Reverse Advance',{exact:true}).count()){await d.getByTitle('Reverse Advance',{exact:true}).click();await toast('Advance entry reversed cleanly');}
+    const rows=query('SELECT amount_paise,is_reversed,reversal_of_id FROM labour_advance_entries WHERE staff_id=?',id);
+    assert.equal(rows.length,1);assert.equal(rows[0].is_reversed,1);assert.equal(rows[0].amount_paise,12525);
+    const journals=query("SELECT source_type FROM journal_entries WHERE source_id IN (SELECT id FROM labour_advance_entries WHERE staff_id=?)",id);assert.ok(journals.some(r=>r.source_type==='LABOUR_ADVANCE_REV'));
+    const a=dbSnapshot();assert.equal(a.journal.reduce((t,l)=>t+l.debit_paise-l.credit_paise,0),0);
+    await d.getByRole('button',{name:'Close modal',exact:true}).click();if(await button('Discard',d).count())await button('Discard',d).click();await d.waitFor({state:'hidden'});
+  });
+  if(process.env.HISAB_QA_ONLY!=='reverse') await run('effective wage change preserves historical wage rows',async()=>{
+    const before=query('SELECT * FROM labour_wage_history WHERE labour_id=? ORDER BY effective_from',id);
+    await go('labour','Payroll & Attendance');const row=page.getByRole('row').filter({hasText:name});await row.getByTitle('Change Wage Rate (Effective Date)',{exact:true}).click();
+    const d=page.getByRole('dialog');await d.locator('#rate-amt').fill('650.75');await d.locator('#rate-eff').fill('2027-01-01');await button('Save Rate Change',d).click();await d.waitFor({state:'hidden'});
+    const after=query('SELECT * FROM labour_wage_history WHERE labour_id=? ORDER BY effective_from',id);assert.equal(after.length,before.length+1);assert.deepEqual(after.slice(0,before.length),before);
+  });
+}
+
+async function exportsPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  report.exports=[];
+  const save=async(label,scope=page)=>{
+    for(const [caption,signature] of [['Export PDF','%PDF-'],['Export Excel','PK']]) {
+      const [download]=await Promise.all([page.waitForEvent('download',{timeout:20000}),button(caption,scope).click()]);
+      const filename=label+(process.env.HISAB_QA_ATTEMPT||'')+'-'+(caption==='Export PDF'?'pdf.pdf':'xlsx.xlsx');
+      await download.saveAs(path.join(artifactDir,filename));
+      const bytes=fs.readFileSync(path.join(artifactDir,filename));assert.equal(bytes.subarray(0,signature.length).toString(),signature);
+      report.exports.push({label,filename,bytes:bytes.length});
+    }
+  };
+  if(!process.env.HISAB_QA_ONLY) for(const [route,label] of [['customers','Customers'],['sales','Sales & Product Transactions'],['payments','Payments'],['expenses','Business Expenses'],['labour','Payroll & Attendance']]) {
+    await run('export '+route+' PDF and Excel without business changes',async()=>{
+      const before=dbSnapshot();await go(route,label);await save(route);assert.deepEqual(dbSnapshot(),before);
+    });
+  }
+  await go('analytics','Business Analysis');
+  for(const tab of (process.env.HISAB_QA_ONLY==='fix'?['Expenses','Payroll']:['Business Overview','Profit & Loss','Cash Flow','Customer Balances','Expenses','Payroll','Sales Analysis'])) {
+    await run('export analysis '+tab,async()=>{
+      const before=dbSnapshot();await page.getByRole('tab',{name:tab,exact:true}).click();await save('analysis-'+tab.replaceAll(/[^a-zA-Z0-9]/g,'_'));assert.deepEqual(dbSnapshot(),before);
+    });
+  }
+  if(!process.env.HISAB_QA_ONLY) await run('worker statement PDF and Excel preserve payroll',async()=>{
+    const before=dbSnapshot();await go('labour','Payroll & Attendance');const row=page.getByRole('row').filter({hasText:'QA Correction Worker'});await row.getByTitle('Worker Details & Statement',{exact:true}).click();
+    const d=page.getByRole('dialog');await save('worker-statement',d);assert.deepEqual(dbSnapshot(),before);await d.getByRole('button',{name:'Close modal',exact:true}).click();if(await button('Discard',d).count())await button('Discard',d).click();await d.waitFor({state:'hidden'});
+  });
+}
+
+async function workerGuardsPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  const name='QA Correction Worker';await go('labour','Payroll & Attendance');
+  const row=page.getByRole('row').filter({hasText:name});
+  const latestPreview=()=>{const db=new DatabaseSync(mainDb,{readOnly:true});try{return JSON.parse(db.prepare('SELECT payload_json FROM data_cleanup_previews ORDER BY rowid DESC LIMIT 1').get().payload_json)}finally{db.close()}};
+  if(!process.env.HISAB_QA_ONLY) await run('worker legal hold blocks all three cleanup previews',async()=>{
+    const before=dbSnapshot();await row.getByTitle('Manage Worker Records & Ledger Reset',{exact:true}).click();const d=page.getByRole('dialog');
+    await d.getByPlaceholder('Hold reason',{exact:true}).fill('QA protected worker');await button('Enable Hold',d).click();await toast('Worker Legal Hold enabled');
+    report.workerHoldPreviews=[];
+    for(const caption of [/^Reset Worker Ledger/,/^Delete Before Date/,/^Delete Worker/]) {
+      await d.getByRole('button',{name:caption}).click();
+      if(await d.locator('input[type=date]').count())await d.locator('input[type=date]').fill('2027-01-01');
+      await button('Preview Impact',d).click();await d.getByText(/^Records to remove:/).waitFor();
+      assert.equal(await button('Execute Permanent Cleanup',d).count(),0);
+      const preview=latestPreview();report.workerHoldPreviews.push(preview);assert.deepEqual(dbSnapshot(),before);
+    }
+    await button('Release Hold',d).click();await toast('Worker Legal Hold removed');await d.getByRole('button',{name:'Close modal',exact:true}).click();if(await button('Discard',d).count())await button('Discard',d).click();await d.waitFor({state:'hidden'});
+  });
+  await run('worker advance prevents permanent deletion and cancellation preserves records',async()=>{
+    await row.getByTitle('Give Advance',{exact:true}).click();let d=page.getByRole('dialog');await d.locator('#adv-amt').fill('75.25');await button('Record Advance',d).click();await d.waitFor({state:'hidden'});
+    const before=auditSnapshot();await row.getByTitle('Manage Worker Records & Ledger Reset',{exact:true}).click();d=page.getByRole('dialog');await d.getByRole('button',{name:/^Delete Worker/}).click();await button('Preview Impact',d).click();await d.getByText(/^Records to remove:/).waitFor();
+    assert.equal(await button('Execute Permanent Cleanup',d).count(),0);
+    const after=auditSnapshot();for(const [name,value] of Object.entries(before.tables))if(!['auth_sessions','data_cleanup_previews'].includes(name))assert.deepEqual(after.tables[name],value,name);
+    report.workerAdvancePreview=latestPreview();await d.getByRole('button',{name:'Close modal',exact:true}).click();if(await button('Discard',d).count())await button('Discard',d).click();await d.waitFor({state:'hidden'});
+  });
+}
+
+async function correctionsPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  let original,before;
+  await run('receivable adjustment changes only intended party and balanced journal',async()=>{
+    before=dbSnapshot();await openCustomer();await button('Adjustment').click();const d=page.getByRole('dialog');
+    await d.locator('#adj-amt').fill('123.45');await d.locator('#adj-notes').fill('QA exact correction');await button('Post Adjustment',d).click();await d.waitFor({state:'hidden'});
+    const after=dbSnapshot();original=after.transactions.find(r=>!before.transactions.some(b=>b.id===r.id));assert.ok(original);assert.equal(original.amount_paise,12345);
+    assert.equal(after.transactions.length,before.transactions.length+1);
+    for(const party of before.customers)assert.equal(after.customers.find(p=>p.name===party.name).current_due_paise,party.current_due_paise+(party.name===customer?12345:0));
+    assert.equal(after.journal.reduce((t,l)=>t+l.debit_paise-l.credit_paise,0),0);
+  });
+  if(original)await run('transaction reversal restores exact balances and preserves original record',async()=>{
+    const row=page.getByRole('row').filter({hasText:'QA exact correction'});await row.getByTitle('Reverse transaction',{exact:true}).click();const d=page.getByRole('dialog');await d.locator('#rev-reason').fill('QA compensate exact adjustment');await button('Confirm Reverse',d).click();await d.waitFor({state:'hidden'});
+    const after=dbSnapshot();assert.deepEqual(after.customers,before.customers);assert.equal(after.transactions.length,before.transactions.length+2);assert.ok(after.transactions.some(r=>r.id===original.id));
+    const db=new DatabaseSync(mainDb,{readOnly:true});try{assert.equal(db.prepare('SELECT is_reversed FROM transactions WHERE id=?').get(original.id).is_reversed,1);assert.equal(db.prepare('SELECT COUNT(*) AS n FROM transactions WHERE reversal_of_tx_id=?').get(original.id).n,1)}finally{db.close()}
+    assert.equal(after.journal.reduce((t,l)=>t+l.debit_paise-l.credit_paise,0),0);
+  });
+  await run('calculator decimal arithmetic and divide by zero leave business state unchanged',async()=>{
+    const before=dbSnapshot();await button('Calculator').click();
+    for(const key of ['1','2','.','5','×','3','='])await button(key).click();assert.equal(await page.getByTestId('calc-display').textContent(),'37.5');
+    await button('AC').click();for(const key of ['1','÷','0','='])await button(key).click();assert.equal(await page.getByTestId('calc-display').textContent(),'Error');
+    await button('Close calculator').click();assert.deepEqual(dbSnapshot(),before);
+  });
+}
+
+async function ipcNegativePhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  const inputs=JSON.parse(fs.readFileSync(path.join(root,'ipc-negative-inputs.json'),'utf8'));
+  report.ipcNegative=[];
+  await run('invalid-token and malformed protected IPC calls reject without business writes',async()=>{
+    const before=auditSnapshot();
+    for(const probe of inputs) {
+      const result=await page.evaluate(async ({command,args})=>{
+        try {await window.__TAURI_INTERNALS__.invoke(command,args);return {status:'resolved'}}
+        catch(error){const raw=String(error);let code;try{code=JSON.parse(raw).code}catch{}return {status:'rejected',code:code||'ARGUMENT_OR_TRANSPORT_REJECTION'}}
+      },probe);
+      report.ipcNegative.push({command:probe.command,...result});assert.equal(result.status,'rejected',probe.command+' unexpectedly accepted invalid token');
+      const after=auditSnapshot();for(const [name,value] of Object.entries(before.tables))if(name!=='auth_sessions')assert.deepEqual(after.tables[name],value,probe.command+' changed '+name);
+      assert.deepEqual(after.files,before.files,probe.command+' changed managed files');
+    }
+  });
+}
+
+async function recoveryGuardsPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();await go('settings','Business Settings');
+  const backups=()=>fs.readdirSync(path.join(data,'backups')).filter(n=>n.startsWith('hisab_backup_')&&fs.existsSync(path.join(data,'backups',n,'manifest.json'))).sort();
+  await run('four UI backups rotate to three verified generations without changing finances',async()=>{
+    const before=dbSnapshot();report.backupGenerations=[];
+    for(let i=0;i<4;i++) {
+      const old=backups();await button('Create Backup Now').click();
+      let newName;for(let n=0;n<100;n++){newName=backups().find(name=>!old.includes(name));if(newName)break;await delay(100)}assert.ok(newName,'New backup manifest did not appear');
+      const created=JSON.parse(fs.readFileSync(path.join(data,'backups',newName,'manifest.json'),'utf8'));
+      await page.getByText('Backup created: '+(created.backupId||created.backup_id),{exact:true}).waitFor();
+      const current=backups();assert.equal(current.length,3);assert.ok(current.some(n=>!old.includes(n)));report.backupGenerations.push(current);
+      for(const n of current){const manifest=JSON.parse(fs.readFileSync(path.join(data,'backups',n,'manifest.json'),'utf8'));const bytes=fs.readFileSync(path.join(data,'backups',n,'hisab.db'));assert.equal(createHash('sha256').update(bytes).digest('hex'),manifest.dbSha256||manifest.db_sha256)}
+      assert.deepEqual(dbSnapshot(),before);
+    }
+  });
+  if(!process.env.HISAB_QA_ONLY) await run('corrupted backup restore fails and preserves exact financial state',async()=>{
+    const before=dbSnapshot();const source=path.join(data,'backups',backups().at(-1));const corrupt=path.join(artifactDir,'corrupt-restore-fixture');assert.equal(fs.existsSync(corrupt),false);fs.cpSync(source,corrupt,{recursive:true});fs.writeFileSync(path.join(corrupt,'hisab.db'),Buffer.from('deliberately invalid synthetic database'));
+    const retained=backups();await page.getByPlaceholder('Or paste backup folder path to restore...').fill(corrupt);await button('Restore Path').click();const d=page.getByRole('dialog');await d.locator('#restore-pin-input').fill(pin);await d.locator('#restore-confirm-input').fill('RESTORE');await button('Confirm Restore',d).click();await page.getByText(/Backup database checksum verification failed/).first().waitFor();assert.deepEqual(dbSnapshot(),before);assert.deepEqual(backups(),retained);await button('Cancel',d).click();await d.waitFor({state:'hidden'});
+  });
+}
+
+async function resourcesPhase() {
+  assert.ok(fs.existsSync(mainDb));await launch();await login();
+  const sample=()=>JSON.parse(ps(`$all=Get-CimInstance Win32_Process; $ids=@(${desktop.pid}); for($i=0;$i -lt 8;$i++){ $next=@($all | Where-Object {$ids -contains $_.ParentProcessId -and $ids -notcontains $_.ProcessId} | ForEach-Object {$_.ProcessId});if($next.Count -eq 0){break};$ids+= $next }; @($ids | ForEach-Object {Get-Process -Id $_ -ErrorAction SilentlyContinue} | Select-Object Id,ProcessName,WorkingSet64,PrivateMemorySize64,HandleCount,CPU) | ConvertTo-Json -Compress`));
+  await run('1000 UI navigation cycles preserve financial state and collect all descendant process resources',async()=>{
+    const before=dbSnapshot();report.wholeProcessResources=[];
+    const started=Date.now();
+    for(let i=0;i<1000;i++) {
+      await go(i%2?'dashboard':'analytics',i%2?'Dashboard':'Business Analysis');
+      if(i%50===0||i===999) {
+        assert.deepEqual(dbSnapshot(),before);
+        report.wholeProcessResources.push({iteration:i,elapsedMs:Date.now()-started,processes:sample()});
+        fs.writeFileSync(path.join(root,'qa-resource-progress-'+runId+'.json'),JSON.stringify(report,null,2));
+      }
+    }
+    assert.deepEqual(dbSnapshot(),before);
+  });
+}
+
 async function main() {
+  if(phase==='resources') return resourcesPhase();
+  if(phase==='recovery-guards') return recoveryGuardsPhase();
+  if(phase==='ipc-negative') return ipcNegativePhase();
+  if(phase==='corrections') return correctionsPhase();
+  if(phase==='worker-guards') return workerGuardsPhase();
+  if(phase==='exports') return exportsPhase();
+  if(phase==='payroll') return payrollPhase();
   if(phase==='eligible') return eligiblePhase();
   if(phase==='smoke') {
     assert.ok(fs.existsSync(mainDb));await launch();await login();

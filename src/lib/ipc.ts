@@ -2,7 +2,10 @@
  * Typed Tauri invoke() wrappers and integer-precision currency/quantity helpers
  * for Hisab Desktop V1.0.0.
  */
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { instrumentInvoke } from "./qaIpc";
+
+const invoke = import.meta.env.VITE_HISAB_QA_TRACE === "1" ? instrumentInvoke(tauriInvoke) : tauriInvoke;
 
 let inMemoryToken: string | null = null;
 let unauthorizedHandler: (() => void) | null = null;

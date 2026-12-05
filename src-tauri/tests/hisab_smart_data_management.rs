@@ -832,3 +832,62 @@ fn housekeeping_and_20_year_simulation_benchmark() {
     assert!(analysis.profit_and_loss.sales_revenue_paise > 0);
     assert!(overview_ms < 2000.0 && pnl_ms < 2000.0 && cf_ms < 2000.0);
 }
+
+#[test]
+fn shared_receipt_survives_first_party_reset_and_is_removed_after_last_reference() {
+    use base64::Engine as _;
+    let (_dir, paths, mut conn, account_id) = setup_isolated_db();
+    let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO5NMswAAAAASUVORK5CYII=").unwrap();
+    let attachment = hisab_desktop_lib::storage::store_attachment_bytes(&conn, &paths, "shared.png", &png).unwrap();
+    let relative: String = conn.query_row("SELECT relative_path FROM attachments WHERE id=?1", [&attachment.id], |r| r.get(0)).unwrap();
+    let file = paths.attachments_dir.join(&relative);
+    let original = std::fs::read(&file).unwrap();
+    let mut parties = Vec::new();
+    let mut ids = Vec::new();
+    for name in ["Shared receipt A", "Shared receipt B"] {
+        let party = create_customer(&mut conn, CreateCustomerInput {
+            name: name.into(), phone: None, business_name: None, gst_number: None,
+            address: None, notes: None, opening_balance_paise: Some(0), opening_date: None,
+        }).unwrap();
+        let mut party_ids = Vec::new();
+        for kind in ["received", "paid"] {
+            let (record, created) = create_payment(&mut conn, CreatePaymentInput {
+                customer_id: party.id.clone(), payment_type: kind.into(), amount_paise: 1051,
+                payment_method: "cash".into(), reference_no: "".into(), date: Some("2010-03-31".into()),
+                notes: None, receipt_attachment_id: Some(attachment.id.clone()),
+                idempotency_key: format!("shared-{}-{kind}",party.id), allow_duplicate: true,
+            }).unwrap();
+            assert!(created);party_ids.push(record.id);
+        }
+        parties.push(party.id);ids.push(party_ids);
+    }
+    let trial = get_trial_balance(&conn, None).unwrap();
+    for (index, party) in parties.iter().enumerate() {
+        let preview = preview_cleanup(&conn, CleanupPreviewRequest {
+            operation: "RESET_CUSTOMER_FRESH_ZERO".into(), customer_id: Some(party.clone()),
+            cutoff_date: None, period_key: None, period_label: None, start_date: None, end_date: None, notes: None,
+        }).unwrap();
+        assert!(preview.can_execute,"{:?}",preview.blockers);
+        assert_eq!(preview.transactions_to_delete,2);
+        execute_cleanup(&mut conn,&paths,&account_id,CleanupExecuteRequest {
+            preview_id: preview.preview_id, pin:"OwnerPin@2026".into(), confirmation_phrase:CONFIRMATION_PHRASE.into(),acknowledge_backup_copies:true,
+        }).unwrap();
+        for deleted in &ids[index] {
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM transactions WHERE id=?1",[deleted],|r| r.get::<_,i64>(0)).unwrap(),0);
+        }
+        assert_eq!(get_trial_balance(&conn,None).unwrap().total_debit_paise,trial.total_debit_paise);
+        assert_eq!(get_trial_balance(&conn,None).unwrap().total_credit_paise,trial.total_credit_paise);
+        if index == 0 {
+            assert_eq!(std::fs::read(&file).unwrap(),original);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM attachments WHERE id=?1",[&attachment.id],|r|r.get::<_,i64>(0)).unwrap(),1);
+            for protected in &ids[1] {
+                assert_eq!(conn.query_row("SELECT receipt_attachment_id FROM transactions WHERE id=?1",[protected],|r|r.get::<_,String>(0)).unwrap(),attachment.id);
+            }
+        } else {
+            assert!(!file.exists());
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM attachments WHERE id=?1",[&attachment.id],|r|r.get::<_,i64>(0)).unwrap(),0);
+        }
+        hisab_desktop_lib::db::verify_db_integrity(&conn).unwrap();
+        assert!(hisab_desktop_lib::db::verify_foreign_keys(&conn).unwrap());
+    }
+}

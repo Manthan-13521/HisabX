@@ -124,6 +124,10 @@ fn open_connection_with_mode(db_path: &Path, create: bool) -> AppResult<Connecti
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
     let conn = Connection::open_with_flags(db_path, flags)?;
+    #[cfg(feature = "qa-instrumentation")]
+    let mut conn = conn;
+    #[cfg(feature = "qa-instrumentation")]
+    crate::qa_trace::attach(&mut conn)?;
     apply_pragmas(&conn)?;
     if !create {
         verify_db_quick(&conn)?;

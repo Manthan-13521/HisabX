@@ -437,3 +437,23 @@ fn register_downloads_cover_filtered_records_beyond_screen_page_limits() {
         assert_eq!(document.matches(marker).count(), count, "{name} dropped or repeated data");
     }
 }
+
+#[test]
+fn analysis_expense_and_payroll_pdfs_include_the_selected_detail_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_owned()).unwrap();
+    state.with_conn(|conn| {
+        for (section, labels) in [
+            ("expenses", vec!["Expense Analysis", "Total Expenses", "Paid Expenses", "Unpaid Expenses"]),
+            ("payroll", vec!["Payroll Analysis", "Payroll Expense (Period)", "Salary Paid (Period)", "Advances Paid (Period)", "Staff Outstanding Due"]),
+        ] {
+            let result = report_exports::export_analysis_pdf(conn, &AnalysisExportInput {
+                section: section.into(), start_date: None, end_date: None,
+            })?;
+            let bytes = decode(&result);
+            let text = String::from_utf8_lossy(&bytes).replace(r"\(", "(").replace(r"\)", ")");
+            for label in labels { assert!(text.contains(label), "{section} missing {label}"); }
+        }
+        Ok(())
+    }).unwrap();
+}

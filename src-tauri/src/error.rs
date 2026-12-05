@@ -78,6 +78,8 @@ impl AppError {
     }
 
     pub fn to_ipc_string(&self) -> String {
+        #[cfg(feature = "qa-instrumentation")]
+        crate::qa_trace::event(serde_json::json!({"kind":"ipc_error","code":self.code()}));
         let payload = ErrorPayload {
             code: self.code(),
             message: self.to_string(),

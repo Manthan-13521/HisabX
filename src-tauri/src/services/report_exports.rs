@@ -1575,6 +1575,43 @@ pub fn export_analysis_pdf(
         });
     }
 
+    if include_all || section == "expenses" {
+        let expense = &data.expense_summary;
+        let mut rows = vec![
+            vec!["Total Expenses".into(), format_num_inr(expense.total_amount_paise)],
+            vec!["Paid Expenses".into(), format_num_inr(expense.paid_amount_paise)],
+            vec!["Unpaid Expenses".into(), format_num_inr(expense.unpaid_amount_paise)],
+        ];
+        for (category, amount) in &pnl.expense_breakdown {
+            rows.push(vec![format!("Category: {category}"), format_num_inr(*amount)]);
+        }
+        sections.push(PdfSection {
+            heading: "Expense Analysis".into(),
+            cols: vec![
+                PdfCol { header: "Expense Line", x_mm: 12.0, max_chars: 72, bold: true },
+                PdfCol { header: "Amount (Rs.)", x_mm: 162.0, max_chars: 18, bold: true },
+            ],
+            rows, totals: None, empty_note: "No expenses in period.",
+        });
+    }
+
+    if include_all || section == "payroll" {
+        sections.push(PdfSection {
+            heading: "Payroll Analysis".into(),
+            cols: vec![
+                PdfCol { header: "Payroll Line", x_mm: 12.0, max_chars: 72, bold: true },
+                PdfCol { header: "Amount (Rs.)", x_mm: 162.0, max_chars: 18, bold: true },
+            ],
+            rows: vec![
+                vec!["Payroll Expense (Period)".into(), format_num_inr(pnl.payroll_expenses_paise)],
+                vec!["Salary Paid (Period)".into(), format_num_inr(cf.payroll_payments_paise)],
+                vec!["Advances Paid (Period)".into(), format_num_inr(cf.payroll_advances_paise)],
+                vec!["Staff Outstanding Due".into(), format_num_inr(data.payroll_summary.total_due_paise)],
+            ],
+            totals: None, empty_note: "No payroll activity in period.",
+        });
+    }
+
     if include_all || section == "sales" {
         let p_rows: Vec<Vec<String>> = data
             .top_products
