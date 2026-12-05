@@ -57,7 +57,7 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
-    if meta.file_type().is_symlink() {
+    if crate::db::is_symlink_or_reparse(&meta) {
         return 0;
     }
     if meta.is_file() {
@@ -252,7 +252,7 @@ pub fn run_automatic_housekeeping(
                     && is_older_than_hours(&entry.path(), 1)
                 {
                     let sz = dir_size_bytes(&entry.path());
-                    if fs::remove_dir_all(entry.path()).is_ok() {
+                    if fs::symlink_metadata(&entry.path()).is_ok_and(|m| m.is_dir() && !crate::db::is_symlink_or_reparse(&m)) && fs::remove_dir_all(entry.path()).is_ok() {
                         abandoned_temp_dirs_deleted += 1;
                         bytes_reclaimed = bytes_reclaimed.saturating_add(sz);
                     }

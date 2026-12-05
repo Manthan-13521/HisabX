@@ -9,7 +9,7 @@ pub struct DatasetLock {
 
 impl DatasetLock {
     fn open(root: &Path) -> AppResult<File> {
-        fs::create_dir_all(root)?;
+        crate::db::ensure_real_dir(root)?;
         Ok(OpenOptions::new()
             .read(true)
             .write(true)

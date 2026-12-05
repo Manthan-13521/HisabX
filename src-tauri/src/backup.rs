@@ -69,18 +69,18 @@ pub struct SanitizedLocalBackupResult {
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
     let meta = fs::symlink_metadata(src)?;
-    if meta.file_type().is_symlink() {
+    if crate::db::is_symlink_or_reparse(&meta) {
         return Err(AppError::Validation(format!(
             "Symlinks are not permitted inside backups: {}",
             src.display()
         )));
     }
-    fs::create_dir_all(dst)?;
+    crate::db::ensure_real_dir(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let src_path = entry.path();
         let entry_meta = fs::symlink_metadata(&src_path)?;
-        if entry_meta.file_type().is_symlink() {
+        if crate::db::is_symlink_or_reparse(&entry_meta) {
             return Err(AppError::Validation(format!(
                 "Symlinks are not permitted inside backups: {}",
                 src_path.display()
@@ -119,7 +119,7 @@ pub fn create_backup(
     label: &str,
 ) -> AppResult<BackupEntry> {
     let base_dir = dest_dir_override.unwrap_or(&paths.backups_dir);
-    fs::create_dir_all(base_dir)?;
+    crate::db::ensure_real_dir(base_dir)?;
 
     let ts = Utc::now();
     let safe_label: String = label
@@ -136,7 +136,7 @@ pub fn create_backup(
     let temp_dir = base_dir.join(format!(".staging_{}_{}", backup_id, uuid::Uuid::new_v4()));
     let final_dir = base_dir.join(&backup_id);
 
-    fs::create_dir_all(&temp_dir)?;
+    crate::db::ensure_real_dir(&temp_dir)?;
     let cleanup = |dir: &Path| {
         let _ = fs::remove_dir_all(dir);
     };
@@ -173,7 +173,7 @@ pub fn create_backup(
             let dst_file = temp_dir.join("attachments").join(safe_rel);
             if copied_paths.insert(&att.relative_path) {
                 if let Some(parent) = dst_file.parent() {
-                    fs::create_dir_all(parent)?;
+                    crate::db::ensure_real_dir(parent)?;
                 }
                 fs::copy(&src_file, &dst_file)?;
             }
@@ -382,8 +382,8 @@ pub fn stage_pre_restore_backup(
     let raw_dir = stage_dir.join("raw");
     let verified_dir = stage_dir.join("verified");
     let attachments_dir = verified_dir.join("attachments");
-    fs::create_dir_all(&raw_dir)?;
-    fs::create_dir_all(&attachments_dir)?;
+    crate::db::ensure_real_dir(&raw_dir)?;
+    crate::db::ensure_real_dir(&attachments_dir)?;
 
     let mut copied_any_db = false;
     for sidecar in ["hisab.db", "hisab.db-wal", "hisab.db-shm", "hisab.db-journal"] {
@@ -425,7 +425,7 @@ pub fn stage_pre_restore_backup(
         let src_file = canonical_snap.join(safe_rel);
         let dst_file = verified_dir.join("attachments").join(safe_rel);
         if let Some(parent) = dst_file.parent() {
-            fs::create_dir_all(parent)?;
+            crate::db::ensure_real_dir(parent)?;
         }
         if !dst_file.try_exists()? {
             copy_flushed(&src_file, &dst_file)?;

@@ -55,7 +55,7 @@ impl DbPaths {
             &backups_dir,
             &logs_dir,
         ] {
-            fs::create_dir_all(dir)?;
+            ensure_real_dir(dir)?;
         }
 
         Ok(Self {
@@ -405,4 +405,71 @@ pub fn seed_defaults(conn: &Connection, initial_password_hash: &str) -> AppResul
     }
 
     Ok(())
+}
+
+
+/// Returns true if `meta` is a symlink or a Windows NTFS reparse point (e.g. junction).
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    let is_link = meta.file_type().is_symlink();
+    #[cfg(windows)]
+    let is_link = {
+        use std::os::windows::fs::MetadataExt;
+        is_link || (meta.file_attributes() & 0x400) != 0
+    };
+    is_link
+}
+
+/// Rejects an existing symlink or Windows NTFS reparse point (junction) at `path`.
+pub fn reject_reparse_point(path: &Path) -> AppResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(AppError::Forbidden(format!(
+                    "Symlinks and junctions are not permitted in managed storage: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Ensures `path` exists as a real directory without following symlinks or NTFS junctions.
+pub fn ensure_real_dir(path: &Path) -> AppResult<()> {
+    reject_reparse_point(path)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.is_dir() {
+            return Err(AppError::Storage(format!(
+                "Expected directory, found non-directory: {}",
+                path.display()
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if parent.exists() {
+                reject_reparse_point(parent)?;
+            } else {
+                ensure_real_dir(parent)?;
+            }
+        }
+    }
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            reject_reparse_point(path)?;
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_dir() {
+                return Err(AppError::Storage(format!(
+                    "Expected directory, found non-directory: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }

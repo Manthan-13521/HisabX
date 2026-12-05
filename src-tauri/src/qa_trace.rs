@@ -20,7 +20,7 @@ pub fn initialize(data_dir: &Path) -> AppResult<()> {
         ));
     }
     let logs = data_dir.join("logs");
-    std::fs::create_dir_all(&logs)?;
+    crate::db::ensure_real_dir(&logs)?;
     if std::fs::symlink_metadata(&logs)?.file_type().is_symlink() {
         return Err(AppError::Forbidden(
             "QA trace log directory must not be linked".into(),

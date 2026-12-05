@@ -94,7 +94,7 @@ fn generate_thumbnail(bytes: &[u8], thumb_path: &Path) -> bool {
     };
     let thumb = img.resize(360, 360, FilterType::Triangle);
     if let Some(parent) = thumb_path.parent() {
-        let _ = fs::create_dir_all(parent);
+        if crate::db::ensure_real_dir(parent).is_err() { return false; }
     }
     thumb.save_with_format(thumb_path, image::ImageFormat::Png).is_ok()
 }
@@ -160,6 +160,7 @@ pub fn store_attachment_bytes(
         }
     }
 
+    crate::db::reject_reparse_point(&paths.attachments_dir)?;
     let prefix = &sha256[..2];
     let rel_path = format!("objects/{}/{}.{}", prefix, sha256, ext);
     let obj_abs = safe_resolve_within(&paths.attachments_dir, &rel_path)?;
@@ -180,7 +181,7 @@ pub fn store_attachment_bytes(
     }
 
     if let Some(parent) = obj_abs.parent() {
-        fs::create_dir_all(parent)?;
+        crate::db::ensure_real_dir(parent)?;
     }
 
     if !obj_abs.exists() {

@@ -27,7 +27,7 @@ const initialHash = '$argon2id$v=19$m=19456,t=2,p=1$//nA7tgKaGj/PxCwNjTfYQ$Z8rrG
 const receipt = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO5NMswAAAAASUVORK5CYII=', 'base64');
 const receiptSha = createHash('sha256').update(receipt).digest('hex');
 let desktop, browser, page;
-const ps = script => execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],{encoding:'utf8',timeout:15000}).trim();
+const ps = script => execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],{encoding:'utf8',timeout:30000}).trim();
 const addresses = () => ps(`@(Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue) | ForEach-Object {$_.LocalAddress}`).split(/\s+/).filter(Boolean);
 const button = (name, scope = page) => scope.getByRole('button',{name,exact:true});
 const title = name => page.getByRole('heading',{name,exact:true});
