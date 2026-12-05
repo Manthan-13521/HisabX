@@ -24,7 +24,7 @@ use chrono::{DateTime, Duration, Utc};
 use rand::rngs::OsRng;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
 #[derive(Debug, Clone)]
@@ -772,60 +772,52 @@ pub fn run_cloud_sync(
         });
     }
 
-    let Some(mut recovery_password) = state.secrets.get_secret(SECRET_RECOVERY_PASSWORD)? else {
+    let Some(recovery_password) = state.secrets.get_secret(SECRET_RECOVERY_PASSWORD)? else {
         return Err(AppError::Validation(
             "Set a Cloud Recovery Password before uploading encrypted backups".into(),
         ));
     };
 
-    // Step 1: Take one consistent verified local snapshot under backup_lock cleanly
-    let local_entry = {
-        let _bkp_guard = state
-            .backup_lock
-            .lock()
+    let mut recovery_password = zeroize::Zeroizing::new(recovery_password);
+
+    // Keep the snapshot and existing local recovery generations stable during packaging.
+    let stage_dir = state
+        .paths
+        .data_dir
+        .join(format!(".cloud-staging-{}", uuid::Uuid::new_v4()));
+    let (local_entry, remote_name, enc_path, enc_summary) = {
+        let _bkp_guard = state.backup_lock.lock()
             .map_err(|_| AppError::Internal("Backup lock poisoned".into()))?;
         let ro_conn = rusqlite::Connection::open_with_flags(
             &state.paths.db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         let _ = ro_conn.busy_timeout(std::time::Duration::from_millis(5000));
-        let entry = backup::create_backup(
+        let local_entry = backup::create_backup(
             &ro_conn,
             &state.paths,
             None,
             if force_manual { "cloud" } else { "cloud_auto" },
         )?;
+        let remote_name = format!("{}.hisab.enc", local_entry.backup_id);
+        let enc_path = stage_dir.join(&remote_name);
+        let enc_result = encrypt_backup_folder_to_file(
+            Path::new(&local_entry.path), &enc_path, &recovery_password, &business_id,
+            &business_name, &local_entry.backup_id, &local_entry.created_at, &fingerprint,
+        );
+        recovery_password.zeroize();
+        let enc_summary = match enc_result {
+            Ok(summary) => summary,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&stage_dir);
+                if let Err(cleanup) = fs::remove_dir_all(&local_entry.path) {
+                    tracing::warn!("Could not remove new cloud staging snapshot: {cleanup}");
+                }
+                return Err(error);
+            }
+        };
         let _ = backup::apply_backup_retention(&state.paths);
-        entry
-    };
-
-    // Step 2: Compress & encrypt ONCE into temporary .cloud-staging directory
-    let stage_dir = state
-        .paths
-        .data_dir
-        .join(format!(".cloud-staging-{}", uuid::Uuid::new_v4()));
-    let remote_name = format!("{}.hisab.enc", local_entry.backup_id);
-    let enc_path = stage_dir.join(&remote_name);
-
-    let enc_summary = match encrypt_backup_folder_to_file(
-        PathBuf::from(&local_entry.path).as_path(),
-        &enc_path,
-        &recovery_password,
-        &business_id,
-        &business_name,
-        &local_entry.backup_id,
-        &local_entry.created_at,
-        &fingerprint,
-    ) {
-        Ok(s) => {
-            recovery_password.zeroize();
-            s
-        }
-        Err(e) => {
-            recovery_password.zeroize();
-            let _ = fs::remove_dir_all(&stage_dir);
-            return Err(e);
-        }
+        (local_entry, remote_name, enc_path, enc_summary)
     };
 
     let gd_outcome = if run_gd {

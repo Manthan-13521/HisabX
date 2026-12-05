@@ -1889,3 +1889,41 @@ pub fn run() {
 
 #[cfg(test)]
 mod restore_fault_tests;
+
+#[cfg(test)]
+mod privileged_command_tests {
+    use super::*;
+    use crate::cloud::secrets::MemorySecretStore;
+    use crate::services::data_management::{CleanupExecuteRequest, CONFIRMATION_PHRASE};
+    use std::sync::Arc;
+
+    #[test]
+    fn command_handlers_reject_unauthenticated_cleanup_and_payment_confirmation() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = AppState::initialize_with_secrets(
+            temp.path().to_owned(), Arc::new(MemorySecretStore::new()),
+        ).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let cleanup = cmd_execute_data_cleanup(String::new(), CleanupExecuteRequest {
+            preview_id: "unused-test-preview".into(), pin: "unused-test-pin".into(),
+            confirmation_phrase: CONFIRMATION_PHRASE.into(), acknowledge_backup_copies: true,
+        }, app.state()).unwrap_err();
+        let payment = cmd_create_payment(String::new(), CreatePaymentInput {
+            customer_id: "unused-test-party".into(), payment_type: "received".into(),
+            payment_method: "cash".into(), amount_paise: 100, reference_no: "".into(),
+            date: None, notes: None, receipt_attachment_id: None, idempotency_key: "qa-unauthenticated".into(),
+            allow_duplicate: true,
+        }, app.state()).unwrap_err();
+        for error in [cleanup, payment] {
+            let payload: serde_json::Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(payload["code"], "UNAUTHORIZED");
+        }
+        app.state::<AppState>().with_conn(|conn| {
+            for query in ["SELECT COUNT(*) FROM data_cleanup_audit", "SELECT COUNT(*) FROM transactions"] {
+                assert_eq!(conn.query_row(query, [], |row| row.get::<_, i64>(0))?, 0);
+            }
+            Ok(())
+        }).unwrap();
+    }
+}

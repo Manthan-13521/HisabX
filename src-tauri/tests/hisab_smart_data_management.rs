@@ -38,6 +38,7 @@ fn setup_isolated_db() -> (TempDir, DbPaths, Connection, String) {
     let mut conn = open_connection(&paths.db_path).unwrap();
     run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
     seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
+    conn.execute("UPDATE business_profile SET gst_registration_type = 'UNREGISTERED'", []).unwrap();
 
     let (account_id, username): (String, String) = conn
         .query_row("SELECT id, username FROM auth_account LIMIT 1", [], |r| {
@@ -613,9 +614,9 @@ fn financial_period_closing_stale_preview_gst_protection_and_backup_generation()
     )
     .unwrap();
     assert!(fresh_prev.can_execute);
-    assert_eq!(fresh_prev.transactions_to_delete, 1); // non-GST sale deleted
-    assert_eq!(fresh_prev.protected_tx_skipped, 1); // GST invoice tx preserved!
-    assert_eq!(fresh_prev.expenses_to_delete, 2);
+    assert_eq!(fresh_prev.transactions_to_delete, 0); // retain the entire registered ledger within the window
+    assert_eq!(fresh_prev.protected_tx_skipped, 2); // both sales require retention
+    assert_eq!(fresh_prev.expenses_to_delete, 0);
 
     let res = execute_cleanup(
         &mut conn,

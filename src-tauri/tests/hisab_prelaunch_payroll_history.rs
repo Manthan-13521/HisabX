@@ -24,6 +24,7 @@ fn payroll_rollover_reconciles_each_worker_over_fourteen_financial_years() {
     let root = tempfile::tempdir().unwrap();
     let state = AppState::initialize(root.path().to_owned()).unwrap();
     state.with_conn(|conn| {
+        conn.execute("UPDATE business_profile SET gst_registration_type = 'UNREGISTERED'", [])?;
         let started = Instant::now();
         let workers: Vec<_> = (0..WORKERS).map(|i| labour::create_labour_staff(conn, CreateLabourInput {
             name: format!("Synthetic historical fan assembler {i:02}"), role: Some("Assembly".into()),

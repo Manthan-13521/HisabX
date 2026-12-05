@@ -6,6 +6,7 @@ use crate::services::retention_policy::{
     TECH_ERROR_LOG_RETENTION_DAYS, VACUUM_MIN_RECLAIMABLE_BYTES, VACUUM_MIN_RECLAIMABLE_PCT,
 };
 use crate::state::AppState;
+use crate::storage::safe_resolve_within;
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -225,8 +226,7 @@ pub fn run_automatic_housekeeping(
             )
             .unwrap_or(1);
         if still_referenced == 0 {
-            if let Ok(safe_rel) = validate_safe_rel_path(&rel_path) {
-                let abs = paths.attachments_dir.join(safe_rel);
+            if let Ok(abs) = safe_resolve_within(&paths.attachments_dir, &rel_path) {
                 if let Ok(meta) = fs::symlink_metadata(&abs) {
                     if meta.is_file() && !meta.file_type().is_symlink() {
                         let sz = meta.len();
@@ -300,7 +300,9 @@ pub fn clean_unnecessary_files(
         }
     }
 
-    let mut stack = vec![paths.objects_dir.clone(), paths.thumbs_dir.clone()];
+    let mut stack: Vec<_> = ["objects", "thumbs"].into_iter()
+        .filter_map(|dir| safe_resolve_within(&paths.attachments_dir, dir).ok())
+        .collect();
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -310,7 +312,8 @@ pub fn clean_unnecessary_files(
             let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            let relative = p.strip_prefix(&paths.attachments_dir).ok().and_then(Path::to_str);
+            if relative.is_none_or(|rel| safe_resolve_within(&paths.attachments_dir, rel).is_err()) {
                 continue;
             }
             if meta.is_dir() {
@@ -377,6 +380,16 @@ fn wal_file_path(db_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn truncate_wal(conn: &Connection) -> AppResult<()> {
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    if busy != 0 {
+        return Err(AppError::Conflict(
+            "A database reader prevented WAL truncation. Close other sessions and retry optimization.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` + `VACUUM` + `PRAGMA optimize` with disk free-space check.
 pub fn optimize_database(state: &AppState) -> AppResult<OptimizeDbResult> {
     let _bkp_guard = state
@@ -402,11 +415,15 @@ pub fn optimize_database(state: &AppState) -> AppResult<OptimizeDbResult> {
 
     let now_str = Utc::now().to_rfc3339();
     state.with_conn(|conn| {
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA optimize;")?;
+        truncate_wal(conn)?;
+        conn.execute_batch("VACUUM; PRAGMA optimize;")?;
         conn.execute(
             "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('last_optimized_at', ?1)",
             [&now_str],
         )?;
+        // VACUUM itself writes a new image into the WAL. Measure disk usage after
+        // applying it to the database and releasing the now-unneeded WAL pages.
+        truncate_wal(conn)?;
         Ok(())
     })?;
 

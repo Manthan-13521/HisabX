@@ -309,6 +309,11 @@ fn production_services_million_record_campaign() {
     );
     drop(state);
     let mut conn = open_connection(&paths.db_path).unwrap();
+    conn.execute(
+        "UPDATE business_profile SET gst_registration_type = 'UNREGISTERED'",
+        [],
+    )
+    .unwrap();
     let account: String = conn
         .query_row(
             "SELECT id FROM auth_account WHERE username='business'",
@@ -750,6 +755,47 @@ fn production_services_million_record_campaign() {
         println!("window_after_cleanup={label} reconciled");
     }
     benchmark_queries(&conn, &parties[1], "after_cleanup");
+    if std::env::var_os("HISAB_QA_VERIFY_COMPACTION").is_some() {
+        let free_pages = |conn: &Connection| {
+            conn.query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        let pages_before = free_pages(&conn);
+        assert!(pages_before > 0);
+        drop(conn);
+        let workspace = AppState::initialize(temp.path().to_owned()).unwrap();
+        let started = Instant::now();
+        let result =
+            hisab_desktop_lib::services::housekeeping::optimize_database(&workspace).unwrap();
+        assert!(result.after_db_bytes < result.before_db_bytes);
+        assert_eq!(result.wal_after_bytes, 0);
+        assert!(result.reclaimed_bytes > 0);
+        workspace.with_conn(|db| {
+            assert_eq!(free_pages(db), 0);
+            assert_eq!(counts(db)["transactions"], after["transactions"]);
+            assert_eq!(counts(db)["expenses"], after["expenses"]);
+            assert_parties(db, &parties, &balances);
+            check_trial(db, &totals);
+            totals.check_reports(db, None, None);
+            hisab_desktop_lib::db::verify_db_integrity(db)?;
+            assert!(hisab_desktop_lib::db::verify_foreign_keys(db)?);
+            let packed_backup = create_backup(db, &workspace.paths, None, "qa_compacted")?;
+            let archive = hisab_desktop_lib::cloud::crypto::encrypt_backup_folder_to_file(
+                Path::new(&packed_backup.path), &temp.path().join("compacted.hisab.enc"),
+                "SyntheticArchivePass#2026", "synthetic", "Synthetic QA", &packed_backup.backup_id,
+                &packed_backup.created_at, "synthetic",
+            )?;
+            assert!(archive.header.plaintext_size_bytes > 0);
+            println!("compaction: sqlite_before={} sqlite_after={} wal_before={} wal_after={} freelist_before={} freelist_after={} gzip_bytes={} encrypted_bytes={} verified_elapsed_ms={}",
+                result.before_db_bytes, result.after_db_bytes, result.wal_before_bytes, result.wal_after_bytes,
+                pages_before, free_pages(db), archive.header.plaintext_size_bytes, archive.ciphertext_size_bytes,
+                started.elapsed().as_millis());
+            Ok(())
+        }).unwrap();
+        drop(workspace);
+        conn = open_connection(&paths.db_path).unwrap();
+    }
+
     exercise_worker_ledger(&mut conn, &paths, &workers, &account, pin);
     println!("final_table_counts={:?}", counts(&conn));
 }

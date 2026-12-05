@@ -50,4 +50,5 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 tempfile = "3"

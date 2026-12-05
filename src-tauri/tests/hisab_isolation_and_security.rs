@@ -345,3 +345,18 @@ fn backup_and_restore_rejects_cross_app_and_missing_payloads() {
         })
         .unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn attachment_resolver_rejects_linked_managed_directories() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let managed = temp.path().join("managed");
+    let linked = temp.path().join("other");
+    std::fs::create_dir(&managed).unwrap();
+    std::fs::create_dir(&linked).unwrap();
+    symlink(&linked, managed.join("objects")).unwrap();
+    assert!(storage::safe_resolve_within(&managed, "objects/receipt.png").is_err());
+    assert!(storage::safe_resolve_within(&managed, "thumbs/receipt.png").is_ok());
+}

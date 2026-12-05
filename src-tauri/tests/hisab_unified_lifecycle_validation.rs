@@ -51,6 +51,7 @@ fn setup_db() -> (TempDir, DbPaths, Connection, String) {
     let mut conn = open_connection(&paths.db_path).unwrap();
     run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
     seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
+    conn.execute("UPDATE business_profile SET gst_registration_type = 'UNREGISTERED'", []).unwrap();
 
     let (account_id, username): (String, String) = conn
         .query_row("SELECT id, username FROM auth_account LIMIT 1", [], |r| {
@@ -1273,4 +1274,63 @@ fn concurrent_payments_post_once_for_each_intended_submission() {
     assert_eq!(retry[0].as_ref().unwrap().0.id, retry[1].as_ref().unwrap().0.id);
     assert_eq!(get_customer_by_id(&conn, &party.id).unwrap().current_due_paise, -123000);
     assert!(get_trial_balance(&conn, None).unwrap().is_balanced);
+}
+
+#[test]
+fn housekeeping_expires_only_old_fingerprints_and_preserves_duplicate_detection() {
+    use chrono::{Duration, Utc};
+    use hisab_desktop_lib::{error::AppError, services::housekeeping::run_automatic_housekeeping, storage::compute_payment_fingerprint};
+
+    let (_dir, paths, mut conn, _) = setup_db();
+    let party = create_customer(&mut conn, CreateCustomerInput {
+        name: "Fingerprint retention QA".into(), phone: None, business_name: None,
+        gst_number: None, address: None, notes: None, opening_balance_paise: None, opening_date: None,
+    }).unwrap();
+    let now = Utc::now();
+    let date = "2016-02-01";
+    for (id, amount, expiry) in [("expired", 5100, now - Duration::days(1)), ("current", 5101, now + Duration::days(1))] {
+        let fingerprint = compute_payment_fingerprint(&party.id, amount, date, id);
+        conn.execute("INSERT INTO historical_payment_fingerprints
+            (id,fingerprint_hash,tx_date,amount_paise,expires_at,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![id,fingerprint,date,amount,expiry.to_rfc3339(),now.to_rfc3339()]).unwrap();
+    }
+    for (id, amount, expected) in [("expired", 5100, false), ("current", 5101, true)] {
+        assert_eq!(find_duplicate_payment_candidates(&conn, &party.id, amount, date, id, None).unwrap().historical_fingerprint_match, expected);
+    }
+    run_automatic_housekeeping(&conn, &paths).unwrap();
+    let surviving: String = conn.query_row("SELECT id FROM historical_payment_fingerprints", [], |row| row.get(0)).unwrap();
+    assert_eq!(surviving, "current");
+    let payment = |amount_paise: i64, reference_no: &str, key: &str, allow_duplicate| CreatePaymentInput {
+        customer_id: party.id.clone(), payment_type: "received".into(), payment_method: "bank".into(), amount_paise,
+        reference_no: reference_no.into(), date: Some(date.into()), notes: None, receipt_attachment_id: None,
+        idempotency_key: key.into(), allow_duplicate,
+    };
+    assert!(create_payment(&mut conn, payment(5100, "expired", "qa-expired-payment", false)).unwrap().1);
+    assert!(matches!(create_payment(&mut conn, payment(5101, "current", "qa-guarded-payment", false)), Err(AppError::Conflict(_))));
+    assert!(create_payment(&mut conn, payment(5101, "current", "qa-guarded-payment", true)).unwrap().1);
+    assert!(matches!(create_payment(&mut conn, payment(5101, "current", "qa-guarded-again", false)), Err(AppError::Conflict(_))));
+}
+
+#[test]
+fn registered_payroll_keeps_detailed_records_beyond_the_three_month_display_window() {
+    let (_dir, _paths, mut conn, _) = setup_db();
+    conn.execute("UPDATE business_profile SET gst_registration_type = 'REGULAR_ITC'", []).unwrap();
+    let worker = create_labour_staff(&mut conn, CreateLabourInput {
+        name: "GST protected payroll QA".into(), role: None, phone: None, wage_type: Some("DAILY".into()),
+        salary_paise: 50000, notes: None,
+    }).unwrap();
+    let date = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Kolkata).date_naive();
+    let date = date.checked_sub_months(chrono::Months::new(6)).unwrap().to_string();
+    mark_attendance_with_ref(&mut conn, MarkAttendanceInput {
+        date: date.clone(), records: vec![AttendanceItemInput { labour_id: worker.clone(), status: "present".into(), overtime_paise: 0 }],
+    }, &date[..7]).unwrap();
+    let now_month = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Kolkata).format("%Y-%m").to_string();
+    assert_eq!(hisab_desktop_lib::services::labour::reconcile_and_prune_attendance_retention_at(&mut conn, &now_month).unwrap(), 0);
+    assert_eq!(hisab_desktop_lib::services::labour::get_attendance_for_date(&conn, &date).unwrap().len(), 1);
+    let preview = preview_cleanup(&conn, CleanupPreviewRequest {
+        operation: "RESET_WORKER_LEDGER".into(), customer_id: Some(worker), cutoff_date: None, period_key: None,
+        period_label: None, start_date: None, end_date: None, notes: None,
+    }).unwrap();
+    assert!(!preview.can_execute);
+    assert!(preview.blockers.iter().any(|text| text.contains("Payroll records are protected")));
 }

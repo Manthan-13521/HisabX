@@ -325,6 +325,7 @@ fn three_month_retention_rollover_preserves_unpaid_balances_and_pnl_and_backup_r
 
     state
         .with_conn(|conn| {
+            conn.execute("UPDATE business_profile SET gst_registration_type = 'UNREGISTERED'", [])?;
             let w1 = mk_worker(conn, "Ramesh", "Operator", 50_000); // Rs 500/day
             let w2 = mk_worker(conn, "Raju", "Helper", 60_000); // Rs 600/day
 
@@ -554,6 +555,7 @@ fn retention_failure_or_mismatch_never_deletes_daily_attendance_and_surfaces_war
 
     state
         .with_conn(|conn| {
+            conn.execute("UPDATE business_profile SET gst_registration_type = 'UNREGISTERED'", [])?;
             let w = mk_worker(conn, "Karan", "Packer", 40_000);
             labour::mark_attendance_with_ref(
                 conn,
@@ -599,6 +601,7 @@ fn continuous_open_month_rollover_retention_executes_without_restart() {
     // Seed expired attendance older than current IST month-2 while AppState stays continuously open
     state
         .with_conn(|conn| {
+            conn.execute("UPDATE business_profile SET gst_registration_type = 'UNREGISTERED'", [])?;
             let w = mk_worker(conn, "Continuous Worker", "Fitter", 50_000);
             // Insert 2024-01 present + absent rows (guaranteed older than any active 3-month window)
             labour::mark_attendance_with_ref(
@@ -924,6 +927,7 @@ fn older_summaries_and_custom_date_pnl_remain_accurate_after_payment_reversal_on
 
     state
         .with_conn(|conn| {
+            conn.execute("UPDATE business_profile SET gst_registration_type = 'UNREGISTERED'", [])?;
             let w = mk_worker(conn, "Archival Reversal Worker", "Smith", 50_000);
             // Work 3 days in 2026-09 (Rs 1,500) + pay Rs 1,500 on 2026-09-30
             for d in ["2026-09-10", "2026-09-11", "2026-09-12"] {

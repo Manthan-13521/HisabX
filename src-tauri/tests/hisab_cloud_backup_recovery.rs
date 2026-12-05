@@ -1131,3 +1131,40 @@ fn fresh_laptop_disaster_recovery_restores_all_finances_and_attachments_identica
     assert_eq!(c_dash.total_sales_sent_paise, a_dash.total_sales_sent_paise);
     assert_eq!(c_dash.total_receivables_paise, a_dash.total_receivables_paise);
 }
+
+#[test]
+fn packaging_failure_preserves_all_existing_local_recovery_generations() {
+    use hisab_desktop_lib::{backup, cloud::secrets::SECRET_RECOVERY_PASSWORD};
+
+    let mock = MockCloudServer::start(MockCloudServerState::default());
+    let dir = tempfile::tempdir().unwrap();
+    let (state, secrets) = setup_connected_state(dir.path(), &mock.base_url, "SyntheticBackupPassword");
+    let seed = sync::run_cloud_sync(&state, true, None, "manual").unwrap();
+    assert!(seed.google_result.unwrap().success && seed.r2_result.unwrap().success);
+    state.with_conn(|conn| {
+        for _ in 0..2 { backup::create_backup(conn, &state.paths, None, "manual")?; }
+        Ok(())
+    }).unwrap();
+    let existing = backup::list_backups(&state.paths, None).unwrap();
+    assert_eq!(existing.len(), 3);
+    let remote_keys = || {
+        let provider = mock.state.lock().unwrap();
+        let drive = provider.drive_files.iter()
+            .filter(|(_, file)| file.name.ends_with(".hisab.enc"))
+            .map(|(id, _)| id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let r2 = provider.r2_objects.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+        (drive, r2)
+    };
+    let remote_before = remote_keys();
+    assert_eq!((remote_before.0.len(), remote_before.1.len()), (1, 1));
+    secrets.set_secret(SECRET_RECOVERY_PASSWORD, "short").unwrap();
+    let error = sync::run_cloud_sync(&state, true, None, "manual").unwrap_err();
+    assert!(error.to_string().contains("at least 8 characters"));
+    let present = backup::list_backups(&state.paths, None).unwrap();
+    assert_eq!(present.len(), 3);
+    assert_eq!(remote_keys(), remote_before);
+    for entry in existing {
+        assert!(present.iter().any(|backup| backup.backup_id == entry.backup_id && backup.manifest_valid));
+    }
+}

@@ -140,12 +140,12 @@ pub fn store_attachment_bytes(
         .optional()?;
 
     if let Some((id, orig, mime, size, rel_path, thumb_rel, status, created_at)) = existing {
-        let obj_abs = paths.attachments_dir.join(&rel_path);
+        let obj_abs = safe_resolve_within(&paths.attachments_dir, &rel_path)?;
         if obj_abs.exists() && sha256_file(&obj_abs).ok().as_deref() == Some(sha256.as_str()) {
             let has_thumb = thumb_rel
                 .as_ref()
-                .map(|t| paths.attachments_dir.join(t).exists())
-                .unwrap_or(false);
+                .and_then(|t| safe_resolve_within(&paths.attachments_dir, t).ok())
+                .is_some_and(|p| p.is_file());
             return Ok(AttachmentInfo {
                 id,
                 sha256,
@@ -160,18 +160,25 @@ pub fn store_attachment_bytes(
         }
     }
 
-    // Two-phase crash-safe staging -> atomic rename
-    let stage_name = format!("{}.tmp", uuid::Uuid::new_v4());
-    let stage_path = paths.staging_dir.join(&stage_name);
+    let prefix = &sha256[..2];
+    let rel_path = format!("objects/{}/{}.{}", prefix, sha256, ext);
+    let obj_abs = safe_resolve_within(&paths.attachments_dir, &rel_path)?;
+    let t_rel = format!("thumbs/{}/{}.png", prefix, sha256);
+    let t_abs = if mime_type.starts_with("image/") {
+        Some(safe_resolve_within(&paths.attachments_dir, &t_rel)?)
+    } else {
+        None
+    };
+    // Two-phase crash-safe staging -> atomic rename.
+    let stage_path = safe_resolve_within(
+        &paths.attachments_dir, &format!("staging/{}.tmp", uuid::Uuid::new_v4()),
+    )?;
     {
         let mut f = File::create(&stage_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
 
-    let prefix = &sha256[..2];
-    let rel_path = format!("objects/{}/{}.{}", prefix, sha256, ext);
-    let obj_abs = paths.attachments_dir.join(&rel_path);
     if let Some(parent) = obj_abs.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -184,10 +191,8 @@ pub fn store_attachment_bytes(
 
     let mut thumb_rel: Option<String> = None;
     let mut dhash_hex = String::new();
-    if mime_type.starts_with("image/") {
-        let t_rel = format!("thumbs/{}/{}.png", prefix, sha256);
-        let t_abs = paths.attachments_dir.join(&t_rel);
-        if t_abs.exists() || generate_thumbnail(bytes, &t_abs) {
+    if let Some(t_abs) = t_abs {
+        if t_abs.is_file() || generate_thumbnail(bytes, &t_abs) {
             thumb_rel = Some(t_rel);
         }
         if let Some(dh) = compute_image_dhash(bytes) {
@@ -401,7 +406,31 @@ pub fn safe_resolve_within(base_dir: &Path, relative: &str) -> AppResult<PathBuf
     {
         return Err(AppError::Validation("Invalid attachment path".into()));
     }
-    Ok(base_dir.join(rel))
+    let mut current = base_dir.to_path_buf();
+    reject_attachment_link(&current)?;
+    for component in rel.components() {
+        current.push(component);
+        reject_attachment_link(&current)?;
+    }
+    Ok(current)
+}
+
+fn reject_attachment_link(path: &Path) -> AppResult<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let is_link = metadata.file_type().is_symlink();
+    #[cfg(windows)]
+    let is_link = {
+        use std::os::windows::fs::MetadataExt;
+        is_link || metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    };
+    if is_link {
+        return Err(AppError::Validation("Linked attachment paths are not supported".into()));
+    }
+    Ok(())
 }
 
 /// Reconciles staging leftovers, missing blobs, and unreferenced files at startup.

@@ -165,7 +165,7 @@ export function DataManagementSection() {
           </h2>
           <p className="text-xs text-muted mt-0.5">
             Permanently delete old records, close financial periods, reclaim SQLite space, and
-            sanitize backups while preserving P&L, Cash Flow, and Balance Sheet totals to ₹0.00.
+            sanitize backups while preserving balances, Trial Balance, P&L, and Cash Flow.
           </p>
         </div>
         {overview && (

@@ -219,20 +219,20 @@ pub struct CleanupExecuteResult {
     pub balance_mismatches: i64,
 }
 
-fn gst_retention_cutoff_date(conn: &Connection) -> AppResult<Option<String>> {
+fn statutory_invoice_cutoff_date(conn: &Connection) -> AppResult<Option<String>> {
     let snap = get_retention_policy_snapshot(conn)?;
     Ok(snap.effective_statutory_cutoff_date)
 }
 
-fn protected_gst_tx_ids(conn: &Connection) -> AppResult<HashSet<String>> {
+fn protected_invoice_tx_ids(conn: &Connection) -> AppResult<HashSet<String>> {
     let mut set = HashSet::new();
-    let Some(cutoff) = gst_retention_cutoff_date(conn)? else {
+    let Some(cutoff) = statutory_invoice_cutoff_date(conn)? else {
         return Ok(set);
     };
     let mut stmt = conn.prepare(
         "SELECT DISTINCT linked_sale_tx_id
          FROM invoices
-         WHERE is_gst_invoice = 1 AND invoice_date >= ?1 AND linked_sale_tx_id IS NOT NULL",
+         WHERE invoice_date >= ?1 AND linked_sale_tx_id IS NOT NULL",
     )?;
     for id in stmt
         .query_map([&cutoff], |r| r.get::<_, String>(0))?
@@ -260,8 +260,8 @@ fn protected_gst_tx_ids(conn: &Connection) -> AppResult<HashSet<String>> {
 fn party_has_retained_invoice(conn: &Connection, party_id: &str, policy: &RetentionPolicySnapshot) -> AppResult<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM invoices WHERE customer_id = ?1
-         AND ((is_gst_invoice = 1 AND invoice_date >= ?2) OR invoice_date >= ?3))",
-        params![party_id, policy.effective_statutory_cutoff_date, policy.companies_act_earliest_deletable_date],
+         AND invoice_date >= ?2)",
+        params![party_id, policy.effective_statutory_cutoff_date],
         |row| row.get(0),
     )?)
 }
@@ -383,7 +383,7 @@ pub fn get_data_management_overview(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
 
-    let protected_gst_invoices_count = if let Some(cutoff) = gst_retention_cutoff_date(conn)? {
+    let protected_gst_invoices_count = if let Some(cutoff) = statutory_invoice_cutoff_date(conn)? {
         conn.query_row(
             "SELECT COUNT(*) FROM invoices WHERE is_gst_invoice = 1 AND invoice_date >= ?1",
             [&cutoff],
@@ -398,8 +398,8 @@ pub fn get_data_management_overview(
         .format("%Y-%m-%d")
         .to_string();
     let policy = get_retention_policy_snapshot(conn)?;
-    let overview_cutoff = policy.companies_act_earliest_deletable_date.as_deref().map_or(one_year_ago.as_str(), |date| date.min(one_year_ago.as_str()));
-    let protected_ids = protected_gst_tx_ids(conn)?;
+    let overview_cutoff = policy.effective_statutory_cutoff_date.as_deref().map_or(one_year_ago.as_str(), |date| date.min(one_year_ago.as_str()));
+    let protected_ids = protected_invoice_tx_ids(conn)?;
     let mut est_tx = 0i64;
     {
         let mut st = conn.prepare(
@@ -597,9 +597,9 @@ pub fn get_worker_data_status(conn: &Connection, labour_id: &str) -> AppResult<W
     }
 
     let policy = get_retention_policy_snapshot(conn)?;
-    if let Some(cutoff) = policy.companies_act_earliest_deletable_date {
+    if let Some(cutoff) = policy.effective_statutory_cutoff_date {
         if worker_has_retained_payroll(conn, labour_id, &cutoff)? {
-            blockers.push(format!("Worker has payroll records within the company retention period beginning {cutoff}."));
+            blockers.push(format!("Worker has payroll records within the configured retention period beginning {cutoff}."));
         }
     }
 
@@ -640,14 +640,13 @@ pub fn get_customer_data_status(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
 
-    let protected_ids = protected_gst_tx_ids(conn)?;
-    let mut protected_gst_tx_count = 0i64;
-    let mut stmt = conn.prepare("SELECT id FROM transactions WHERE customer_id = ?1")?;
-    for id in stmt.query_map([customer_id], |r| r.get::<_, String>(0))?.flatten() {
-        if protected_ids.contains(&id) {
-            protected_gst_tx_count += 1;
-        }
-    }
+    let gst_cutoff = get_retention_policy_snapshot(conn)?.gst_earliest_deletable_date;
+    let protected_gst_tx_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM invoices WHERE customer_id = ?1 AND is_gst_invoice = 1
+         AND linked_sale_tx_id IS NOT NULL AND invoice_date >= ?2",
+        params![customer_id, gst_cutoff],
+        |row| row.get(0),
+    )?;
 
     let mut blockers = Vec::new();
     if legal_hold {
@@ -667,8 +666,8 @@ pub fn get_customer_data_status(
     if protected_gst_tx_count > 0 || party_has_retained_invoice(conn, customer_id, &policy)? {
         blockers.push("Customer has invoice records within the configured retention period.".into());
     }
-    if matches!((&newest_tx_date, &policy.companies_act_earliest_deletable_date), (Some(date), Some(cutoff)) if date >= cutoff) {
-        blockers.push("Customer has transactions within the company retention period.".into());
+    if matches!((&newest_tx_date, &policy.effective_statutory_cutoff_date), (Some(date), Some(cutoff)) if date >= cutoff) {
+        blockers.push("Customer has transactions within the configured retention period.".into());
     }
 
     Ok(CustomerDataStatus {
@@ -703,8 +702,8 @@ fn evaluate_tx_scope(
     end_inclusive: Option<&str>,
     respect_customer_legal_hold: bool,
 ) -> AppResult<TxEvalResult> {
-    let protected_gst = protected_gst_tx_ids(conn)?;
-    let company_cutoff = get_retention_policy_snapshot(conn)?.companies_act_earliest_deletable_date;
+    let protected_invoice_rows = protected_invoice_tx_ids(conn)?;
+    let statutory_cutoff = get_retention_policy_snapshot(conn)?.effective_statutory_cutoff_date;
     let mut clauses = vec!["t.category != 'OPENING'".to_string()];
     let mut binds: Vec<String> = Vec::new();
     if let Some(cid) = customer_id {
@@ -749,8 +748,8 @@ fn evaluate_tx_scope(
         .flatten()
     {
         let (id, amt, is_rev, hold, att_opt, date) = row;
-        if (respect_customer_legal_hold && hold != 0) || protected_gst.contains(&id)
-            || company_cutoff.as_deref().is_some_and(|cutoff| date.as_str() >= cutoff) {
+        if (respect_customer_legal_hold && hold != 0) || protected_invoice_rows.contains(&id)
+            || statutory_cutoff.as_deref().is_some_and(|cutoff| date.as_str() >= cutoff) {
             protected_skipped += 1;
             continue;
         }
@@ -838,9 +837,9 @@ fn evaluate_expense_scope(
         clauses.push(format!("expense_date >= ?{}", binds.len()));
     }
     let policy = get_retention_policy_snapshot(conn)?;
-    let eligible_cutoff = match (cutoff_exclusive, policy.companies_act_earliest_deletable_date.as_deref()) {
-        (Some(requested), Some(company)) => Some(requested.min(company)),
-        (requested, company) => requested.or(company),
+    let eligible_cutoff = match (cutoff_exclusive, policy.effective_statutory_cutoff_date.as_deref()) {
+        (Some(requested), Some(statutory)) => Some(requested.min(statutory)),
+        (requested, statutory) => requested.or(statutory),
     };
     if let Some(c) = eligible_cutoff {
         binds.push(c.to_string());
@@ -874,7 +873,7 @@ fn find_settled_deletable_parties(
     conn: &Connection,
     cutoff_exclusive: Option<&str>,
 ) -> AppResult<(Vec<String>, i64)> {
-    let protected_gst = protected_gst_tx_ids(conn)?;
+    let protected_invoice_rows = protected_invoice_tx_ids(conn)?;
     let policy = get_retention_policy_snapshot(conn)?;
     let mut stmt = conn.prepare(
         "SELECT id FROM customers WHERE current_due_paise = 0 AND legal_hold = 0",
@@ -891,7 +890,7 @@ fn find_settled_deletable_parties(
             .query_map([&cid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .flatten()
         {
-            if protected_gst.contains(&r.0) || policy.companies_act_earliest_deletable_date.as_deref().is_some_and(|cutoff| r.1.as_str() >= cutoff) {
+            if protected_invoice_rows.contains(&r.0) || policy.effective_statutory_cutoff_date.as_deref().is_some_and(|cutoff| r.1.as_str() >= cutoff) {
                 has_protected = true;
                 break;
             }
@@ -1151,11 +1150,11 @@ pub fn preview_cleanup(
             };
             if op != "PERMANENT_DELETE_WORKER" {
                 let policy = get_retention_policy_snapshot(conn)?;
-                if let Some(company_cutoff) = policy.companies_act_earliest_deletable_date {
-                    if cutoff.as_ref().is_none_or(|requested| requested > &company_cutoff)
-                        && worker_has_retained_payroll(conn, wid, &company_cutoff)?
+                if let Some(statutory_cutoff) = policy.effective_statutory_cutoff_date {
+                    if cutoff.as_ref().is_none_or(|requested| requested > &statutory_cutoff)
+                        && worker_has_retained_payroll(conn, wid, &statutory_cutoff)?
                     {
-                        blockers.push(format!("Company payroll records are protected. Use a cutoff no later than {company_cutoff}."));
+                        blockers.push(format!("Payroll records are protected. Use a cutoff no later than {statutory_cutoff}."));
                     }
                 }
             }

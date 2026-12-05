@@ -52,14 +52,9 @@ pub fn gst_annual_return_cutoff_date(today_ist: NaiveDate) -> String {
     let threshold_due = today_ist
         .checked_sub_months(Months::new(72))
         .unwrap_or(today_ist);
-    // Find the first FY start (April 1) whose Dec 31 due date > threshold_due
-    // If threshold_due is e.g. 2020-12-05, FY 2019-20 (due 2020-12-31) > 2020-12-05 -> protected from 2019-04-01!
-    // If threshold_due is 2021-01-15, FY 2019-20 (due 2020-12-31) has expired -> protected from 2020-04-01!
-    let protected_fy_end_year = if threshold_due.month() == 12 && threshold_due.day() == 31 {
-        threshold_due.year() + 1
-    } else {
-        threshold_due.year()
-    };
+    // Keep the record through the last day. The first FY still under the ordinary
+    // deadline is the one whose December 31 falls in the threshold year.
+    let protected_fy_end_year = threshold_due.year();
     let fy_start_year = protected_fy_end_year - 1;
     NaiveDate::from_ymd_opt(fy_start_year, 4, 1)
         .unwrap_or(today_ist)
@@ -124,4 +119,18 @@ pub fn get_retention_policy_snapshot(conn: &Connection) -> AppResult<RetentionPo
         r2_backup_limit: CLOUD_PROVIDER_BACKUP_RETENTION,
         payroll_active_months: 3,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_gst_cutoff_keeps_records_through_the_last_day() {
+        let date = |year, month, day| NaiveDate::from_ymd_opt(year, month, day).unwrap();
+        assert_eq!(gst_annual_return_cutoff_date(date(2026, 12, 31)), "2019-04-01");
+        assert_eq!(gst_annual_return_cutoff_date(date(2027, 1, 1)), "2020-04-01");
+        assert_eq!(companies_act_eight_fy_cutoff_date(date(2027, 3, 31)), "2018-04-01");
+        assert_eq!(companies_act_eight_fy_cutoff_date(date(2027, 4, 1)), "2019-04-01");
+    }
 }

@@ -410,6 +410,9 @@ pub fn reconcile_and_prune_attendance_retention_at(
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = Utc::now().to_rfc3339();
+    let policy = super::retention_policy::get_retention_policy_snapshot(&tx)?;
+    let prune_before_month = policy.effective_statutory_cutoff_date.as_deref()
+        .map_or(cutoff_month.as_str(), |date| cutoff_month.as_str().min(&date[..7]));
 
     let expired_months: Vec<String> = {
         let mut st = tx.prepare(
@@ -420,7 +423,7 @@ pub fn reconcile_and_prune_attendance_retention_at(
              ORDER BY ym ASC",
         )?;
         let rows = st
-            .query_map([&cutoff_month], |r| r.get(0))?
+            .query_map([prune_before_month], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };

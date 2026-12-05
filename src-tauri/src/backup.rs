@@ -160,7 +160,7 @@ pub fn create_backup(
         let mut copied_paths = std::collections::HashSet::new();
         for att in &attachments {
             let safe_rel = validate_safe_rel_path(&att.relative_path)?;
-            let src_file = paths.attachments_dir.join(safe_rel);
+            let src_file = receipt_path(&paths.attachments_dir, &att.relative_path, false)?;
             let src_meta = fs::symlink_metadata(&src_file).map_err(|e| {
                 AppError::Storage(format!("Cannot back up attachment {}: {e}", att.id))
             })?;
@@ -928,6 +928,7 @@ fn receipt_path(root: &Path, relative: &str, create_parents: bool) -> AppResult<
     if !rel.starts_with("objects") || rel.components().count() < 2 {
         return Err(AppError::Validation("Backup receipt is outside the object store".into()));
     }
+    let resolved = crate::storage::safe_resolve_within(root, relative)?;
     regular_directory(root)?;
     let mut dir = root.to_path_buf();
     for comp in rel.parent().expect("receipt path has parent").components() {
@@ -941,7 +942,7 @@ fn receipt_path(root: &Path, relative: &str, create_parents: bool) -> AppResult<
         }
         regular_directory(&dir)?;
     }
-    Ok(root.join(rel))
+    Ok(resolved)
 }
 
 fn check_receipt(path: &Path, attachment: &BackupAttachmentEntry) -> AppResult<()> {
