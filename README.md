@@ -1,115 +1,149 @@
-# HisabX (Hisab Desktop)
+<div align="center">
+  <img src="src-tauri/icons/128x128@2x.png" alt="Hisab Logo" width="88" height="88" />
+  <h1>Hisab</h1>
+  <p><strong>Business Made Simple.</strong></p>
 
-**Hisab — Business Made Simple** (`v1.0.0`)
+  <p>
+    <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.0">
+      <img src="https://img.shields.io/badge/Version-v1.0.0--pilot-6366f1?style=flat-square" alt="Version v1.0.0" />
+    </a>
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows x64" />
+    <img src="https://img.shields.io/badge/Storage-Offline--First%20SQLite-10b981?style=flat-square" alt="Offline-First" />
+    <img src="https://img.shields.io/badge/Cloud-Google%20Drive%20%26%20Cloudflare%20R2-f59e0b?style=flat-square" alt="Cloud Backup" />
+  </p>
 
-An independent, lightweight, offline-first desktop accounting and business management application built with **Tauri v2**, **React 19**, **TypeScript**, **Tailwind CSS v4**, and **Rust + SQLite**.
-
----
-
-## Key Features
-
-- **Offline SQLite Storage**: Local-first encrypted/authenticated database with WAL durability and startup integrity checks.
-- **Parties & Ledgers**: Customer & party management, running receivable balances, and multi-item transaction history.
-- **Sales, Payments & Expenses**: Fast billing, partial/full payments (`Cash`, `UPI`, `Bank`), expense tracking, and receipt attachments.
-- **GST & Non-GST Invoices**: Professional printable/exportable invoice generation.
-- **Payroll & Labour**: Worker records, attendance, and wage tracking.
-- **PDF & Excel Reports**: Native Rust-generated PDF (`pdf-writer`) and Excel (`rust_xlsxwriter`) financial statements and registers.
-- **Backups & Recovery**: Verified local archive backups and optional cloud backup integration (see [Cloud Backup Setup](docs/CLOUD_BACKUP_SETUP.md)).
-
----
-
-## Installation & Build Guide
-
-### 1. Prerequisites
-
-Ensure the following tools are installed on your machine:
-
-1. **Node.js** (v20 LTS or newer)
-2. **pnpm** (`corepack enable` or `npm install -g pnpm`)
-3. **Rust & Cargo** (stable toolchain via [rustup.rs](https://rustup.rs))
-4. **Platform Native Dependencies**:
-   - **Windows 10 / 11**:
-     - [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (Desktop development with C++ workload)
-     - **WebView2 Runtime** (pre-installed on Windows 10/11)
-     - **NSIS** (used automatically by Tauri for Windows `.exe` installer bundling)
-   - **macOS**:
-     - Xcode Command Line Tools:
-       ```bash
-       xcode-select --install
-       ```
-   - **Linux (Ubuntu / Debian)**:
-     ```bash
-     sudo apt update
-     sudo apt install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
-     ```
+  <p>
+    <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.0/Hisab_1.0.0_x64-setup.exe">
+      <img src="https://img.shields.io/badge/Download%20Hisab%20for%20Windows-6.06%20MB%20(.exe)-2563eb?style=for-the-badge&logo=windows&logoColor=white" alt="Download Hisab for Windows" />
+    </a>
+  </p>
+  <p>
+    <sub>
+      <strong>~5.78 MiB (6,063,554 bytes)</strong> · Controlled-Pilot Prerelease · Windows 10/11 (64-bit) Installer<br />
+      No Git, Rust, Node.js, PowerShell, or coding tools required ·
+      <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.0/SHA256SUMS.txt">SHA-256 Checksum</a> ·
+      <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.0">Release Notes</a>
+    </sub>
+  </p>
+</div>
 
 ---
 
-### 2. Clone the Repository & Install Packages
-
-```bash
-git clone https://github.com/Manthan-13521/HisabX.git
-cd HisabX
-pnpm install
-```
+**Hisab** is a fast, lightweight, offline-first Windows accounting and business management desktop application built for shopkeepers, wholesalers, distributors, and small businesses. Every customer balance, supplier payable, invoice, receipt, and ledger entry works instantly offline on your computer, with optional encrypted backups to your own **Google Drive** or **Cloudflare R2** storage.
 
 ---
 
-### 3. Run in Development Mode
+## Screenshots
 
-Launch the Vite frontend (`http://localhost:1420`) together with the Tauri desktop window:
-
-```bash
-pnpm tauri dev
-```
-
-*(To run only the frontend dev server in a browser without the Rust shell, use `pnpm run dev`.)*
+<p align="center">
+  <img src="docs/images/dashboard.png" alt="Hisab Dashboard" width="49%" />
+  <img src="docs/images/customers.png" alt="Customers and Ledgers" width="49%" />
+</p>
+<p align="center">
+  <img src="docs/images/analysis.png" alt="Business Financial Analysis" width="49%" />
+  <img src="docs/images/cloud-backup.png" alt="Local and Cloud Backups" width="49%" />
+</p>
+<p align="center"><sub>Captured from synthetic QA business data. No real business records or credentials are shown.</sub></p>
 
 ---
 
-### 4. Build Production App & Installer
+## Everything Your Business Needs
 
-#### Build Frontend Bundle
-```bash
-pnpm run build
-```
-This runs `tsc -b && vite build` and outputs static assets to `dist/`.
+- **Customers & Suppliers:** Track receivables, payables, opening balances, and complete party ledgers in one unified directory.
+- **Sales, Purchases & Inventory Costs:** Record products sent and received with quantities, rates, discounts, optional item cost tracking, and product catalogue autocomplete.
+- **Payments & Expenses:** Log `Cash`, `UPI`, and `Bank` payments, reversals, duplicate-payment protection, and business expenses.
+- **GST & Non-GST Invoices:** Generate clean printable and exportable invoices directly from transactions or standalone billing.
+- **Payroll & Attendance:** Maintain worker salaries, daily attendance registers, advances, and exact wage payments.
+- **Financial Analysis:** Review Profit & Loss (accrual) vs. actual Cash Flow, Trial Balance integrity, receivables/payables, and expense breakdowns.
+- **PDF & Excel Exports:** Native, formatted PDF statements and `.xlsx` spreadsheets generated locally without needing internet access.
+- **Automatic Attachment Compression:** Photos of bills and receipts are automatically compressed (WebP) and deduplicated to save disk space while keeping PDFs intact.
+- **Encrypted Cloud Backup (Google Drive & Cloudflare R2):** AES-256-GCM encrypted backups protected by your own portable recovery password. Automatic 6-hour sync runs while Hisab is open, skips unchanged data, retries after offline failures, and keeps the latest **2** verified backups per provider alongside **3** local recovery backups and **3** pre-restore snapshots.
+- **Permanent Data Cleanup with Financial Protection:** Trim old settled historical records before a cutoff date while automatically consolidating opening balances and blocking unsafe deletions that would break accounting parity.
+- **Disaster Recovery & New-Computer Migration:** Restore your entire business directly from Google Drive or Cloudflare R2 on a brand-new Windows PC with zero financial drift.
+- **100% Offline-First:** All day-to-day billing, accounting, and reporting work smoothly without an internet connection.
 
-#### Build Desktop Executable & Installer (Tauri)
-```bash
-pnpm tauri build
-```
-- **Windows**: Produces the standalone binary and NSIS installer (`currentUser` install mode) under:
-  `src-tauri/target/release/bundle/nsis/`
-- **macOS / Linux**: If you only want the compiled desktop binary without Windows NSIS bundling (since `tauri.conf.json` configures `"targets": ["nsis"]`), run:
-  ```bash
-  pnpm tauri build --no-bundle
+---
+
+## Simple Installation Instructions
+
+No programming tools or technical setup are required:
+
+1. **Click [Download Hisab for Windows](https://github.com/Manthan-13521/HisabX/releases/download/v1.0.0/Hisab_1.0.0_x64-setup.exe)** above.
+2. **Open the downloaded installer** (`Hisab_1.0.0_x64-setup.exe`).
+3. **Follow the installation instructions** on screen.
+4. **Launch Hisab** from your Desktop shortcut or Windows Start Menu.
+5. **Configure your business** details and **replace the initial login PIN** when prompted.
+6. **Connect your preferred cloud backup provider** (Google Drive and/or Cloudflare R2) under **Business Settings -> Cloud Backup**.
+
+### System Requirements & Controlled-Pilot Notice
+
+- **Supported OS:** Windows 10 or Windows 11 (64-bit / x64). Edge WebView2 Runtime is built into modern Windows.
+- **Installer Checksum (SHA-256):**
+  ```text
+  01bad64a9711b160f5154e7d78507ccea721e34251b586492e422f2f000af283  Hisab_1.0.0_x64-setup.exe
   ```
+- **Unsigned Installer Warning:** This `v1.0.0` installer is currently unsigned (Authenticode code signing is an external release step). Windows SmartScreen may show *"Windows protected your PC"*. Verify the file SHA-256 matches the checksum above, then click **More info -> Run anyway**.
+- **Controlled-Pilot Prerelease Status:** Full accounting, Google Drive, Cloudflare R2, dual-provider sync, and fresh-profile disaster recovery passed live end-to-end testing under Windows 11 ARM x64 emulation. Native bare-metal Intel/AMD Windows PC installation and Authenticode signing remain pending before general public release.
 
 ---
 
-### 5. Running Tests & Verification
+## Backup & Recovery Instructions
 
-```bash
-# TypeScript type-checking
-pnpm run typecheck
+### 1. Set Your Portable Recovery Password
+In **Business Settings -> Cloud Backup**:
+1. Enter an 8+ character **Portable Cloud Recovery Password** and click **Save Key**.
+2. **Write down or store a copy offline** (for example, in a password manager or locked safe). Your cloud backups are encrypted with AES-256-GCM using this key—without it, cloud backups cannot be decrypted on a new computer.
 
-# Frontend unit & UI tests (Vitest)
-pnpm test
+### 2. Connect Google Drive
+1. Under **Google Drive**, enter your Google Desktop OAuth Client ID (and Client Secret if required; see [Cloud Backup Setup](docs/CLOUD_BACKUP_SETUP.md)).
+2. Click **Sign in with Google Drive** and approve access in your browser. Hisab uses the restricted `drive.file` scope and can only access its own dedicated backup folder.
 
-# Rust backend & export tests
-cargo test --manifest-path src-tauri/Cargo.toml
-```
+### 3. Connect Cloudflare R2
+1. Under **Cloudflare R2**, enter your **Cloudflare Account ID**, private **Bucket Name**, **R2 Access Key ID**, and **R2 Secret Access Key** (*Object Read & Write* scoped to your backup bucket).
+2. Click **Test & Connect R2**.
+
+### 4. Automatic & Manual Backups
+- **Manual:** Click **Back Up Now** at any time to encrypt, upload, and verify checksums immediately.
+- **Automatic:** By default, Hisab syncs every **6 hours** while open whenever your data has changed. Unchanged data is skipped automatically, and failed uploads while offline are queued and retried automatically once connectivity returns. Each cloud provider retains strictly the latest **2** verified backups.
+
+### 5. Restore Data on a New Computer
+1. Install and open **Hisab** on the new Windows PC.
+2. On the login screen, click **Recover Business from Cloud Backup**.
+3. Choose **Google Drive** (sign in) or **Cloudflare R2** (enter Account ID, Private Bucket Name, Access Key ID, Secret Access Key), then click **Discover Cloud Backups**.
+4. Select the backup generation you want to restore, enter your **Portable Cloud Recovery Password**, type **`RESTORE`**, and click **Restore from Cloud**.
+5. Sign in with your business PIN once recovery finishes.
+
+### 6. Resume Automatic Backups After Recovery
+- Your cloud recovery password stays in your previous computer's Windows Credential Manager and is not copied automatically to a new PC.
+- Right after recovering onto a new PC, Hisab shows **`Required`** next to *Portable Cloud Recovery Password*. Open **Business Settings -> Cloud Backup**, re-enter your recovery password, and click **Save Key** (plus **Test & Connect R2** if using R2) so the badge turns **`Configured`** and automatic 6-hour backups resume.
+
+### 7. Safely Updating Hisab
+- Download the newer `Hisab_*_x64-setup.exe` release and run it directly without deleting your business folder (`%LOCALAPPDATA%\com.hisab.business`).
+- Your SQLite database, receipt attachments, and Windows Credential Manager secrets remain preserved across upgrades, and Hisab retains automatic local safety backups before applying changes.
+
+### Important Storage Ceiling & Attachment Limitations
+- Cloud backups currently include all receipt/bill attachments in a single compressed archive capped at **1 GiB** (compressed) for transfer and reliability safety.
+- Because images and PDFs do not shrink much further, heavy daily attachment usage (e.g., 300 records/day with 100% attachments) can reach the 1 GiB cloud archive limit in **1.46–3.19 months** (vs. **14.50–31.65 months** at 10% attachment density).
+- Run periodic historical cleanup for older settled years if you attach many receipts, and always keep local full backups. *(A separate **Database-Only Cloud Backup Mode** has been proposed in the architecture report and is awaiting approval for a future release.)*
 
 ---
 
-## Project Structure
+## Verified Testing Results & Current Limitations
 
-- `src/` — React + TypeScript frontend (`pages/`, `components/`, `lib/`)
-- `src-tauri/` — Rust Tauri backend (`src/services/`, `src/db.rs`, `tests/`)
-- `docs/` — Architecture, schema, cloud backup, and verification documentation:
-  - [Architecture Overview](docs/ARCHITECTURE.md)
-  - [Database Schema](docs/DATABASE_SCHEMA.md)
-  - [Cloud Backup Setup](docs/CLOUD_BACKUP_SETUP.md)
-  - [Verification & Release Report](docs/VERIFICATION_AND_RELEASE_REPORT.md)
-- `tests/` — Frontend Vitest suites
+| Area | Verification Summary |
+| --- | --- |
+| Automated Regression | **87** Rust integration/unit tests passed (`4` opt-in long-stress tests) · **25** Vitest frontend tests passed · TypeScript `--noEmit` clean |
+| Scale & Core Accounting | 1,000,000-record stress benchmark passed · Strict integer-paise double-entry parity across sales, purchases, payments, expenses, GST/non-GST invoices, and payroll |
+| Live Google Drive & Cloudflare R2 | Independently verified 5-generation rotation (`2` active retained), 6-hour scheduler, unchanged-data skipping, offline failure queuing & restart retry, simultaneous dual-provider isolation, permanent cutoff cleanup sync, and stale/corrupted archive restore protection |
+| Fresh-Profile Disaster Recovery | Fresh Windows profiles recovered `v1` (login screen) and `v2` (in-app) from both Google Drive and Cloudflare R2 with **0 paise drift** across all **38** SQLite tables, verified attachment SHA-256 fingerprints, post-recovery transactions, and subsequent `v3` backups |
+| Remaining Limitations | Bare-metal Intel/AMD Windows PC smoke test pending (ARM VM x64 emulation verified) · Installer Authenticode signing pending · Read-Only R2 token connects during bucket listing and fails safely at upload |
+
+---
+
+## Documentation & Reports
+
+- [Developer Build & Test Guide](docs/DEVELOPER_GUIDE.md) — source setup, prerequisites, Cargo/Vitest commands, and project structure
+- [Cloud Backup Setup Guide](docs/CLOUD_BACKUP_SETUP.md) — creating a Google OAuth Desktop client or scoped Cloudflare R2 bucket
+- [Architecture Overview](docs/ARCHITECTURE.md) & [Database Schema](docs/DATABASE_SCHEMA.md)
+- [Smart Data Management & Cloud DR Report](SMART_DATA_MANAGEMENT_REPORT.md) — full live Google Drive, Cloudflare R2, dual-provider, and recovery audit logs
+- [Verification & Release Report](docs/VERIFICATION_AND_RELEASE_REPORT.md)
