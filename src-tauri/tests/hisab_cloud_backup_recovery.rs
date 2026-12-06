@@ -1352,3 +1352,42 @@ fn sanitized_replacement_reports_partial_deletion_and_keeps_cached_counts_exact(
     assert_eq!(remote.drive_files.values().filter(|file| file.name.ends_with(".hisab.enc")).count(), 1);
     assert_eq!(remote.r2_objects.len(), 1);
 }
+
+#[test]
+fn recovered_device_missing_recovery_secret_reports_unconfigured_until_resaved() {
+    let mock = MockCloudServer::start(MockCloudServerState::default());
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) = setup_connected_state(dir.path(), &mock.base_url, "RecoverKey#123");
+
+    // Simulate a database restored onto a new PC where SQLite says recovery_key_configured = 1,
+    // but the new PC's OS credential vault does not yet contain SECRET_RECOVERY_PASSWORD.
+    state
+        .secrets
+        .delete_secret(hisab_desktop_lib::cloud::secrets::SECRET_RECOVERY_PASSWORD)
+        .unwrap();
+
+    let overview_missing = sync::get_cloud_overview(&state).unwrap();
+    assert!(
+        !overview_missing.recovery_key_configured,
+        "Must not report recovery_key_configured=true when OS credential vault lacks the secret"
+    );
+    let warn = overview_missing.outdated_warning.as_deref().unwrap_or("");
+    assert!(
+        warn.contains("credential vault"),
+        "Expected prompt to re-save recovery password in credential vault, got: {warn}"
+    );
+
+    let err = sync::run_cloud_sync(&state, true, None, "manual").unwrap_err();
+    assert!(
+        err.to_string().contains("Cloud Recovery Password"),
+        "Expected missing recovery password error, got: {err}"
+    );
+
+    // Re-saving the recovery password on the new PC restores configured status and lets scheduled sync resume.
+    let overview_restored = sync::set_recovery_password(&state, "RecoverKey#123".into()).unwrap();
+    assert!(overview_restored.recovery_key_configured);
+
+    let sync_res = sync::run_cloud_sync(&state, false, None, "scheduled").unwrap();
+    assert!(sync_res.google_result.as_ref().unwrap().success);
+    assert!(sync_res.r2_result.as_ref().unwrap().success);
+}

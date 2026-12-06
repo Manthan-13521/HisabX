@@ -349,3 +349,45 @@ At 100% attachment density (300 attachments/day), single-archive cloud uploads h
 - **Cloudflare R2**: **NO-GO (BLOCKED)** — no live bucket/credentials tested.
 - **Native Intel/AMD Bare-Metal Windows x64**: **NOT TESTED (BLOCKED)** — pending local execution of `Hisab_1.0.0_x64-setup.exe` on the Intel/AMD Windows PC.
 - **Public Distribution**: **NO-GO** until Authenticode signing is completed and native Intel/AMD smoke verification is recorded.
+
+---
+
+## 13. Recovery Password Status Fix, Scheduler Resumption & Architecture Proposal — 7 December 2026 IST
+
+### Confirmed Defect Fixed (`src-tauri/src/cloud/sync.rs`)
+
+- **Root Cause**: `get_cloud_backup_overview` previously returned `cloud_backup_settings.recovery_key_configured` directly from SQLite. After restoring a backup onto a new Windows profile or PC, SQLite contained `recovery_key_configured = 1`, even though `cloud_recovery_password` was not yet present in the new machine's Windows Credential Manager—causing the UI to display `Configured` while backups could not run.
+- **Fix**: `get_cloud_backup_overview` now checks `state.secrets.get_secret(SECRET_RECOVERY_PASSWORD)` in the current OS Credential Manager and computes `recovery_key_configured = settings.recovery_key_configured && recovery_key_available`. When `settings.recovery_key_configured` is `true` in SQLite but the secret is missing from the local vault, `recovery_key_configured` is `false` (displaying `Required` in `Settings -> Cloud Backup`) and `outdated_warning` surfaces: *"Portable Cloud Recovery Password is not saved in this computer's credential vault. Re-enter and save your recovery password before automatic or manual cloud backups can run."*
+
+### Verification & Rebuilt Candidate
+
+- **Rust Regression (`cargo test`)**: **87 passed, 0 failed, 4 opt-in ignored** (including new test `recovered_device_missing_recovery_secret_reports_unconfigured_until_resaved` in `src-tauri/tests/hisab_cloud_backup_recovery.rs`, which passed **8/8**).
+- **Frontend Regression (`pnpm run typecheck && pnpm test`)**: `tsc --noEmit` passed; Vitest **25 passed** (3 test files).
+- **Rebuilt Windows x64 MSVC Installer**:
+  - `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Hisab_1.0.0_x64-setup.exe`: **6,063,554 bytes**, SHA-256 `01bad64a9711b160f5154e7d78507ccea721e34251b586492e422f2f000af283`.
+  - Installed PE32+ x64 binary (`C:\Users\HisabRecoveryQA\AppData\Local\Hisab\hisab-desktop.exe`): **23,988,736 bytes**, SHA-256 `1d89dd0ca155e0c52baaaa05945114d6ed3e00759dd0589706b9fd0d25ed2a91`.
+- **Live `HisabRecoveryQA` Verification (Windows 11 ARM VM x64 emulation)**:
+  - With `cloud_recovery_password` removed from `HisabRecoveryQA`'s Credential Manager, `Settings -> Cloud Backup` displayed the **`Required`** badge and the credential-vault re-entry warning banner (`BADGE_SHOWS_REQUIRED=true`, `WARNING_BANNER_PROMPTS_RESAVE=true`).
+  - Re-entering and saving the recovery password switched the badge to **`Configured`** (`BADGE_SHOWS_CONFIGURED=true`) and cleared the warning.
+  - Posting a `10.00` payment on `Campaign Electricals` (`53,999` paise due; balanced journal `1,193,601` paise/side) and advancing the 6-hour schedule triggered automatic startup cloud sync, uploading `hisab_backup_20261206T203820Z_cloud_auto` (`remote_id: 10tbqsRJMYfvmN-Xn5JR-761dRsnU_z2r`, `40,307` bytes ciphertext / `39,625` bytes plaintext, `verified: 1`, `active_backup_count: 2`, `total_bytes_used: 79,723`, `consecutive_failures: 0`, `last_error: null`, `PRAGMA integrity_check = ok`, `foreign_key_check = []`).
+- **Remaining Blocked / External Items**:
+  - **Cloudflare R2**: **BLOCKED** (pending live bucket credentials).
+  - **Native Intel/AMD Windows x64 PC**: **BLOCKED / NOT TESTED** (`192.168.1.13` unreachable from the Mac; pending local run of the rebuilt `Hisab_1.0.0_x64-setup.exe`).
+  - **Authenticode Executable Signing**: **EXTERNAL REQUIREMENT**.
+
+### Proposed Architecture (Not Implemented — Pending Approval): Database-Only Cloud Backup Mode
+
+At **300 records/day × 24 days/month (86,400 records/year)**, incompressible attachments push single-archive cloud uploads to the **1 GiB compressed ceiling** in **1.46–3.19 months** at 100% attachment density (or **14.50–31.65 months** at 10% density). To support multi-year cloud disaster recovery without hitting the 1 GiB limit, we propose a separate, explicitly approved enhancement:
+
+1. **Dual-Tier Backup Policy**:
+   - **Local Backups (Complete)**: Keep full local backups (`hisab.db` + all `attachments/*` + `manifest.json`) unchanged so on-premise recovery always includes every receipt/PDF.
+   - **Cloud Backups (Optional Database-Only Mode)**: Add a `cloud_include_attachments` setting (or `database_only` mode in `Settings -> Cloud Backup`) that packages `hisab.db` + `manifest.json` (`attachments_included: false`) without `attachments/*` blobs. At ~5% gzip ratio (`~3.75 MB/year` for 86,400 records/year), a single database-only cloud archive stays well under 1 GiB for decades.
+2. **Safe Restore Disclosure & Integrity**:
+   - Cloud discovery and restore modals clearly badge `Database-Only (No Attachments)` vs `Full (With Attachments)`.
+   - Restoring a database-only cloud archive preserves `attachments` metadata/SHA-256 rows and never silently pretends attachment files are present on disk, allowing subsequent re-linking from a local backup or external folder if needed.
+
+### Final Production Readiness Decision
+
+- **Google Drive Backup & Cross-Device Disaster Recovery (Windows x64 on ARM VM emulation):** **GO for Controlled Business Pilot** — the recovery password status defect is fixed and live-verified, and automatic 6-hour scheduled backups resume cleanly after re-saving the recovery password on a recovered device.
+- **Cloudflare R2:** **NO-GO (BLOCKED)** pending live credentials.
+- **Native Intel/AMD Bare-Metal Windows x64 & Unrestricted Public Distribution:** **NO-GO** until native Intel/AMD smoke testing of the rebuilt `Hisab_1.0.0_x64-setup.exe` and Authenticode signing are completed.

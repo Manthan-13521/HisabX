@@ -283,6 +283,15 @@ pub fn get_cloud_overview(state: &AppState) -> AppResult<CloudBackupOverview> {
                 .flatten()
                 .is_some();
 
+        let recovery_key_available = state
+            .secrets
+            .get_secret(SECRET_RECOVERY_PASSWORD)
+            .ok()
+            .flatten()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let recovery_key_configured = settings.recovery_key_configured && recovery_key_available;
+
         let (gd_peak, gd_warn) = build_quota_metrics("google_drive", &gd_state, &gd_backups, db_size);
         let (r2_peak, r2_warn) = build_quota_metrics("cloudflare_r2", &r2_state, &r2_backups, db_size);
 
@@ -313,7 +322,12 @@ pub fn get_cloud_overview(state: &AppState) -> AppResult<CloudBackupOverview> {
                 }
             }
         }
-        if (gd_connected || r2_connected) && !settings.recovery_key_configured {
+        if settings.recovery_key_configured && !recovery_key_available {
+            warnings.push(
+                "Portable Cloud Recovery Password is not saved in this computer's credential vault. Re-enter and save your recovery password before automatic or manual cloud backups can run."
+                    .into(),
+            );
+        } else if (gd_connected || r2_connected) && !recovery_key_configured {
             warnings.push(
                 "Set a portable Cloud Recovery Password so backups can be encrypted and restored on another laptop."
                     .into(),
@@ -329,7 +343,7 @@ pub fn get_cloud_overview(state: &AppState) -> AppResult<CloudBackupOverview> {
         Ok(CloudBackupOverview {
             auto_cloud_enabled: settings.auto_cloud_enabled,
             interval_hours: settings.interval_hours,
-            recovery_key_configured: settings.recovery_key_configured,
+            recovery_key_configured,
             current_data_fingerprint: fingerprint,
             data_changed_since_last_cloud: data_changed,
             outdated_warning,
