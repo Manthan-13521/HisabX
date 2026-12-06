@@ -34,12 +34,8 @@ use std::sync::{
 };
 use std::thread;
 
-const VALID_PNG: &[u8] = &[
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0,
-    1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0a, 0x49, 0x44, 0x41, 0x54,
-    0x78, 0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d, 0xb4, 0, 0, 0, 0, 0x49, 0x45, 0x4e,
-    0x44, 0xae, 0x42, 0x60, 0x82,
-];
+#[path = "common/receipt_fixture.rs"]
+mod receipt_fixture;
 
 #[derive(Default)]
 struct MockDriveFile {
@@ -911,9 +907,12 @@ fn fresh_laptop_disaster_recovery_restores_all_finances_and_attachments_identica
         "DisasterRecoverySecret#2026",
     );
 
-    let att_id = laptop_a
+    let original_receipt = receipt_fixture::receipt_png(false, false);
+    let attachment = laptop_a
         .with_conn(|conn| {
-            let att = storage::store_attachment_bytes(conn, &laptop_a.paths, "invoice_scan.png", VALID_PNG)?;
+            let att = storage::store_attachment_bytes(conn, &laptop_a.paths, "invoice_scan.png", &original_receipt)?;
+            assert_eq!(att.mime_type, "image/webp");
+            assert!(att.size_bytes < original_receipt.len() as i64);
             let cust = customers::create_customer(
                 conn,
                 CreateCustomerInput {
@@ -987,7 +986,7 @@ fn fresh_laptop_disaster_recovery_restores_all_finances_and_attachments_identica
                     idempotency_key: Some("dr-exp-1".into()),
                 },
             )?;
-            Ok(att.id)
+            Ok(att)
         })
         .unwrap();
 
@@ -1064,7 +1063,9 @@ fn fresh_laptop_disaster_recovery_restores_all_finances_and_attachments_identica
             let d = analytics::get_dashboard_stats(conn, &f)?;
             let an = analytics::get_analysis(conn, &f)?;
             let tb = accounting::get_trial_balance(conn, None)?;
-            let p = storage::resolve_attachment_path(conn, &laptop_b.paths, &att_id)?;
+            let p = storage::resolve_attachment_path(conn, &laptop_b.paths, &attachment.id)?;
+            assert_eq!(storage::sha256_file(&p)?, attachment.sha256);
+            assert_eq!(storage::check_attachment_duplicates(conn, &original_receipt)?[0].attachment_id, attachment.id);
             Ok((d, an, tb, p.is_file()))
         })
         .unwrap();
@@ -1126,7 +1127,12 @@ fn fresh_laptop_disaster_recovery_restores_all_finances_and_attachments_identica
     )
     .unwrap();
     let c_dash = laptop_c
-        .with_conn(|conn| analytics::get_dashboard_stats(conn, &DateRangeFilter::default()))
+        .with_conn(|conn| {
+            let path = storage::resolve_attachment_path(conn, &laptop_c.paths, &attachment.id)?;
+            assert_eq!(storage::sha256_file(&path)?, attachment.sha256);
+            assert_eq!(storage::check_attachment_duplicates(conn, &original_receipt)?[0].attachment_id, attachment.id);
+            analytics::get_dashboard_stats(conn, &DateRangeFilter::default())
+        })
         .unwrap();
     assert_eq!(c_dash.total_sales_sent_paise, a_dash.total_sales_sent_paise);
     assert_eq!(c_dash.total_receivables_paise, a_dash.total_receivables_paise);

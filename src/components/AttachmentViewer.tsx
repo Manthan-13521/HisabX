@@ -31,7 +31,12 @@ export function AttachmentViewer({ attachmentId, onClose }: AttachmentViewerProp
     if (!data) return;
     const a = document.createElement("a");
     a.href = data.dataUrl;
-    a.download = data.info.originalFilename;
+    // A lossless PNG optimization uses a WebP container. Keep its download
+    // extension consistent with the stored MIME type.
+    const name = data.info.originalFilename;
+    a.download = data.info.mimeType === "image/webp" && !name.toLowerCase().endsWith(".webp")
+      ? `${name.replace(/\.[^.]+$/, "") || "attachment"}.webp`
+      : name;
     a.click();
   };
 

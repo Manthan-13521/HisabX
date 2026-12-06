@@ -48,6 +48,7 @@ export function PaymentTransactionModal({
   const [notes, setNotes] = useState("");
   const [receiptId, setReceiptId] = useState<string | undefined>(undefined);
   const [receiptName, setReceiptName] = useState("");
+  const [keepOriginalReceipt, setKeepOriginalReceipt] = useState(false);
   const [dupAttNotice, setDupAttNotice] = useState<string | null>(null);
   const [duplicateReview, setDuplicateReview] = useState<{
     draftKey: string;
@@ -80,6 +81,7 @@ export function PaymentTransactionModal({
     setNotes("");
     setReceiptId(undefined);
     setReceiptName("");
+    setKeepOriginalReceipt(false);
     setDupAttNotice(null);
     setDuplicateReview(null);
     lastAttempt.current = null;
@@ -114,7 +116,7 @@ export function PaymentTransactionModal({
       } else {
         setDupAttNotice(null);
       }
-      const att = await ipc.storeAttachmentBase64(file.name, b64);
+      const att = await ipc.storeAttachmentBase64(file.name, b64, keepOriginalReceipt);
       setReceiptId(att.id);
       setReceiptName(att.originalFilename);
       toast.success(`Attached ${att.originalFilename}`);
@@ -289,6 +291,10 @@ export function PaymentTransactionModal({
               e.target.value = "";
             }}
           />
+        </label>
+        <label className="inline-flex items-center gap-1.5 text-xs text-muted">
+          <input type="checkbox" checked={keepOriginalReceipt} onChange={(e) => setKeepOriginalReceipt(e.target.checked)} />
+          Keep original
         </label>
 
         {dupAttNotice && (

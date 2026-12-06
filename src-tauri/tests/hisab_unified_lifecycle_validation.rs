@@ -1219,7 +1219,7 @@ fn schema_v6_upgrade_preserves_payments_and_indexes_duplicate_queries() {
     conn.execute_batch("DROP INDEX idx_tx_duplicate_party_date_amount;
         DROP INDEX idx_tx_duplicate_reference;
         DROP INDEX idx_tx_receipt_attachment;
-        DELETE FROM schema_migrations WHERE version=7;").unwrap();
+        DELETE FROM schema_migrations WHERE version>=7;").unwrap();
     assert_eq!(run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap(), SCHEMA_VERSION);
     assert!(std::fs::read_dir(&paths.backups_dir).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("pre_migration_v6_")));
     let by_reference = find_duplicate_payment_candidates(&conn, &party.id, 1, "2024-03-31", "qa-index-utr", None).unwrap();

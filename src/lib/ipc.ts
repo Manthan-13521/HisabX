@@ -1239,8 +1239,8 @@ export const ipc = {
     authedInvoke<TrialBalanceResponse>("cmd_get_trial_balance", { asOfDate }),
 
   // Attachments
-  storeAttachmentBase64: (filename: string, base64Data: string) =>
-    authedInvoke<AttachmentInfo>("cmd_store_attachment_base64", { filename, base64Data }),
+  storeAttachmentBase64: (filename: string, base64Data: string, keepOriginal = false) =>
+    authedInvoke<AttachmentInfo>("cmd_store_attachment_base64", { filename, base64Data, keepOriginal }),
   getAttachmentPreview: (attachmentId: string, preferThumbnail = false) =>
     authedInvoke<AttachmentPreviewResponse>("cmd_get_attachment_preview", {
       attachmentId,

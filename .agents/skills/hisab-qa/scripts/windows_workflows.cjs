@@ -868,7 +868,7 @@ async function main() {
     await close();
     const db=new DatabaseSync(mainDb);
     try {
-      assert.equal(db.prepare('SELECT max(version) AS version FROM schema_migrations').get().version,7);
+      assert.equal(db.prepare('SELECT max(version) AS version FROM schema_migrations').get().version,8);
       assert.equal(db.prepare('SELECT must_change_password FROM auth_account').get().must_change_password,1);
       // Configure only the test account, retaining the runtime's initial PIN rotation flag.
       assert.equal(db.prepare('UPDATE auth_account SET password_hash=?').run(initialHash).changes,1);

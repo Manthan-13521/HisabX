@@ -218,6 +218,7 @@ export function SaleTransactionModal({
   const [notes, setNotes] = useState("");
   const [receiptId, setReceiptId] = useState<string | undefined>(undefined);
   const [receiptName, setReceiptName] = useState("");
+  const [keepOriginalReceipt, setKeepOriginalReceipt] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -234,6 +235,7 @@ export function SaleTransactionModal({
     setNotes("");
     setReceiptId(undefined);
     setReceiptName("");
+    setKeepOriginalReceipt(false);
   }, [open, fixedCustomer?.id, initialDirection]);
 
   const updateTaxRates = (next: SavedGstRates) => {
@@ -340,7 +342,7 @@ export function SaleTransactionModal({
   const handleUploadReceipt = async (file: File) => {
     try {
       const b64 = await fileToBase64(file);
-      const att = await ipc.storeAttachmentBase64(file.name, b64);
+      const att = await ipc.storeAttachmentBase64(file.name, b64, keepOriginalReceipt);
       setReceiptId(att.id);
       setReceiptName(att.originalFilename);
       toast.success(`Attached ${att.originalFilename}`);
@@ -645,6 +647,10 @@ export function SaleTransactionModal({
                 e.target.value = "";
               }}
             />
+          </label>
+          <label className="inline-flex items-center gap-1.5 text-xs text-muted">
+            <input type="checkbox" checked={keepOriginalReceipt} onChange={(e) => setKeepOriginalReceipt(e.target.checked)} />
+            Keep original
           </label>
         </div>
 

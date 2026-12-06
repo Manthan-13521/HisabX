@@ -16,7 +16,9 @@ pub const HISAB_MIGRATION_006_SQL: &str =
     include_str!("../migrations/006_hisab_unified_data_management.sql");
 const HISAB_MIGRATION_007_SQL: &str =
     include_str!("../migrations/007_hisab_payment_lookup_indexes.sql");
-pub const SCHEMA_VERSION: i64 = 7;
+const HISAB_MIGRATION_008_SQL: &str =
+    include_str!("../migrations/008_hisab_attachment_fingerprints.sql");
+pub const SCHEMA_VERSION: i64 = 8;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -316,6 +318,13 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![7, "007_hisab_payment_lookup_indexes", Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current_version < 8 {
+                tx.execute_batch(HISAB_MIGRATION_008_SQL)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![8, "008_hisab_attachment_fingerprints", Utc::now().to_rfc3339()],
                 )?;
             }
             tx.commit()?;

@@ -8,7 +8,7 @@ use crate::services::retention_policy::{
 use crate::state::AppState;
 use crate::storage::safe_resolve_within;
 use chrono::{Duration, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
@@ -131,6 +131,8 @@ pub fn run_automatic_housekeeping(
     conn: &Connection,
     paths: &DbPaths,
 ) -> AppResult<HousekeepingSummary> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let conn = &tx;
     let now = Utc::now();
     let now_str = now.to_rfc3339();
     let staging_cutoff = (now - Duration::hours(24)).to_rfc3339();
@@ -266,6 +268,7 @@ pub fn run_automatic_housekeeping(
         [&now_str],
     );
 
+    tx.commit()?;
     Ok(HousekeepingSummary {
         expired_sessions_deleted,
         expired_previews_deleted,
@@ -284,10 +287,11 @@ pub fn clean_unnecessary_files(
     paths: &DbPaths,
 ) -> AppResult<HousekeepingSummary> {
     let mut summary = run_automatic_housekeeping(conn, paths)?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
 
     // Also find orphan files under objects_dir / thumbs_dir not referenced by any attachment row
     let mut referenced = HashSet::<PathBuf>::new();
-    let mut stmt = conn.prepare("SELECT relative_path, thumbnail_path FROM attachments")?;
+    let mut stmt = tx.prepare("SELECT relative_path, thumbnail_path FROM attachments")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
     for r in rows.flatten() {
         if let Ok(rel) = validate_safe_rel_path(&r.0) {
@@ -300,6 +304,7 @@ pub fn clean_unnecessary_files(
         }
     }
 
+    drop(stmt);
     let mut stack: Vec<_> = ["objects", "thumbs"].into_iter()
         .filter_map(|dir| safe_resolve_within(&paths.attachments_dir, dir).ok())
         .collect();
@@ -329,6 +334,7 @@ pub fn clean_unnecessary_files(
         }
     }
 
+    tx.commit()?;
     Ok(summary)
 }
 

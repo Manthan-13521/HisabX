@@ -56,6 +56,7 @@ export function ExpensesPage() {
   const [notes, setNotes] = useState("");
   const [receiptId, setReceiptId] = useState<string | undefined>(undefined);
   const [receiptName, setReceiptName] = useState("");
+  const [keepOriginalReceipt, setKeepOriginalReceipt] = useState(false);
 
   useEffect(() => {
     if (searchParams.get("shortcut") === "new") {
@@ -137,6 +138,7 @@ export function ExpensesPage() {
       setIsPaid(true);
       setReceiptId(undefined);
       setReceiptName("");
+    setKeepOriginalReceipt(false);
       void qc.invalidateQueries({ queryKey: ["expenses-list"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
     },
@@ -166,7 +168,7 @@ export function ExpensesPage() {
   const handleUploadReceipt = async (file: File) => {
     try {
       const b64 = await fileToBase64(file);
-      const att = await ipc.storeAttachmentBase64(file.name, b64);
+      const att = await ipc.storeAttachmentBase64(file.name, b64, keepOriginalReceipt);
       setReceiptId(att.id);
       setReceiptName(att.originalFilename);
       toast.success(`Attached ${att.originalFilename}`);
@@ -579,6 +581,10 @@ export function ExpensesPage() {
                   e.target.value = "";
                 }}
               />
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-xs text-muted">
+              <input type="checkbox" checked={keepOriginalReceipt} onChange={(e) => setKeepOriginalReceipt(e.target.checked)} />
+              Keep original
             </label>
           </div>
 

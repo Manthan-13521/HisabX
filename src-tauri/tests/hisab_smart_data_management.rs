@@ -1,3 +1,6 @@
+#[path = "common/receipt_fixture.rs"]
+mod receipt_fixture;
+
 use hisab_desktop_lib::auth::{hash_password, login, DEFAULT_BOOTSTRAP_ARGON2_HASH};
 use hisab_desktop_lib::backup;
 use hisab_desktop_lib::db::{open_connection, run_migrations, seed_defaults, DbPaths};
@@ -835,10 +838,10 @@ fn housekeeping_and_20_year_simulation_benchmark() {
 
 #[test]
 fn shared_receipt_survives_first_party_reset_and_is_removed_after_last_reference() {
-    use base64::Engine as _;
     let (_dir, paths, mut conn, account_id) = setup_isolated_db();
-    let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO5NMswAAAAASUVORK5CYII=").unwrap();
+    let png = receipt_fixture::receipt_png(true, false);
     let attachment = hisab_desktop_lib::storage::store_attachment_bytes(&conn, &paths, "shared.png", &png).unwrap();
+    assert_eq!(attachment.mime_type, "image/webp");
     let relative: String = conn.query_row("SELECT relative_path FROM attachments WHERE id=?1", [&attachment.id], |r| r.get(0)).unwrap();
     let file = paths.attachments_dir.join(&relative);
     let original = std::fs::read(&file).unwrap();

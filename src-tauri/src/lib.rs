@@ -3,6 +3,7 @@
 #[cfg(feature = "qa-instrumentation")]
 pub mod qa_trace;
 
+mod attachment_compression;
 pub mod auth;
 pub mod backup;
 pub mod cloud;
@@ -741,18 +742,23 @@ fn cmd_get_trial_balance(
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tauri::command]
-fn cmd_store_attachment_base64(
+async fn cmd_store_attachment_base64(
     token: String,
     filename: String,
     base64_data: String,
-    state: tauri::State<AppState>,
+    keep_original: Option<bool>,
+    app: tauri::AppHandle,
 ) -> Result<AttachmentInfo, String> {
-    state
-        .with_conn(|conn| {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.with_conn(|conn| {
             auth::require_session(conn, &token)?;
-            storage::store_attachment_from_base64(conn, &state.paths, &filename, &base64_data)
+            storage::store_attachment_from_base64(conn, &state.paths, &filename, &base64_data, keep_original.unwrap_or(false))
         })
         .map_err(|e| e.to_ipc_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
 }
 
 #[tauri::command]

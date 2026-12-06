@@ -1,10 +1,11 @@
+use crate::attachment_compression::{decode_image, optimize};
 use crate::db::DbPaths;
 use crate::error::{AppError, AppResult};
 use crate::models::{AttachmentInfo, AttachmentPreviewResponse};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::Utc;
-use image::imageops::FilterType;
-use rusqlite::{params, Connection, OptionalExtension};
+use image::{imageops::FilterType, DynamicImage, ImageFormat};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -88,15 +89,34 @@ pub fn sha256_file(path: &Path) -> AppResult<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn generate_thumbnail(bytes: &[u8], thumb_path: &Path) -> bool {
-    let Ok(img) = image::load_from_memory(bytes) else {
-        return false;
-    };
-    let thumb = img.resize(360, 360, FilterType::Triangle);
-    if let Some(parent) = thumb_path.parent() {
-        if crate::db::ensure_real_dir(parent).is_err() { return false; }
+fn write_object_atomically(paths: &DbPaths, dest: &Path, bytes: &[u8]) -> AppResult<()> {
+    let stage = safe_resolve_within(
+        &paths.attachments_dir, &format!("staging/{}.tmp", uuid::Uuid::new_v4()),
+    )?;
+    let result = (|| {
+        if let Some(parent) = dest.parent() {
+            crate::db::ensure_real_dir(parent)?;
+        }
+        {
+            let mut file = File::options().write(true).create_new(true).open(&stage)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        fs::rename(&stage, dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&stage);
     }
-    thumb.save_with_format(thumb_path, image::ImageFormat::Png).is_ok()
+    result
+}
+
+fn write_thumbnail(paths: &DbPaths, dest: &Path, image: &DynamicImage) -> AppResult<()> {
+    let thumb = image.resize(360, 360, FilterType::Triangle);
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    thumb.write_to(&mut encoded, ImageFormat::Png)
+        .map_err(|err| AppError::Storage(format!("Cannot encode attachment thumbnail: {err}")))?;
+    write_object_atomically(paths, dest, encoded.get_ref())
 }
 
 pub fn store_attachment_bytes(
@@ -105,132 +125,134 @@ pub fn store_attachment_bytes(
     original_filename: &str,
     bytes: &[u8],
 ) -> AppResult<AttachmentInfo> {
-    if bytes.is_empty() {
-        return Err(AppError::Validation("Attachment file is empty".into()));
-    }
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err(AppError::Validation(
-            "File too large. Maximum allowed size is 10 MB.".into(),
-        ));
-    }
+    store_upload(conn, paths, original_filename, bytes, false, false)
+}
 
-    let safe_name = sanitize_filename(original_filename)?;
-    let (mime_type, ext) = detect_allowed_magic(bytes)?;
-    let sha256 = sha256_bytes(bytes);
+fn remember_upload(conn: &Connection, id: &str, original_sha: &str) -> AppResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO attachment_upload_fingerprints (original_sha256, attachment_id) VALUES (?1, ?2)",
+        params![original_sha, id],
+    )?;
+    Ok(())
+}
 
-    // Duplicate detection: reuse existing verified object if present
-    let existing: Option<(String, String, String, i64, String, Option<String>, String, String)> = conn
-        .query_row(
-            "SELECT id, original_filename, mime_type, size_bytes, relative_path, thumbnail_path, status, created_at
-             FROM attachments WHERE sha256 = ?1 AND status = 'COMMITTED' LIMIT 1",
-            [&sha256],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            },
-        )
-        .optional()?;
-
-    if let Some((id, orig, mime, size, rel_path, thumb_rel, status, created_at)) = existing {
-        let obj_abs = safe_resolve_within(&paths.attachments_dir, &rel_path)?;
-        if obj_abs.exists() && sha256_file(&obj_abs).ok().as_deref() == Some(sha256.as_str()) {
-            let has_thumb = thumb_rel
-                .as_ref()
-                .and_then(|t| safe_resolve_within(&paths.attachments_dir, t).ok())
-                .is_some_and(|p| p.is_file());
-            return Ok(AttachmentInfo {
-                id,
-                sha256,
-                original_filename: orig,
-                mime_type: mime,
-                size_bytes: size,
-                has_thumbnail: has_thumb,
-                status,
-                file_exists: true,
-                created_at,
-            });
+fn find_verified_upload(
+    conn: &Connection,
+    paths: &DbPaths,
+    sha: &str,
+    match_original: bool,
+) -> AppResult<Option<AttachmentInfo>> {
+    let mut query = conn.prepare(
+        "SELECT a.id,a.sha256,a.original_filename,a.mime_type,a.size_bytes,a.thumbnail_path,
+                a.status,a.created_at,a.relative_path
+         FROM attachments a
+         WHERE a.status IN ('COMMITTED','STAGING')
+           AND (a.sha256 = ?1 OR (?2 AND a.id IN (
+               SELECT attachment_id FROM attachment_upload_fingerprints WHERE original_sha256 = ?1
+           )))
+         ORDER BY a.size_bytes, a.status, a.id",
+    )?;
+    let mut rows = query.query(params![sha, match_original])?;
+    while let Some(row) = rows.next()? {
+        let object_sha: String = row.get(1)?;
+        let relative_path: String = row.get(8)?;
+        let path = safe_resolve_within(&paths.attachments_dir, &relative_path)?;
+        if !path.is_file() || sha256_file(&path).ok().as_deref() != Some(&object_sha) {
+            continue;
         }
+        let thumbnail: Option<String> = row.get(5)?;
+        return Ok(Some(AttachmentInfo {
+            id: row.get(0)?, sha256: object_sha, original_filename: row.get(2)?,
+            mime_type: row.get(3)?, size_bytes: row.get(4)?,
+            has_thumbnail: thumbnail.as_deref()
+                .and_then(|t| safe_resolve_within(&paths.attachments_dir, t).ok())
+                .is_some_and(|p| p.is_file()),
+            status: row.get(6)?, created_at: row.get(7)?, file_exists: true,
+        }));
     }
+    Ok(None)
+}
 
-    crate::db::reject_reparse_point(&paths.attachments_dir)?;
-    let prefix = &sha256[..2];
-    let rel_path = format!("objects/{}/{}.{}", prefix, sha256, ext);
-    let obj_abs = safe_resolve_within(&paths.attachments_dir, &rel_path)?;
-    let t_rel = format!("thumbs/{}/{}.png", prefix, sha256);
-    let t_abs = if mime_type.starts_with("image/") {
-        Some(safe_resolve_within(&paths.attachments_dir, &t_rel)?)
+fn store_upload(
+    conn: &Connection,
+    paths: &DbPaths,
+    original_filename: &str,
+    bytes: &[u8],
+    keep_original: bool,
+    stage_until_linked: bool,
+) -> AppResult<AttachmentInfo> {
+    if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(AppError::Validation("Attachment must contain between 1 byte and 10 MB".into()));
+    }
+    let safe_name = sanitize_filename(original_filename)?;
+    let (_, original_ext) = detect_allowed_magic(bytes)?;
+    let format = ImageFormat::from_extension(original_ext);
+    let image = format.map(|fmt| decode_image(bytes, fmt)).transpose()?;
+    let original_sha = sha256_bytes(bytes);
+    let now = Utc::now().to_rfc3339();
+
+    // Serialize file publication and DB registration with other uploads and
+    // orphan collection. Stored SHA remains the identity of the actual bytes.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let reused = find_verified_upload(&tx, paths, &original_sha, !keep_original)?;
+    let optimized = if !keep_original && reused.is_none() {
+        image.as_ref().zip(format).and_then(|(img, fmt)| optimize(bytes, fmt, img))
     } else {
         None
     };
-    // Two-phase crash-safe staging -> atomic rename.
-    let stage_path = safe_resolve_within(
-        &paths.attachments_dir, &format!("staging/{}.tmp", uuid::Uuid::new_v4()),
-    )?;
-    {
-        let mut f = File::create(&stage_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-
-    if let Some(parent) = obj_abs.parent() {
-        crate::db::ensure_real_dir(parent)?;
-    }
-
-    if !obj_abs.exists() {
-        fs::rename(&stage_path, &obj_abs)?;
-    } else {
-        let _ = fs::remove_file(&stage_path);
-    }
-
-    let mut thumb_rel: Option<String> = None;
-    let mut dhash_hex = String::new();
-    if let Some(t_abs) = t_abs {
-        if t_abs.is_file() || generate_thumbnail(bytes, &t_abs) {
-            thumb_rel = Some(t_rel);
+    let stored = optimized.as_deref().unwrap_or(bytes);
+    let stored_sha = if optimized.is_some() { sha256_bytes(stored) } else { original_sha.clone() };
+    let reused = match reused {
+        Some(info) => Some(info),
+        None if stored_sha != original_sha => find_verified_upload(&tx, paths, &stored_sha, false)?,
+        None => None,
+    };
+    if let Some(mut info) = reused {
+        remember_upload(&tx, &info.id, &original_sha)?;
+        if info.status == "STAGING" {
+            info.status = if stage_until_linked { "STAGING" } else { "COMMITTED" }.into();
+            info.created_at = now;
+            tx.execute("UPDATE attachments SET status=?1, created_at=?2 WHERE id=?3",
+                params![info.status, info.created_at, info.id])?;
         }
-        if let Some(dh) = compute_image_dhash(bytes) {
-            dhash_hex = dh;
+        tx.commit()?;
+        return Ok(info);
+    }
+
+    let (mime_type, ext) = detect_allowed_magic(stored)?;
+    let prefix = &stored_sha[..2];
+    let relative_path = format!("objects/{prefix}/{stored_sha}.{ext}");
+    let object = safe_resolve_within(&paths.attachments_dir, &relative_path)?;
+    if !object.is_file() || sha256_file(&object).ok().as_deref() != Some(&stored_sha) {
+        write_object_atomically(paths, &object, stored)?;
+    }
+    let mut thumbnail_path = None;
+    let mut dhash = String::new();
+    if let Some(image) = &image {
+        let relative_thumb = format!("thumbs/{prefix}/{stored_sha}.png");
+        let thumb = safe_resolve_within(&paths.attachments_dir, &relative_thumb)?;
+        if thumb.is_file() || write_thumbnail(paths, &thumb, image).is_ok() {
+            thumbnail_path = Some(relative_thumb);
         }
+        dhash = image_dhash(image);
     }
 
     let id = uuid::Uuid::new_v4().to_string();
-    let now = Utc::now().to_rfc3339();
-    conn.execute(
+    let status = if stage_until_linked { "STAGING" } else { "COMMITTED" };
+    tx.execute(
         "INSERT INTO attachments (
             id, sha256, original_filename, mime_type, size_bytes,
             relative_path, thumbnail_path, status, dhash, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'COMMITTED', ?8, ?9)",
-        params![
-            id,
-            sha256,
-            safe_name,
-            mime_type,
-            bytes.len() as i64,
-            rel_path,
-            thumb_rel,
-            dhash_hex,
-            now
-        ],
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![id, stored_sha, safe_name, mime_type, stored.len() as i64,
+                relative_path, thumbnail_path, status, dhash, now],
     )?;
-
+    remember_upload(&tx, &id, &original_sha)?;
+    tx.commit()?;
     Ok(AttachmentInfo {
-        id,
-        sha256,
-        original_filename: safe_name,
-        mime_type: mime_type.to_string(),
-        size_bytes: bytes.len() as i64,
-        has_thumbnail: thumb_rel.is_some(),
-        status: "COMMITTED".to_string(),
-        file_exists: true,
-        created_at: now,
+        id, sha256: stored_sha, original_filename: safe_name, mime_type: mime_type.into(),
+        size_bytes: stored.len() as i64, has_thumbnail: thumbnail_path.is_some(),
+        status: status.into(), file_exists: true, created_at: now,
     })
 }
 
@@ -263,6 +285,7 @@ pub fn store_attachment_from_base64(
     paths: &DbPaths,
     filename: &str,
     data_or_data_url: &str,
+    keep_original: bool,
 ) -> AppResult<AttachmentInfo> {
     let raw_b64 = if let Some((_, rhs)) = data_or_data_url.split_once(";base64,") {
         rhs
@@ -278,7 +301,7 @@ pub fn store_attachment_from_base64(
     let bytes = BASE64
         .decode(trimmed)
         .map_err(|_| AppError::Validation("Invalid base64 attachment data".into()))?;
-    store_attachment_bytes(conn, paths, filename, &bytes)
+    store_upload(conn, paths, filename, &bytes, keep_original, true)
 }
 
 pub fn get_attachment_preview(
@@ -436,6 +459,7 @@ fn reject_attachment_link(path: &Path) -> AppResult<()> {
 
 /// Reconciles staging leftovers, missing blobs, and unreferenced files at startup.
 pub fn reconcile_attachments(conn: &Connection, paths: &DbPaths) -> AppResult<Vec<String>> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut warnings = Vec::new();
 
     // 1. Quarantine any abandoned files in staging/
@@ -458,8 +482,8 @@ pub fn reconcile_attachments(conn: &Connection, paths: &DbPaths) -> AppResult<Ve
     }
 
     // 2. Verify committed attachment rows exist & match SHA-256
-    let mut stmt = conn.prepare(
-        "SELECT id, sha256, original_filename, relative_path FROM attachments WHERE status = 'COMMITTED'",
+    let mut stmt = tx.prepare(
+        "SELECT id, sha256, original_filename, relative_path FROM attachments",
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -472,6 +496,7 @@ pub fn reconcile_attachments(conn: &Connection, paths: &DbPaths) -> AppResult<Ve
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    drop(stmt);
     let mut tracked_paths = std::collections::HashSet::new();
     for (_id, sha, orig, rel) in rows {
         tracked_paths.insert(rel.clone());
@@ -525,13 +550,20 @@ pub fn reconcile_attachments(conn: &Connection, paths: &DbPaths) -> AppResult<Ve
         }
     }
 
+    tx.commit()?;
     Ok(warnings)
 }
 
 /// Computes a 64-bit difference hash (dHash) over a 9x8 grayscale thumbnail for lightweight
 /// similarity detection on resized/recompressed/cropped payment screenshots.
 pub fn compute_image_dhash(bytes: &[u8]) -> Option<String> {
-    let img = image::load_from_memory(bytes).ok()?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES { return None; }
+    let (_, ext) = detect_allowed_magic(bytes).ok()?;
+    let img = decode_image(bytes, ImageFormat::from_extension(ext)?).ok()?;
+    Some(image_dhash(&img))
+}
+
+fn image_dhash(img: &DynamicImage) -> String {
     let small = img.grayscale().resize_exact(9, 8, FilterType::Triangle).to_luma8();
     let mut bits: u64 = 0;
     let mut idx = 0u32;
@@ -545,7 +577,7 @@ pub fn compute_image_dhash(bytes: &[u8]) -> Option<String> {
             idx += 1;
         }
     }
-    Some(format!("{:016x}", bits))
+    format!("{:016x}", bits)
 }
 
 pub fn dhash_hamming_distance(a: &str, b: &str) -> Option<u32> {
@@ -596,7 +628,10 @@ pub fn check_attachment_duplicates(
     let sha = sha256_bytes(bytes);
     let mut hits = Vec::new();
     let mut st = conn.prepare(
-        "SELECT id, original_filename, created_at FROM attachments WHERE sha256 = ?1 AND status = 'COMMITTED'",
+        "SELECT id, original_filename, created_at FROM attachments
+         WHERE status = 'COMMITTED' AND (sha256 = ?1 OR id IN (
+            SELECT attachment_id FROM attachment_upload_fingerprints WHERE original_sha256 = ?1
+         ))",
     )?;
     for r in st
         .query_map([&sha], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
@@ -737,7 +772,13 @@ pub fn find_duplicate_payment_candidates(
             "SELECT t.id, t.customer_id, c.name, t.tx_date, t.amount_paise, t.payment_method, t.reference_no
              FROM transactions t
              JOIN customers c ON c.id = t.customer_id
-             WHERE t.is_reversed = 0 AND t.receipt_attachment_id = ?1
+             WHERE t.is_reversed = 0 AND (
+                 t.receipt_attachment_id = ?1 OR t.receipt_attachment_id IN (
+                     SELECT b.attachment_id FROM attachment_upload_fingerprints a
+                     JOIN attachment_upload_fingerprints b USING (original_sha256)
+                     WHERE a.attachment_id = ?1
+                 )
+             )
              LIMIT 5",
         )?;
         for r in st3

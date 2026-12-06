@@ -149,7 +149,9 @@ pub fn create_backup(
                 let backup = rusqlite::backup::Backup::new(conn, &mut dst_conn)?;
                 backup.run_to_completion(200, std::time::Duration::from_millis(2), None)?;
             }
+            dst_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
             dst_conn.execute("DELETE FROM auth_sessions", [])?;
+            dst_conn.execute("DELETE FROM attachments WHERE status = 'STAGING'", [])?;
             verify_db_integrity(&dst_conn)?;
             let generation = crate::services::data_management::get_cleanup_generation(&dst_conn);
             (committed_backup_attachments(&dst_conn)?, generation)

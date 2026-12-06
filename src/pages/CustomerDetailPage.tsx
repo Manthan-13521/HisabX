@@ -56,6 +56,7 @@ export function CustomerDetailPage() {
 
   // Attachment viewer & upload
   const [viewerAttachmentId, setViewerAttachmentId] = useState<string | null>(null);
+  const [keepOriginalReceipt, setKeepOriginalReceipt] = useState(false);
   const [uploadingTxId, setUploadingTxId] = useState<string | null>(null);
 
   // Quick Add Sale & Payment modals
@@ -169,7 +170,7 @@ export function CustomerDetailPage() {
     setUploadingTxId(txId);
     try {
       const b64 = await fileToBase64(file);
-      const att = await ipc.storeAttachmentBase64(file.name, b64);
+      const att = await ipc.storeAttachmentBase64(file.name, b64, keepOriginalReceipt);
       await ipc.attachReceipt(txId, att.id);
       toast.success("Receipt attached");
       invalidateAll();
@@ -503,20 +504,26 @@ export function CustomerDetailPage() {
                               <FileCheck className="w-3.5 h-3.5" /> View
                             </button>
                           ) : (
-                            <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-surface-hover text-xs text-muted hover:text-foreground cursor-pointer">
-                              <Paperclip className="w-3 h-3" />
-                              {uploadingTxId === row.txId ? "..." : "Attach"}
-                              <input
-                                type="file"
-                                accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
-                                className="hidden"
-                                onChange={(e) => {
-                                  const f = e.target.files?.[0];
-                                  if (f) void handleAttachReceipt(row.txId, f);
-                                  e.target.value = "";
-                                }}
-                              />
-                            </label>
+                            <div className="inline-flex flex-wrap items-center gap-2">
+                              <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-surface-hover text-xs text-muted hover:text-foreground cursor-pointer">
+                                <Paperclip className="w-3 h-3" />
+                                {uploadingTxId === row.txId ? "..." : "Attach"}
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) void handleAttachReceipt(row.txId, f);
+                                    e.target.value = "";
+                                  }}
+                                />
+                              </label>
+                              <label className="inline-flex items-center gap-1 text-xs text-muted">
+                                <input type="checkbox" checked={keepOriginalReceipt} onChange={(e) => setKeepOriginalReceipt(e.target.checked)} />
+                                Keep original
+                              </label>
+                            </div>
                           )}
                           {!row.isReversed && row.tx.docKind !== "OPENING_RECEIVABLE" && row.tx.docKind !== "OPENING_PAYABLE" && (
                             <button

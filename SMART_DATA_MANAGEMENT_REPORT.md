@@ -205,3 +205,32 @@ The exact payload extracted from the rebuilt installer passed **3/3** Windows AR
 - The previous installer and its original checksum were preserved in the QA evidence directory.
 
 **Release decision: CONDITIONAL GO for native acceptance of the rebuilt MSVC candidate.** Hold unrestricted distribution pending the exact artifact's native Intel/AMD smoke, signing, authorized live cloud recovery and applicable statutory clearance. Do not assume historical summaries compacted before this fix were re-dated. The linked invoice override and restore-generation policy limits above remain outside unconditional sign-off. Development is frozen after this audit.
+
+## 10. Adaptive attachment compression — 6 December 2026 IST
+
+Compression runs by default on new receipt uploads from payments, sales, expenses and customer transactions. **Keep original** stores the exact upload. Eligible PNG screenshots are optimized losslessly and checked against every decoded pixel. Eligible JPEG photographs retain their resolution and use the smallest candidate that passes full-image and local quality checks. The uploader keeps the original when a candidate is larger or fails validation. PDFs, GIFs, existing WebP, and images with document metadata or uncommon encodings retain their original bytes. Existing objects are unchanged.
+
+Schema 8 adds original-upload SHA-256 fingerprints alongside stored-byte checksums. Multiple uploads can reference one verified blob. Backup and recovery verify the stored bytes, preserve the original fingerprints, and exclude pending uploads. The upload uses a bounded image decode and atomic publication. Existing reference-aware deletion removes the object and fingerprints once the last reference is removed. A cancelled upload stays pending until stale-upload housekeeping.
+
+| Synthetic fixture | Original bytes | Stored bytes | Reduction | Quality check |
+|---|---:|---:|---:|---|
+| Payment screenshot PNG | 49,955 | 46,664 | 6.6% | Pixel-identical. Amount, date and UTR readable at the original resolution. |
+| Same screenshot, alternate PNG encoding | 83,072 | 46,664 | 43.8% | Pixel-identical and deduplicated to the same object. |
+| Payment screenshot PNG, unoptimized encoding | 3,836,729 | 46,664 | 98.8% | Pixel-identical. Test-only unoptimized encoding demonstrates potential savings for oversized inputs. |
+| Receipt PNG | 82,029 | 82,029 | 0% | Original retained. |
+| High-quality bill JPEG | 1,241,713 | 719,792 | 42.0% | Full resolution. Visual comparison confirmed GSTIN, bill number, date, UTR, line descriptions, quantities, rates and amounts. |
+| Previously optimized JPEG and WebP | 127,636 / 17,360 | 127,636 / 17,360 | 0% | Byte-identical. |
+| JPEG with EXIF metadata | 1,256,686 | 1,256,686 | 0% | Byte-identical. |
+| PDF and GIF | 83,145 / 226 | 83,145 / 226 | 0% | Byte-identical. |
+
+The measured savings depended on the original encoding. Compressed source images saved 6.6–43.8% in these fixtures, while the unoptimized screenshot saved 98.8%. The synthetic font lacked the rupee glyph in the originals. Payment screenshot pixel comparison and visual review of the bill confirmed that the numeric fields stayed readable.
+
+**Regression.** Rust **84 passed, 0 failed, 4 opt-in skipped**. Vitest **25 passed** and TypeScript passed. Targeted cases covered alternate encodings, concurrent uploads, invalid and oversized images, exact and similar matches, previews and thumbnails, failed posting, local restore and schema 7 compatibility. Shared-receipt and housekeeping tests verified last-reference deletion and stale uploads. Both mocked Google Drive and Cloudflare R2 restores verified the compressed file and its original fingerprint. Live cloud credentials were outside this verification.
+
+**Artifact.** Hisab 1.0.0 Windows x64 MSVC NSIS, **6,078,372 bytes**. NSIS integrity passed and the extracted PE32+ application is x86-64. Installer SHA-256 `298a310a38c1c0bff5b6ea74ce3d5a71e6cc80f3372440487410200c24111163`. Extracted payload SHA-256 `3565d439ab3e376e722c7cde53cdb79c7b155a29706aa82b5092d987551f1a13`.
+
+**Fallback.** The verified schema 7 installer is preserved as `Hisab_1.0.0_x64-d220a35-setup.exe` in the QA evidence directory, SHA-256 `2648d3bed217953ad75537cc1d83aca9ee3fe431db0c2c6cac636b1ebe79c728`. Rolling back to that build requires the pre-upgrade schema 7 data or backup. Older backups and attachments can be opened by the schema 8 build.
+
+**Windows verification and release status.** The three attachment integration tests passed on Windows 11 ARM under x64 emulation. They exercised concurrent publication, malformed and oversized uploads, byte preservation, stale uploads and schema 7 and 8 restore on the guest filesystem. Windows confirmed file and product version 1.0.0 on the exact extracted installer payload. **Playwright GUI acceptance is blocked** because the VM is at Windows sign-in and the interactive QA task has no signed-in session. The exact payload and targeted harness are staged. Native Intel/AMD acceptance and signing also remain open. The installer is a QA candidate pending Windows GUI verification.
+
+Evidence is in the existing `real-world-acceptance` directory. Key logs include `compression-visual-sizes.log`, `compression-visual-additional.log`, `compression-regression-final.log`, `compression-frontend-final.log`, `compression-windows-rust.log` and `compression-msvc-nsis-test.log`.
