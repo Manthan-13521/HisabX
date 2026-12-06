@@ -371,7 +371,7 @@ At 100% attachment density (300 attachments/day), single-archive cloud uploads h
   - Re-entering and saving the recovery password switched the badge to **`Configured`** (`BADGE_SHOWS_CONFIGURED=true`) and cleared the warning.
   - Posting a `10.00` payment on `Campaign Electricals` (`53,999` paise due; balanced journal `1,193,601` paise/side) and advancing the 6-hour schedule triggered automatic startup cloud sync, uploading `hisab_backup_20261206T203820Z_cloud_auto` (`remote_id: 10tbqsRJMYfvmN-Xn5JR-761dRsnU_z2r`, `40,307` bytes ciphertext / `39,625` bytes plaintext, `verified: 1`, `active_backup_count: 2`, `total_bytes_used: 79,723`, `consecutive_failures: 0`, `last_error: null`, `PRAGMA integrity_check = ok`, `foreign_key_check = []`).
 - **Remaining Blocked / External Items**:
-  - **Cloudflare R2**: **BLOCKED** (pending live bucket credentials).
+  - **Cloudflare R2**: **BLOCKED** — Wrangler (`4.168.0`, account `ba188f82338d7a85fc6f79913fb6a653`) listed existing buckets and created dedicated QA bucket `hisabx-qa-backup` (`2026-12-06T20:48:14.993Z`), but Wrangler OAuth lacks API-token creation permission (`code 9109: Unauthorized to access requested resource` on `/accounts/ba188f82338d7a85fc6f79913fb6a653/tokens`), and S3-compatible R2 credentials (`Access Key ID` / `Secret Access Key`) require authenticated Cloudflare Dashboard generation.
   - **Native Intel/AMD Windows x64 PC**: **BLOCKED / NOT TESTED** (`192.168.1.13` unreachable from the Mac; pending local run of the rebuilt `Hisab_1.0.0_x64-setup.exe`).
   - **Authenticode Executable Signing**: **EXTERNAL REQUIREMENT**.
 
