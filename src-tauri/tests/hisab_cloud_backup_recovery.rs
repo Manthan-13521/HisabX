@@ -444,6 +444,10 @@ fn handle_http_connection(
                 return;
             }
             if method == "DELETE" {
+                if st.drive_fail_mode.as_deref() == Some("delete_forbidden") {
+                    write_http_response(stream, 403, "Forbidden", &[], b"Delete not permitted");
+                    return;
+                }
                 if st.drive_files.remove(fid).is_some() {
                     write_http_response(stream, 204, "No Content", &[], &[]);
                 } else {
@@ -1303,4 +1307,48 @@ fn cloud_restore_blocks_pre_cleanup_generation_on_origin_and_fresh_profile() {
         restore(&fresh, entry).unwrap();
         assert_eq!(snapshot(&fresh), (1, false, 2_500));
     }
+}
+
+#[test]
+fn sanitized_replacement_reports_partial_deletion_and_keeps_cached_counts_exact() {
+    let mock = MockCloudServer::start(MockCloudServerState::default());
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) = setup_connected_state(dir.path(), &mock.base_url, "RecoverKey#123");
+    let original = sync::run_cloud_sync(&state, true, None, "manual")
+        .unwrap()
+        .backup_id
+        .unwrap();
+
+    mock.state.lock().unwrap().drive_fail_mode = Some("delete_forbidden".into());
+    let partial = sync::replace_cloud_backups_with_sanitized(&state).unwrap();
+    let replacement = partial.backup_id.as_deref().unwrap();
+    assert_eq!(partial.google_deleted, 0);
+    assert_eq!(partial.r2_deleted, 1);
+    assert!(partial.warnings.iter().any(|warning| {
+        warning.starts_with("Google Drive: Some older backups")
+    }));
+    let overview = sync::get_cloud_overview(&state).unwrap();
+    assert_eq!(overview.google_drive.active_backup_count, 2);
+    assert!(overview.google_drive.backups.iter().any(|b| b.backup_id == original));
+    assert_eq!(overview.cloudflare_r2.active_backup_count, 1);
+    assert_eq!(overview.cloudflare_r2.backups[0].backup_id, replacement);
+    assert_eq!(
+        overview.cloudflare_r2.total_bytes_used,
+        overview.cloudflare_r2.backups[0].ciphertext_size_bytes
+    );
+
+    mock.state.lock().unwrap().drive_fail_mode = None;
+    let complete = sync::replace_cloud_backups_with_sanitized(&state).unwrap();
+    assert_eq!(complete.google_deleted, 1);
+    assert_eq!(complete.r2_deleted, 1);
+    assert!(!complete.warnings.iter().any(|warning| warning.starts_with("Google Drive")));
+    let overview = sync::get_cloud_overview(&state).unwrap();
+    for provider in [overview.google_drive, overview.cloudflare_r2] {
+        assert_eq!(provider.active_backup_count, 1);
+        assert_eq!(provider.backups[0].backup_id, complete.backup_id.as_deref().unwrap());
+        assert_eq!(provider.total_bytes_used, provider.backups[0].ciphertext_size_bytes);
+    }
+    let remote = mock.state.lock().unwrap();
+    assert_eq!(remote.drive_files.values().filter(|file| file.name.ends_with(".hisab.enc")).count(), 1);
+    assert_eq!(remote.r2_objects.len(), 1);
 }

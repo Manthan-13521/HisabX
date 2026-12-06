@@ -121,6 +121,9 @@ export function DataManagementSection() {
       toast.success(
         `Created sanitized backup ${res.local.newBackupId}; removed ${res.local.removedLocalBackups} old local + ${res.local.removedPreRestores} pre-restore backup(s).`,
       );
+      for (const warning of res.cloud?.warnings ?? []) {
+        toast(warning, { duration: 9000 });
+      }
       setSanitizeOpen(false);
       setSanitizePin("");
       invalidateAll();

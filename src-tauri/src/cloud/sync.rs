@@ -168,15 +168,25 @@ fn replace_cached_provider_records(
     provider: &str,
     records: &[CloudRemoteBackup],
 ) -> AppResult<()> {
-    let now = Utc::now().to_rfc3339();
     let tx = conn.transaction()?;
-    tx.execute(
+    write_cached_provider_records(&tx, provider, records)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn write_cached_provider_records(
+    conn: &Connection,
+    provider: &str,
+    records: &[CloudRemoteBackup],
+) -> AppResult<()> {
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
         "DELETE FROM cloud_backup_records WHERE provider = ?1",
         [provider],
     )?;
     for rec in records {
         let id = format!("{}:{}", provider, rec.remote_id);
-        tx.execute(
+        conn.execute(
             "INSERT INTO cloud_backup_records (
                 id, provider, business_id, business_name, backup_id, remote_id, remote_name,
                 created_at, ciphertext_size_bytes, plaintext_size_bytes,
@@ -201,7 +211,6 @@ fn replace_cached_provider_records(
             ],
         )?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -691,6 +700,15 @@ pub fn run_cloud_sync(
         .lock()
         .map_err(|_| AppError::Internal("Cloud sync lock poisoned".into()))?;
 
+    run_cloud_sync_locked(state, force_manual, providers_filter, trigger_reason)
+}
+
+fn run_cloud_sync_locked(
+    state: &AppState,
+    force_manual: bool,
+    providers_filter: Option<Vec<CloudProviderKind>>,
+    trigger_reason: &str,
+) -> AppResult<CloudSyncRunResult> {
     if !state.db_integrity_ok.lock().map(|g| *g).unwrap_or(false) {
         return Err(AppError::PreconditionFailed(
             "Cannot run cloud backup while database integrity check is failing".into(),
@@ -1418,16 +1436,17 @@ pub struct SanitizedCloudBackupResult {
 /// Uploads a fresh sanitized encrypted backup first, then deletes older remote
 /// Hisab-managed backups from configured Google Drive / Cloudflare R2 destinations.
 pub fn replace_cloud_backups_with_sanitized(state: &AppState) -> AppResult<SanitizedCloudBackupResult> {
-    let mut warnings = vec![
-        "Previously exported PDF/Excel files or external copies cannot be recalled remotely.".into(),
-    ];
-    let sync_res = run_cloud_sync(state, true, None, "sanitized_replace")?;
-    let Some(new_backup_id) = sync_res.backup_id.clone() else {
+    let _guard = state
+        .cloud_sync_lock
+        .lock()
+        .map_err(|_| AppError::Internal("Cloud sync lock poisoned".into()))?;
+    let sync_res = run_cloud_sync_locked(state, true, None, "sanitized_replace")?;
+    let Some(new_backup_id) = sync_res.backup_id else {
         return Ok(SanitizedCloudBackupResult {
             backup_id: None,
             google_deleted: 0,
             r2_deleted: 0,
-            warnings,
+            warnings: vec!["No sanitized cloud backup was created.".into()],
         });
     };
 
@@ -1438,56 +1457,66 @@ pub fn replace_cloud_backups_with_sanitized(state: &AppState) -> AppResult<Sanit
         ))
     })?;
 
-    let mut google_deleted = 0usize;
-    if settings.google_drive_enabled
-        && sync_res
-            .google_result
-            .as_ref()
-            .is_some_and(|r| r.success)
-    {
-        if let Ok(mut listed) = google_drive::list_managed_backups(
-            state.secrets.as_ref(),
-            &settings.google_client_id,
-            &settings.google_endpoint_override,
-            None,
-            Some(&business_id),
-        ) {
-            sort_remote_backups_desc(&mut listed);
-            for old in listed.into_iter().filter(|b| b.backup_id != new_backup_id) {
-                if google_drive::delete_managed_backup_permanently(
+    let mut warnings = Vec::new();
+    let mut google_deleted = 0;
+    if settings.google_drive_enabled {
+        if sync_res.google_result.as_ref().is_some_and(|r| r.success) {
+            google_deleted = finish_sanitized_replacement(
+                state,
+                "google_drive",
+                "Google Drive",
+                &new_backup_id,
+                google_drive::list_managed_backups(
                     state.secrets.as_ref(),
                     &settings.google_client_id,
                     &settings.google_endpoint_override,
-                    &old.remote_id,
-                    &business_id,
-                )
-                .is_ok()
-                {
-                    google_deleted += 1;
-                }
-            }
+                    None,
+                    Some(&business_id),
+                ),
+                |old| {
+                    google_drive::delete_managed_backup_permanently(
+                        state.secrets.as_ref(),
+                        &settings.google_client_id,
+                        &settings.google_endpoint_override,
+                        &old.remote_id,
+                        &business_id,
+                    )
+                },
+                &mut warnings,
+            )?;
+        } else {
+            warnings.push("Google Drive: The sanitized upload was not verified. Check the provider status before relying on cleanup.".into());
         }
-        warnings.push("Google Drive: Older managed backups were permanently deleted via Drive API.".into());
     }
 
-    let mut r2_deleted = 0usize;
-    if settings.r2_enabled && sync_res.r2_result.as_ref().is_some_and(|r| r.success) {
-        if let Ok(cfg) = R2Config::load_from_secrets(
-            state.secrets.as_ref(),
-            &settings.r2_account_id,
-            &settings.r2_bucket_name,
-            &settings.r2_endpoint_override,
-        ) {
-            if let Ok(mut listed) = r2::list_managed_backups(&cfg, Some(&business_id)) {
-                sort_remote_backups_desc(&mut listed);
-                for old in listed.into_iter().filter(|b| b.backup_id != new_backup_id) {
-                    if r2::delete_managed_backup(&cfg, &old.remote_id, &business_id).is_ok() {
-                        r2_deleted += 1;
+    let mut r2_deleted = 0;
+    if settings.r2_enabled {
+        if sync_res.r2_result.as_ref().is_some_and(|r| r.success) {
+            match R2Config::load_from_secrets(
+                state.secrets.as_ref(),
+                &settings.r2_account_id,
+                &settings.r2_bucket_name,
+                &settings.r2_endpoint_override,
+            ) {
+                Ok(cfg) => {
+                    r2_deleted = finish_sanitized_replacement(
+                        state,
+                        "cloudflare_r2",
+                        "Cloudflare R2",
+                        &new_backup_id,
+                        r2::list_managed_backups(&cfg, Some(&business_id)),
+                        |old| r2::delete_managed_backup(&cfg, &old.remote_id, &business_id),
+                        &mut warnings,
+                    )?;
+                    if r2_deleted > 0 {
+                        warnings.push("Cloudflare R2: If bucket versioning is enabled, noncurrent versions follow the bucket lifecycle policy.".into());
                     }
                 }
+                Err(_) => warnings.push("Cloudflare R2: Credentials were unavailable for older backup removal.".into()),
             }
+        } else {
+            warnings.push("Cloudflare R2: The sanitized upload was not verified. Check the provider status before relying on cleanup.".into());
         }
-        warnings.push("Cloudflare R2: Older objects deleted; if bucket Object Versioning is enabled on R2, noncurrent versions remain governed by your bucket lifecycle policy.".into());
     }
 
     Ok(SanitizedCloudBackupResult {
@@ -1496,6 +1525,67 @@ pub fn replace_cloud_backups_with_sanitized(state: &AppState) -> AppResult<Sanit
         r2_deleted,
         warnings,
     })
+}
+
+fn finish_sanitized_replacement(
+    state: &AppState,
+    provider: &str,
+    label: &str,
+    replacement_id: &str,
+    listing: AppResult<Vec<CloudRemoteBackup>>,
+    mut delete: impl FnMut(&CloudRemoteBackup) -> AppResult<()>,
+    warnings: &mut Vec<String>,
+) -> AppResult<usize> {
+    let Ok(mut records) = listing else {
+        warnings.push(format!("{label}: Could not list older backups for removal."));
+        return Ok(0);
+    };
+    let replacement_time = records
+        .iter()
+        .find(|entry| entry.backup_id == replacement_id && entry.verified)
+        .and_then(|entry| DateTime::parse_from_rfc3339(&entry.created_at).ok());
+    let Some(replacement_time) = replacement_time else {
+        warnings.push(format!("{label}: Could not confirm the sanitized backup before removing older backups."));
+        return Ok(0);
+    };
+
+    let mut deleted = 0;
+    let mut retained_older = false;
+    records.retain(|entry| {
+        if entry.backup_id == replacement_id {
+            return true;
+        }
+        match DateTime::parse_from_rfc3339(&entry.created_at) {
+            Ok(created_at) if created_at < replacement_time && delete(entry).is_ok() => {
+                deleted += 1;
+                false
+            }
+            Ok(created_at) if created_at > replacement_time => true,
+            _ => {
+                retained_older = true;
+                true
+            }
+        }
+    });
+    if retained_older {
+        warnings.push(format!("{label}: Some older backups could not be confirmed removed. Check the provider and retry cleanup."));
+    }
+
+    let total_bytes: u64 = records.iter().map(|entry| entry.ciphertext_size_bytes).sum();
+    state.with_conn(|conn| {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE cloud_provider_state
+             SET active_backup_count = ?1, total_bytes_used = ?2,
+                 quota_used_bytes = CASE WHEN provider = 'cloudflare_r2' THEN ?2 ELSE quota_used_bytes END,
+                 updated_at = ?3 WHERE provider = ?4",
+            params![records.len() as i64, total_bytes as i64, Utc::now().to_rfc3339(), provider],
+        )?;
+        write_cached_provider_records(&tx, provider, &records)?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    Ok(deleted)
 }
 
 /// Checks if a backup is due (startup, 6h cadence when data changed, or pending retry)

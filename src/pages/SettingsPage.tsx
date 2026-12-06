@@ -522,8 +522,9 @@ export function SettingsPage() {
               {diagnostics?.backupsDir || "Loading folder path..."}
             </div>
             <div className="text-[11px] text-muted">
-              Hisab automatically retains the latest 3 backups and 3 pre-restore snapshots. Older
-              copies are automatically deleted after successful verification of newer backups.
+              Hisab keeps up to 3 verified regular backups after a backup. On startup and after
+              a restore, it keeps the latest 3 managed recovery points in total, including
+              pre-restore snapshots.
             </div>
             <div className="text-[11px] text-muted">
               {autoBackup
