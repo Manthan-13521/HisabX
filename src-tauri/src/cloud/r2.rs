@@ -633,6 +633,21 @@ pub fn list_managed_backups(
     cfg: &R2Config,
     business_id_filter: Option<&str>,
 ) -> AppResult<Vec<CloudRemoteBackup>> {
+    list_backup_candidates(cfg, business_id_filter, false)
+}
+
+pub(crate) fn list_restore_candidates(
+    cfg: &R2Config,
+    business_id: &str,
+) -> AppResult<Vec<CloudRemoteBackup>> {
+    list_backup_candidates(cfg, Some(business_id), true)
+}
+
+fn list_backup_candidates(
+    cfg: &R2Config,
+    business_id_filter: Option<&str>,
+    include_unverified: bool,
+) -> AppResult<Vec<CloudRemoteBackup>> {
     let client = http_client()?;
     let path = format!("/{}", cfg.bucket_name.trim());
     let prefix = match business_id_filter {
@@ -667,7 +682,7 @@ pub fn list_managed_backups(
     let mut out = Vec::new();
     let mut seen_keys = HashSet::new();
     for entry in entries {
-        if !entry.key.ends_with(".hisab.enc") || entry.size == 0 || !seen_keys.insert(entry.key.clone()) {
+        if !entry.key.ends_with(".hisab.enc") || (entry.size == 0 && !include_unverified) || !seen_keys.insert(entry.key.clone()) {
             continue;
         }
         let Some((len, meta)) = head_r2_object_metadata(&client, cfg, &entry.key)? else {
@@ -687,9 +702,11 @@ pub fn list_managed_backups(
         let Some(backup_id) = meta.get("hisab-backup-id").cloned() else {
             continue;
         };
-        let Some(sha) = meta.get("hisab-sha256").cloned() else {
+        let sha = meta.get("hisab-sha256").cloned().unwrap_or_default();
+        let verified = len > 0 && !sha.is_empty();
+        if !verified && !include_unverified {
             continue;
-        };
+        }
         let remote_name = entry
             .key
             .rsplit('/')
@@ -715,7 +732,7 @@ pub fn list_managed_backups(
             ciphertext_sha256: sha,
             manifest_sha256: meta.get("hisab-manifest-sha256").cloned().unwrap_or_default(),
             dataset_fingerprint: meta.get("hisab-fingerprint").cloned().unwrap_or_default(),
-            verified: true,
+            verified,
         });
     }
     sort_remote_backups_desc(&mut out);

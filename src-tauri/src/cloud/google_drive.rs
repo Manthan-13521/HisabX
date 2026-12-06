@@ -757,6 +757,26 @@ pub fn list_managed_backups(
     folder_id: Option<&str>,
     business_id_filter: Option<&str>,
 ) -> AppResult<Vec<CloudRemoteBackup>> {
+    list_backup_candidates(secrets, client_id, endpoint_override, folder_id, business_id_filter, false)
+}
+
+pub(crate) fn list_restore_candidates(
+    secrets: &dyn SecretStore,
+    client_id: &str,
+    endpoint_override: &str,
+    business_id: &str,
+) -> AppResult<Vec<CloudRemoteBackup>> {
+    list_backup_candidates(secrets, client_id, endpoint_override, None, Some(business_id), true)
+}
+
+fn list_backup_candidates(
+    secrets: &dyn SecretStore,
+    client_id: &str,
+    endpoint_override: &str,
+    folder_id: Option<&str>,
+    business_id_filter: Option<&str>,
+    include_unverified: bool,
+) -> AppResult<Vec<CloudRemoteBackup>> {
     let mut token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
     let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = http_client()?;
@@ -831,9 +851,7 @@ pub fn list_managed_backups(
         let Some(backup_id) = props.get("hisabBackupId").cloned() else {
             continue;
         };
-        let Some(sha) = props.get("hisabSha256").cloned() else {
-            continue;
-        };
+        let sha = props.get("hisabSha256").cloned().unwrap_or_default();
         let size = item
             .size
             .as_deref()
@@ -844,7 +862,8 @@ pub fn list_managed_backups(
             .as_deref()
             .map(|r| r.eq_ignore_ascii_case(&sha))
             .unwrap_or(true);
-        if size == 0 || !sha_matches || !seen_ids.insert(item.id.clone()) {
+        let verified = size > 0 && !sha.is_empty() && sha_matches;
+        if (!verified && !include_unverified) || !seen_ids.insert(item.id.clone()) {
             continue;
         }
         out.push(CloudRemoteBackup {
@@ -867,7 +886,7 @@ pub fn list_managed_backups(
             ciphertext_sha256: sha,
             manifest_sha256: props.get("hisabManifestSha256").cloned().unwrap_or_default(),
             dataset_fingerprint: props.get("hisabFingerprint").cloned().unwrap_or_default(),
-            verified: true,
+            verified,
         });
     }
     sort_remote_backups_desc(&mut out);

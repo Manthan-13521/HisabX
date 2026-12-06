@@ -1007,6 +1007,23 @@ fn preserve_original(paths: &DbPaths) -> AppResult<PathBuf> {
 }
 
 pub fn validate_and_restore_backup(paths: &DbPaths, folder: &Path) -> AppResult<PathBuf> {
+    restore_verified_backup(paths, folder, None)
+}
+
+pub(crate) fn validate_and_restore_cloud_backup(
+    paths: &DbPaths,
+    folder: &Path,
+    business_id: &str,
+    check_local_generation: bool,
+) -> AppResult<PathBuf> {
+    restore_verified_backup(paths, folder, Some((business_id, check_local_generation)))
+}
+
+fn restore_verified_backup(
+    paths: &DbPaths,
+    folder: &Path,
+    cloud_source: Option<(&str, bool)>,
+) -> AppResult<PathBuf> {
     let _exclusive = crate::dataset_lock::DatasetLock::exclusive(&paths.data_dir)?;
     require_no_pending_restore(&paths.data_dir)?;
     let folder_meta = fs::symlink_metadata(folder)
@@ -1029,6 +1046,28 @@ pub fn validate_and_restore_backup(paths: &DbPaths, folder: &Path) -> AppResult<
             let mut conn = Connection::open(&db)?;
             conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
             verify_snapshot_rows(&conn, &manifest)?;
+            if let Some((business_id, check_local_generation)) = cloud_source {
+                use crate::services::data_management::get_cleanup_generation;
+                if crate::db::get_db_instance_id(&conn)? != business_id
+                    || get_cleanup_generation(&conn) != manifest.cleanup_generation
+                {
+                    return Err(AppError::Validation(
+                        "Cloud backup database does not match its business or cleanup generation".into(),
+                    ));
+                }
+                if check_local_generation {
+                    let active = Connection::open_with_flags(
+                        &paths.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )?;
+                    if crate::db::get_db_instance_id(&active)? == business_id
+                        && get_cleanup_generation(&active) > manifest.cleanup_generation
+                    {
+                        return Err(AppError::Conflict(
+                            "This cloud backup predates a permanent cleanup on this installation. Select a newer backup.".into(),
+                        ));
+                    }
+                }
+            }
             let version = crate::db::run_migrations(&mut conn, &db, &paths.backups_dir)?;
             if version != crate::db::SCHEMA_VERSION {
                 return Err(AppError::Validation("Backup schema is newer than this Hisab release".into()));

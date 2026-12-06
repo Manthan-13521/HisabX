@@ -1174,3 +1174,133 @@ fn packaging_failure_preserves_all_existing_local_recovery_generations() {
         assert!(present.iter().any(|backup| backup.backup_id == entry.backup_id && backup.manifest_valid));
     }
 }
+
+#[test]
+fn cloud_restore_blocks_pre_cleanup_generation_on_origin_and_fresh_profile() {
+    use hisab_desktop_lib::{
+        auth::hash_password,
+        services::data_management::{
+            execute_cleanup, get_cleanup_generation, preview_cleanup, CleanupExecuteRequest,
+            CleanupPreviewRequest, CONFIRMATION_PHRASE,
+        },
+    };
+    let mock = MockCloudServer::start(MockCloudServerState::default());
+    let source_dir = tempfile::tempdir().unwrap();
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let password = "PortableSyntheticQA#1";
+    let pin = "SyntheticCleanupQA#1";
+    let (source, _) = setup_connected_state(source_dir.path(), &mock.base_url, password);
+    let (fresh, _) = setup_connected_state(fresh_dir.path(), &mock.base_url, password);
+
+    let (customer, payment) = source.with_conn(|conn| {
+        let customer = customers::create_customer(conn, CreateCustomerInput {
+            name: "Cloud cleanup customer".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+            notes: None,
+            opening_balance_paise: Some(5_000),
+            opening_date: Some("2009-12-01".into()),
+        })?;
+        let (payment, _) = ledger::create_payment(conn, CreatePaymentInput {
+            customer_id: customer.id.clone(),
+            payment_type: "received".into(),
+            payment_method: "cash".into(),
+            amount_paise: 2_500,
+            reference_no: String::new(),
+            date: Some("2010-07-01".into()),
+            notes: None,
+            receipt_attachment_id: None,
+            idempotency_key: "cleanup-cloud-payment".into(),
+            allow_duplicate: false,
+        })?;
+        Ok((customer.id, payment.id))
+    }).unwrap();
+    let snapshot = |state: &AppState| state.with_conn(|conn| {
+        let present = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transactions WHERE id = ?1)", [&payment], |row| row.get::<_, bool>(0),
+        )?;
+        let due = customers::get_customer_by_id(conn, &customer)?.current_due_paise;
+        Ok((get_cleanup_generation(conn), present, due))
+    }).unwrap();
+    let list = |state: &AppState| {
+        sync::discover_cloud_backups(state, CloudProviderKind::GoogleDrive, None, true).unwrap()
+    };
+    let upload = || {
+        let result = sync::run_cloud_sync(
+            &source, true, Some(vec![CloudProviderKind::GoogleDrive]), "cleanup-test",
+        ).unwrap();
+        assert!(result.google_result.unwrap().success);
+    };
+    let restore = |state: &AppState, backup| {
+        sync::restore_from_cloud_backup(
+            state, CloudProviderKind::GoogleDrive, backup, password, "RESTORE", None,
+        )
+    };
+
+    upload();
+    let stale = list(&source).remove(0);
+    assert_eq!(snapshot(&source), (0, true, 2_500));
+
+    source.with_conn(|conn| {
+        let account_id: String = conn.query_row(
+            "SELECT id FROM auth_account WHERE username = 'business'", [], |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE auth_account SET password_hash = ?1, must_change_password = 0 WHERE id = ?2",
+            rusqlite::params![hash_password(pin)?, account_id],
+        )?;
+        let preview = preview_cleanup(conn, CleanupPreviewRequest {
+            operation: "DELETE_CUSTOMER_BEFORE_DATE".into(),
+            customer_id: Some(customer.clone()),
+            cutoff_date: Some("2011-01-01".into()),
+            period_key: None,
+            period_label: None,
+            start_date: None,
+            end_date: None,
+            notes: None,
+        })?;
+        assert!(preview.can_execute, "{:?}", preview.blockers);
+        assert_eq!(preview.transactions_to_delete, 1);
+        execute_cleanup(conn, &source.paths, &account_id, CleanupExecuteRequest {
+            preview_id: preview.preview_id,
+            pin: pin.into(),
+            confirmation_phrase: CONFIRMATION_PHRASE.into(),
+            acknowledge_backup_copies: true,
+        })?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(snapshot(&source), (1, false, 2_500));
+    let error = restore(&source, stale.clone()).unwrap_err();
+    assert!(error.to_string().contains("cleanup on this installation"), "{error}");
+    assert_eq!(snapshot(&source), (1, false, 2_500));
+
+    upload();
+    assert_eq!(list(&fresh).len(), 2);
+    let error = restore(&fresh, stale.clone()).unwrap_err();
+    assert!(error.to_string().contains("newer cloud backup"), "{error}");
+    assert!(sync::is_fresh_or_damaged_for_login_recovery(&fresh));
+
+    // A provider checksum mismatch must not hide the newer cleanup generation.
+    let newer_id = list(&fresh)[0].remote_id.clone();
+    let flip_byte = || {
+        let mut cloud = mock.state.lock().unwrap();
+        cloud.drive_files.get_mut(&newer_id).unwrap().bytes[100] ^= 1;
+    };
+    flip_byte();
+    assert_eq!(list(&fresh).len(), 1);
+    let error = restore(&fresh, stale).unwrap_err();
+    assert!(error.to_string().contains("Could not confirm the cleanup generation"), "{error}");
+    assert!(sync::is_fresh_or_damaged_for_login_recovery(&fresh));
+    flip_byte();
+
+    // Both backups with the new cleanup generation remain usable.
+    upload();
+    let current = list(&fresh);
+    assert_eq!(current.len(), 2);
+    for entry in current.into_iter().rev() {
+        restore(&fresh, entry).unwrap();
+        assert_eq!(snapshot(&fresh), (1, false, 2_500));
+    }
+}

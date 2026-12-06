@@ -448,6 +448,22 @@ impl AppState {
     }
 
     pub fn restore_from_backup_folder(&self, backup_folder: &std::path::Path) -> AppResult<PathBuf> {
+        self.restore_backup_folder(backup_folder, None)
+    }
+
+    pub(crate) fn restore_from_cloud_backup_folder(
+        &self,
+        backup_folder: &Path,
+        business_id: &str,
+    ) -> AppResult<PathBuf> {
+        self.restore_backup_folder(backup_folder, Some(business_id))
+    }
+
+    fn restore_backup_folder(
+        &self,
+        backup_folder: &Path,
+        cloud_business_id: Option<&str>,
+    ) -> AppResult<PathBuf> {
         let _bkp_guard = self
             .backup_lock
             .lock()
@@ -468,7 +484,15 @@ impl AppState {
             shared.release()?;
         }
 
-        let restored = backup::validate_and_restore_backup(&self.paths, backup_folder);
+        let restored = match cloud_business_id {
+            Some(business_id) => {
+                let check_local_generation = *self.db_integrity_ok.lock().unwrap_or_else(|e| e.into_inner());
+                backup::validate_and_restore_cloud_backup(
+                    &self.paths, backup_folder, business_id, check_local_generation,
+                )
+            }
+            None => backup::validate_and_restore_backup(&self.paths, backup_folder),
+        };
         // A published snapshot must be replayed before any connection can see the dataset.
         match DatasetLock::for_cli(&self.paths.data_dir) {
             Ok(shared) => {

@@ -1303,58 +1303,107 @@ pub fn restore_from_cloud_backup(
         ));
     }
 
-    let stage_root = state
-        .paths
-        .data_dir
-        .join(format!(".cloud-restore-stage-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&stage_root)?;
-    let enc_file = stage_root.join("downloaded.hisab.enc");
-    let extracted_dir = stage_root.join("extracted_backup");
-
-    let res: AppResult<PathBuf> = (|| {
-        match provider {
-            CloudProviderKind::GoogleDrive => {
-                let (cid, ep_ov) = state
-                    .with_conn(|conn| {
-                        let s = load_cloud_settings(conn)?;
-                        Ok((s.google_client_id, s.google_endpoint_override))
-                    })
-                    .unwrap_or_default();
+    // Use a fresh provider listing instead of trusting the UI's backup metadata.
+    match provider {
+        CloudProviderKind::GoogleDrive => {
+            let (client_id, endpoint) = state.with_conn(|conn| {
+                let settings = load_cloud_settings(conn)?;
+                Ok((settings.google_client_id, settings.google_endpoint_override))
+            })?;
+            let listed = google_drive::list_restore_candidates(
+                state.secrets.as_ref(), &client_id, &endpoint, &backup.business_id,
+            )?;
+            restore_listed_cloud_backup(state, &backup.remote_id, listed, recovery_password, |entry, path| {
                 google_drive::download_verified_backup(
-                    state.secrets.as_ref(),
-                    &cid,
-                    &ep_ov,
-                    &backup,
-                    &enc_file,
-                )?;
-            }
-            CloudProviderKind::CloudflareR2 => {
-                let cfg = if let Some(ov) = r2_override {
-                    R2Config {
-                        account_id: ov.account_id.trim().to_string(),
-                        bucket_name: ov.bucket_name.trim().to_string(),
-                        access_key_id: ov.access_key_id.trim().to_string(),
-                        secret_access_key: ov.secret_access_key.trim().to_string(),
-                        endpoint_override: ov.endpoint_override.unwrap_or_default(),
-                    }
-                } else {
-                    let (acc, bucket, ep_ov) = state.with_conn(|conn| {
-                        let s = load_cloud_settings(conn)?;
-                        Ok((s.r2_account_id, s.r2_bucket_name, s.r2_endpoint_override))
-                    })?;
-                    R2Config::load_from_secrets(state.secrets.as_ref(), &acc, &bucket, &ep_ov)?
-                };
-                r2::download_verified_backup(&cfg, &backup, &enc_file)?;
-            }
+                    state.secrets.as_ref(), &client_id, &endpoint, entry, path,
+                )
+            })
         }
+        CloudProviderKind::CloudflareR2 => {
+            let config = if let Some(input) = r2_override {
+                R2Config {
+                    account_id: input.account_id.trim().to_string(),
+                    bucket_name: input.bucket_name.trim().to_string(),
+                    access_key_id: input.access_key_id.trim().to_string(),
+                    secret_access_key: input.secret_access_key.trim().to_string(),
+                    endpoint_override: input.endpoint_override.unwrap_or_default(),
+                }
+            } else {
+                let settings = state.with_conn(|conn| load_cloud_settings(conn))?;
+                R2Config::load_from_secrets(
+                    state.secrets.as_ref(), &settings.r2_account_id, &settings.r2_bucket_name,
+                    &settings.r2_endpoint_override,
+                )?
+            };
+            let listed = r2::list_restore_candidates(&config, &backup.business_id)?;
+            restore_listed_cloud_backup(state, &backup.remote_id, listed, recovery_password, |entry, path| {
+                r2::download_verified_backup(&config, entry, path)
+            })
+        }
+    }
+}
 
-        decrypt_backup_file_to_folder(&enc_file, recovery_password.trim(), &extracted_dir)?;
-        state.restore_from_backup_folder(&extracted_dir)
+fn restore_listed_cloud_backup(
+    state: &AppState,
+    remote_id: &str,
+    mut listed: Vec<CloudRemoteBackup>,
+    recovery_password: &str,
+    download: impl Fn(&CloudRemoteBackup, &Path) -> AppResult<()>,
+) -> AppResult<String> {
+    if listed.iter().any(|entry| DateTime::parse_from_rfc3339(&entry.created_at).is_err()) {
+        return Err(AppError::Conflict(
+            "The provider did not supply a valid timestamp for every backup. Cannot establish the cleanup history.".into(),
+        ));
+    }
+    sort_remote_backups_desc(&mut listed);
+    let selected_index = listed.iter().position(|entry| entry.remote_id == remote_id)
+        .ok_or_else(|| AppError::Conflict(
+            "This cloud backup is no longer available as a verified backup. Refresh the backup list.".into(),
+        ))?;
+    let stage = state.paths.data_dir.join(format!(".cloud-restore-stage-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&stage)?;
+    let result = (|| {
+        let read_generation = |entry: &CloudRemoteBackup, extracted: &Path| -> AppResult<i64> {
+            if !entry.verified {
+                return Err(AppError::Validation("Provider could not verify the cloud backup".into()));
+            }
+            let archive = stage.join("downloaded.hisab.enc");
+            download(entry, &archive)?;
+            let header = decrypt_backup_file_to_folder(&archive, recovery_password.trim(), extracted)?;
+            fs::remove_file(archive)?;
+            if header.business_id != entry.business_id || header.backup_id != entry.backup_id {
+                return Err(AppError::Validation(
+                    "Cloud backup archive identity does not match the provider listing".into(),
+                ));
+            }
+            backup::read_backup_cleanup_generation(extracted)
+        };
+
+        let selected = &listed[selected_index];
+        let extracted = stage.join("selected");
+        let generation = read_generation(selected, &extracted)?;
+
+        // A fresh laptop has no local cleanup watermark. A newer verified backup
+        // from the same business can establish one using its authenticated manifest.
+        let comparison = stage.join("comparison");
+        for newer in &listed[..selected_index] {
+            let newer_generation = read_generation(newer, &comparison).map_err(|error|
+                AppError::Conflict(format!(
+                    "Could not confirm the cleanup generation of a newer cloud backup. Restore the newest verified backup or use another recovery source. {error}"
+                ))
+            )?;
+            if newer_generation > generation {
+                return Err(AppError::Conflict(
+                    "This cloud backup predates a permanent cleanup recorded in a newer cloud backup. Select a newer backup.".into(),
+                ));
+            }
+            fs::remove_dir_all(&comparison)?;
+        }
+        state.restore_from_cloud_backup_folder(&extracted, &selected.business_id)
+            .map(|pre_dir| pre_dir.to_string_lossy().into_owned())
     })();
-
-    let _ = fs::remove_dir_all(&stage_root);
-    let pre_dir = res?;
-    Ok(pre_dir.to_string_lossy().to_string())
+    let _ = fs::remove_dir_all(&stage);
+    result
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
