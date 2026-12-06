@@ -149,10 +149,30 @@ fn open_system_browser(target_url: &str) -> AppResult<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", target_url])
-            .spawn()
-            .map_err(|e| AppError::Storage(format!("Failed to launch browser for OAuth: {e}")))?;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+        let url: Vec<u16> = std::ffi::OsStr::new(target_url)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // ShellExecuteW passes the complete URL directly to the registered browser.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                url.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if (result as isize) <= 32 {
+            return Err(AppError::Storage(format!(
+                "Failed to launch browser for OAuth (Windows error {})",
+                result as isize
+            )));
+        }
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
