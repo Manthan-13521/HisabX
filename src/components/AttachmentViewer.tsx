@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Download, FileText, Loader2 } from "lucide-react";
+import { Download, FileWarning, FileText, Loader2 } from "lucide-react";
 import { ipc, parseIpcError, type AttachmentPreviewResponse } from "../lib/ipc";
 import { Modal } from "./Modal";
 
@@ -48,7 +48,34 @@ export function AttachmentViewer({ attachmentId, onClose }: AttachmentViewerProp
         </div>
       )}
       {error && <div className="p-4 rounded-xl bg-rose-500/10 text-rose-400 text-sm">{error}</div>}
-      {data && !loading && (
+      {data && !loading && !data.info.fileExists && (
+        <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-xs">
+          <div className="flex items-start gap-2.5">
+            <FileWarning className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-semibold text-sm text-foreground">
+                Attachment file not available on this device
+              </div>
+              <p className="text-muted">
+                This workspace contains preserved transaction and attachment metadata
+                {data.info.originalFilename ? (
+                  <>
+                    {" "}
+                    for <span className="font-medium text-foreground">{data.info.originalFilename}</span>
+                  </>
+                ) : null}
+                , but the binary file is not stored locally (for example after restoring a
+                database-only cloud backup).
+              </p>
+              <div className="text-[11px] text-muted pt-1 space-y-0.5 font-mono">
+                <div>Size: {(data.info.sizeBytes / 1024).toFixed(1)} KB</div>
+                <div className="break-all">SHA-256: {data.info.sha256}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {data && !loading && data.info.fileExists && (
         <div className="space-y-4">
           <div className="flex items-center justify-between text-xs text-muted">
             <span>

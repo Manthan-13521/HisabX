@@ -18,7 +18,9 @@ const HISAB_MIGRATION_007_SQL: &str =
     include_str!("../migrations/007_hisab_payment_lookup_indexes.sql");
 const HISAB_MIGRATION_008_SQL: &str =
     include_str!("../migrations/008_hisab_attachment_fingerprints.sql");
-pub const SCHEMA_VERSION: i64 = 8;
+const HISAB_MIGRATION_009_SQL: &str =
+    include_str!("../migrations/009_hisab_cloud_attachment_toggle.sql");
+pub const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -326,6 +328,54 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![8, "008_hisab_attachment_fingerprints", Utc::now().to_rfc3339()],
                 )?;
+            }
+            if current_version < 9 {
+                let ensure_col = |table: &str, col: &str, alter_sql: &str| -> AppResult<()> {
+                    let mut st = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+                    let exists = st
+                        .query_map([], |r| r.get::<_, String>(1))?
+                        .flatten()
+                        .any(|c| c == col);
+                    drop(st);
+                    if !exists {
+                        tx.execute_batch(alter_sql)?;
+                    }
+                    Ok(())
+                };
+                ensure_col(
+                    "cloud_backup_settings",
+                    "include_attachments",
+                    "ALTER TABLE cloud_backup_settings ADD COLUMN include_attachments INTEGER NOT NULL DEFAULT 1 CHECK (include_attachments IN (0, 1));",
+                )?;
+                ensure_col(
+                    "cloud_backup_settings",
+                    "latest_cloud_archive_size_bytes",
+                    "ALTER TABLE cloud_backup_settings ADD COLUMN latest_cloud_archive_size_bytes INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                ensure_col(
+                    "cloud_backup_settings",
+                    "latest_cloud_archive_attachments_included",
+                    "ALTER TABLE cloud_backup_settings ADD COLUMN latest_cloud_archive_attachments_included INTEGER NOT NULL DEFAULT 1 CHECK (latest_cloud_archive_attachments_included IN (0, 1));",
+                )?;
+                ensure_col(
+                    "cloud_backup_settings",
+                    "last_cloud_backup_at",
+                    "ALTER TABLE cloud_backup_settings ADD COLUMN last_cloud_backup_at TEXT;",
+                )?;
+                ensure_col(
+                    "cloud_backup_records",
+                    "attachments_included",
+                    "ALTER TABLE cloud_backup_records ADD COLUMN attachments_included INTEGER NOT NULL DEFAULT 1 CHECK (attachments_included IN (0, 1));",
+                )?;
+                tx.execute(
+                    "UPDATE cloud_backup_settings SET interval_hours = 24 WHERE id = 1",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![9, "009_hisab_cloud_attachment_toggle", Utc::now().to_rfc3339()],
+                )?;
+                let _ = HISAB_MIGRATION_009_SQL;
             }
             tx.commit()?;
             Ok(())

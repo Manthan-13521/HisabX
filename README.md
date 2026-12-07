@@ -14,12 +14,12 @@
 
   <p>
     <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.0/Hisab_1.0.0_x64-setup.exe">
-      <img src="https://img.shields.io/badge/Download%20Hisab%20for%20Windows-6.07%20MB%20(.exe)-2563eb?style=for-the-badge&logo=windows&logoColor=white" alt="Download Hisab for Windows" />
+      <img src="https://img.shields.io/badge/Download%20Hisab%20for%20Windows-6.11%20MB%20(.exe)-2563eb?style=for-the-badge&logo=windows&logoColor=white" alt="Download Hisab for Windows" />
     </a>
   </p>
   <p>
     <sub>
-      <strong>~5.79 MiB (6,073,672 bytes)</strong> · Controlled-Pilot Prerelease · Windows 10/11 (64-bit) Installer<br />
+      <strong>~5.82 MiB (6,107,932 bytes)</strong> · Controlled-Pilot Prerelease · Windows 10/11 (64-bit) Installer<br />
       No Git, Rust, Node.js, PowerShell, or coding tools required ·
       <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.0/SHA256SUMS.txt">SHA-256 Checksum</a> ·
       <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.0">Release Notes</a>
@@ -57,7 +57,7 @@
 - **Financial Analysis:** Review Profit & Loss (accrual) vs. actual Cash Flow, Trial Balance integrity, receivables/payables, and expense breakdowns.
 - **PDF & Excel Exports:** Native, formatted PDF statements and `.xlsx` spreadsheets generated locally without needing internet access.
 - **Automatic Attachment Compression:** Photos of bills and receipts are automatically compressed (WebP) and deduplicated to save disk space while keeping PDFs intact.
-- **Encrypted Cloud Backup (Google Drive & Cloudflare R2):** AES-256-GCM encrypted backups protected by your own portable recovery password. Automatic 6-hour sync runs while Hisab is open, skips unchanged data, retries after offline failures, and keeps the latest **2** verified backups per provider alongside **3** local recovery backups and **3** pre-restore snapshots.
+- **Encrypted Cloud Backup (Google Drive & Cloudflare R2):** AES-256-GCM encrypted backups protected by your own portable recovery password. Automatic **once-daily** sync skips unchanged data, retries after offline failures, lets you toggle **Include Attachments in Cloud Backups** ON/OFF, displays live **Storage Usage** in Settings, and keeps the latest **2** verified backups per provider alongside **3** local recovery backups and **3** pre-restore snapshots.
 - **Permanent Data Cleanup with Financial Protection:** Trim old settled historical records before a cutoff date while automatically consolidating opening balances and blocking unsafe deletions that would break accounting parity.
 - **Disaster Recovery & New-Computer Migration:** Restore your entire business directly from Google Drive or Cloudflare R2 on a brand-new Windows PC with zero financial drift.
 - **100% Offline-First:** All day-to-day billing, accounting, and reporting work smoothly without an internet connection.
@@ -80,7 +80,7 @@ No programming tools or technical setup are required:
 - **Supported OS:** Windows 10 or Windows 11 (64-bit / x64). Edge WebView2 Runtime is built into modern Windows.
 - **Installer Checksum (SHA-256):**
   ```text
-  648e098258961433d2dc72d56cc3c2c36081710fee62165d055660fd1fe5b4ba  Hisab_1.0.0_x64-setup.exe
+  5bfb71f7dad5c0bc4e36651c455252ec68313b0cd7dd225df11b0f2d1f268deb  Hisab_1.0.0_x64-setup.exe
   ```
 - **Unsigned Installer Warning:** This `v1.0.0` installer is currently unsigned (Authenticode code signing is an external release step). Windows SmartScreen may show *"Windows protected your PC"*. Verify the file SHA-256 matches the checksum above, then click **More info -> Run anyway**.
 - **Controlled-Pilot Prerelease Status:** Full accounting, Google Drive, Cloudflare R2, dual-provider sync, and fresh-profile disaster recovery passed live end-to-end testing under Windows 11 ARM x64 emulation. Native bare-metal Intel/AMD Windows PC installation and Authenticode signing remain pending before general public release.
@@ -104,7 +104,9 @@ In **Business Settings -> Cloud Backup**:
 
 ### 4. Automatic & Manual Backups
 - **Manual:** Click **Back Up Now** at any time to encrypt, upload, and verify checksums immediately.
-- **Automatic:** By default, Hisab syncs every **6 hours** while open whenever your data has changed. Unchanged data is skipped automatically, and failed uploads while offline are queued and retried automatically once connectivity returns. Each cloud provider retains strictly the latest **2** verified backups.
+- **Automatic:** By default, Hisab runs **once daily** when business data or backup settings have changed (catching up automatically on next open if closed at the scheduled time, with no duplicate same-day auto-backups). Failed uploads while offline are queued and retried independently once connectivity returns. Each cloud provider retains strictly the latest **2** verified backups.
+- **Include Attachments in Cloud Backups:** Enabled by default (**ON**) so your database, committed attachments, PDFs, and thumbnails are backed up. You can toggle it **OFF** in **Business Settings -> Backup Settings** to upload compact **DB-only** cloud backups while preserving all local files and full local backups. Turning it back **ON** later automatically includes all accumulated attachments in the next backup.
+- **Live Storage Usage:** View measured local SQLite DB, deduplicated attachment, thumbnail, total active data (with vs. without attachments), latest encrypted cloud archive size, Google Drive usage, Cloudflare R2 usage, and last successful backup timestamp directly under **Business Settings**.
 
 ### 5. Restore Data on a New Computer
 1. Install and open **Hisab** on the new Windows PC.
@@ -115,16 +117,16 @@ In **Business Settings -> Cloud Backup**:
 
 ### 6. Resume Automatic Backups After Recovery
 - Your cloud recovery password stays in your previous computer's Windows Credential Manager and is not copied automatically to a new PC.
-- Right after recovering onto a new PC, Hisab shows **`Required`** next to *Portable Cloud Recovery Password*. Open **Business Settings -> Cloud Backup**, re-enter your recovery password, and click **Save Key** (plus **Test & Connect R2** if using R2) so the badge turns **`Configured`** and automatic 6-hour backups resume.
+- Right after recovering onto a new PC, Hisab shows **`Required`** next to *Portable Cloud Recovery Password*. Open **Business Settings -> Cloud Backup**, re-enter your recovery password, and click **Save Key** (plus **Test & Connect R2** if using R2) so the badge turns **`Configured`** and automatic daily backups resume.
 
 ### 7. Safely Updating Hisab
 - Download the newer `Hisab_*_x64-setup.exe` release and run it directly without deleting your business folder (`%LOCALAPPDATA%\com.hisab.business`).
 - Your SQLite database, receipt attachments, and Windows Credential Manager secrets remain preserved across upgrades, and Hisab retains automatic local safety backups before applying changes.
 
-### Important Storage Ceiling & Attachment Limitations
-- Cloud backups currently include all receipt/bill attachments in a single compressed archive capped at **1 GiB** (compressed) for transfer and reliability safety.
+### Important Storage Ceiling & Attachment Mode Options
+- Compressed cloud archives are capped at **1 GiB** per archive for transfer and reliability safety.
 - Because images and PDFs do not shrink much further, heavy daily attachment usage (e.g., 300 records/day with 100% attachments) can reach the 1 GiB cloud archive limit in **1.46–3.19 months** (vs. **14.50–31.65 months** at 10% attachment density).
-- Run periodic historical cleanup for older settled years if you attach many receipts, and always keep local full backups. *(A separate **Database-Only Cloud Backup Mode** has been proposed in the architecture report and is awaiting approval for a future release.)*
+- Heavy-attachment businesses can switch **Include Attachments in Cloud Backups** **OFF** in **Business Settings** for compact **DB-only** cloud backups (preserving all accounting records, balances, local attachment files, and full local backups) and/or run periodic historical cleanup for older settled years.
 
 ---
 
@@ -132,9 +134,9 @@ In **Business Settings -> Cloud Backup**:
 
 | Area | Verification Summary |
 | --- | --- |
-| Automated Regression | **88** Rust integration/unit tests passed sequentially (`11` opt-in long-stress/live suites) · **25** Vitest frontend tests passed · TypeScript `--noEmit` clean |
+| Automated Regression | **91** Rust integration/unit tests passed sequentially (`12` opt-in long-stress/live suites) · **26** Vitest frontend tests passed · TypeScript `--noEmit` clean |
 | Scale & 10-Year Durability | 10-year adaptive campaign passed (**2,790,000** cumulative created, **1,589,736** cleanly deleted, **1,135,977** remaining operational records, **1,000** unique images, `₹0.00` financial drift, `2.10 GiB` compacted DB, `809.5 MB` final encrypted archive) |
-| Live Google Drive & Cloudflare R2 | Independently verified 10-year multi-generation rotation (`2` active retained, **3.18 GB / 10 GB** combined across Drive + R2), streaming resumable/chunked large-archive transfers (`8 MiB` Drive / `5 MiB` R2), 6-hour scheduler, offline failure queuing & retry, simultaneous dual-provider isolation, permanent cutoff cleanup sync, and stale/corrupted archive restore protection |
+| Live Google Drive & Cloudflare R2 | Independently verified 10-year multi-generation rotation (`2` active retained, **3.18 GB / 10 GB** combined across Drive + R2), streaming resumable/chunked large-archive transfers (`8 MiB` Drive / `5 MiB` R2), offline failure queuing & retry, simultaneous dual-provider isolation, permanent cutoff cleanup sync, and stale/corrupted archive restore protection; once-daily scheduler, `Include Attachments in Cloud Backups` toggle, and live Storage Usage verified via Rust integration + Windows x64 smoke suite |
 | Fresh-Profile Disaster Recovery | Fresh Windows profiles recovered `v1` (login screen) and `v2` (in-app) from both Google Drive and Cloudflare R2 with **0 paise drift** across all **38** SQLite tables, verified attachment SHA-256 fingerprints, post-recovery transactions, and subsequent `v3` backups |
 | Remaining Limitations | Bare-metal Intel/AMD Windows PC smoke test pending (ARM VM x64 emulation verified) · Installer Authenticode signing pending · Read-Only R2 token connects during bucket listing and fails safely at upload |
 

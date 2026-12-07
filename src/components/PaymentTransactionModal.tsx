@@ -96,6 +96,8 @@ export function PaymentTransactionModal({
       void qc.invalidateQueries({ queryKey: ["customer-detail"] });
       void qc.invalidateQueries({ queryKey: ["customer-ledger"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
+      void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
       onSaved?.();
       onClose();
     },

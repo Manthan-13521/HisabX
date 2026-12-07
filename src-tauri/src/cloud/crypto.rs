@@ -77,6 +77,10 @@ fn compress_backup(backup_dir: &Path, limit: usize) -> AppResult<Vec<u8>> {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EncryptedArchiveHeader {
@@ -97,6 +101,8 @@ pub struct EncryptedArchiveHeader {
     pub plaintext_size_bytes: u64,
     pub plaintext_sha256: String,
     pub manifest_sha256: String,
+    #[serde(default = "default_true")]
+    pub attachments_included: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -172,8 +178,8 @@ fn append_dir_to_tar_safe(
     Ok(())
 }
 
-/// Validates and packs a verified local backup directory (`hisab.db`, `manifest.json`, `attachments/`)
-/// into a portable `.hisab.enc` file encrypted with AES-256-GCM + Argon2id.
+/// Validates and packs a verified local backup directory (`hisab.db`, `manifest.json`, and
+/// optionally `attachments/`) into a portable `.hisab.enc` file encrypted with AES-256-GCM + Argon2id.
 pub fn encrypt_backup_folder_to_file(
     backup_dir: &Path,
     out_enc_path: &Path,
@@ -183,6 +189,31 @@ pub fn encrypt_backup_folder_to_file(
     backup_id: &str,
     created_at: &str,
     dataset_fingerprint: &str,
+) -> AppResult<EncryptedArchiveSummary> {
+    encrypt_backup_folder_to_file_with_options(
+        backup_dir,
+        out_enc_path,
+        recovery_password,
+        business_id,
+        business_name,
+        backup_id,
+        created_at,
+        dataset_fingerprint,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_backup_folder_to_file_with_options(
+    backup_dir: &Path,
+    out_enc_path: &Path,
+    recovery_password: &str,
+    business_id: &str,
+    business_name: &str,
+    backup_id: &str,
+    created_at: &str,
+    dataset_fingerprint: &str,
+    attachments_included: bool,
 ) -> AppResult<EncryptedArchiveSummary> {
     if recovery_password.trim().len() < 8 {
         return Err(AppError::Validation(
@@ -228,6 +259,7 @@ pub fn encrypt_backup_folder_to_file(
         plaintext_size_bytes,
         plaintext_sha256,
         manifest_sha256,
+        attachments_included,
     };
 
     let header_json =

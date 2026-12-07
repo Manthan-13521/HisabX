@@ -1,9 +1,10 @@
-//! Cloud backup coordinator, background 6-hour change-aware scheduler,
+//! Cloud backup coordinator, background once-daily change-aware scheduler,
 //! independent dual-provider rotation (strictly keeping latest 2 verified backups
 //! per provider), and disaster recovery orchestration.
 
 use crate::backup;
-use crate::cloud::crypto::{decrypt_backup_file_to_folder, encrypt_backup_folder_to_file};
+use crate::cloud::crypto::encrypt_backup_folder_to_file_with_options;
+use crate::cloud::crypto::decrypt_backup_file_to_folder;
 use crate::cloud::google_drive;
 use crate::cloud::r2::{self, R2Config, R2_FREE_TIER_STORAGE_BYTES};
 use crate::cloud::secrets::{
@@ -12,24 +13,28 @@ use crate::cloud::secrets::{
 };
 use crate::cloud::{
     compute_dataset_fingerprint, sort_remote_backups_desc, CloudBackupOverview, CloudProviderKind,
-    CloudProviderStatusView, CloudRemoteBackup, CloudSyncRunResult, ProviderSyncOutcome,
-    SaveR2ConfigInput, UpdateCloudSettingsInput, CLOUD_RETENTION_KEEP_COUNT,
+    CloudProviderStatusView, CloudRemoteBackup, CloudStorageUsageView, CloudSyncRunResult,
+    ProviderSyncOutcome, SaveR2ConfigInput, UpdateCloudSettingsInput, CLOUD_RETENTION_KEEP_COUNT,
 };
 use crate::db::DbPaths;
 use crate::error::{AppError, AppResult};
+use crate::services::housekeeping::dir_size_bytes;
 use crate::state::AppState;
 use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, Utc};
 use rand::rngs::OsRng;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
+pub const DAILY_SCHEDULE_INTERVAL_HOURS: i64 = 24;
+
 #[derive(Debug, Clone)]
 pub struct CloudSettingsRow {
     pub auto_cloud_enabled: bool,
+    pub include_attachments: bool,
     pub interval_hours: i64,
     pub google_drive_enabled: bool,
     pub google_client_id: String,
@@ -43,6 +48,9 @@ pub struct CloudSettingsRow {
     pub recovery_key_configured: bool,
     pub recovery_key_kdf_salt: String,
     pub recovery_key_check_hash: String,
+    pub latest_cloud_archive_size_bytes: u64,
+    pub latest_cloud_archive_attachments_included: bool,
+    pub last_cloud_backup_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,15 +73,17 @@ struct ProviderStateRow {
 pub fn load_cloud_settings(conn: &Connection) -> AppResult<CloudSettingsRow> {
     let effective_env_google_cid = std::env::var("HISAB_GOOGLE_CLIENT_ID").unwrap_or_default();
     conn.query_row(
-        "SELECT auto_cloud_enabled, interval_hours,
+        "SELECT auto_cloud_enabled, include_attachments, interval_hours,
                 google_drive_enabled, google_client_id, google_account_email, google_folder_id,
                 r2_enabled, r2_account_id, r2_bucket_name,
                 r2_endpoint_override, google_endpoint_override,
-                recovery_key_configured, recovery_key_kdf_salt, recovery_key_check_hash
+                recovery_key_configured, recovery_key_kdf_salt, recovery_key_check_hash,
+                latest_cloud_archive_size_bytes, latest_cloud_archive_attachments_included,
+                last_cloud_backup_at
          FROM cloud_backup_settings WHERE id = 1",
         [],
         |r| {
-            let db_cid: String = r.get(3)?;
+            let db_cid: String = r.get(4)?;
             let cid = if db_cid.trim().is_empty() {
                 effective_env_google_cid.clone()
             } else {
@@ -81,19 +91,23 @@ pub fn load_cloud_settings(conn: &Connection) -> AppResult<CloudSettingsRow> {
             };
             Ok(CloudSettingsRow {
                 auto_cloud_enabled: r.get::<_, i64>(0)? != 0,
-                interval_hours: r.get(1)?,
-                google_drive_enabled: r.get::<_, i64>(2)? != 0,
+                include_attachments: r.get::<_, i64>(1)? != 0,
+                interval_hours: r.get(2)?,
+                google_drive_enabled: r.get::<_, i64>(3)? != 0,
                 google_client_id: cid,
-                google_account_email: r.get(4)?,
-                google_folder_id: r.get(5)?,
-                r2_enabled: r.get::<_, i64>(6)? != 0,
-                r2_account_id: r.get(7)?,
-                r2_bucket_name: r.get(8)?,
-                r2_endpoint_override: r.get(9)?,
-                google_endpoint_override: r.get(10)?,
-                recovery_key_configured: r.get::<_, i64>(11)? != 0,
-                recovery_key_kdf_salt: r.get(12)?,
-                recovery_key_check_hash: r.get(13)?,
+                google_account_email: r.get(5)?,
+                google_folder_id: r.get(6)?,
+                r2_enabled: r.get::<_, i64>(7)? != 0,
+                r2_account_id: r.get(8)?,
+                r2_bucket_name: r.get(9)?,
+                r2_endpoint_override: r.get(10)?,
+                google_endpoint_override: r.get(11)?,
+                recovery_key_configured: r.get::<_, i64>(12)? != 0,
+                recovery_key_kdf_salt: r.get(13)?,
+                recovery_key_check_hash: r.get(14)?,
+                latest_cloud_archive_size_bytes: r.get::<_, i64>(15)?.max(0) as u64,
+                latest_cloud_archive_attachments_included: r.get::<_, i64>(16)? != 0,
+                last_cloud_backup_at: r.get(17)?,
             })
         },
     )
@@ -136,7 +150,8 @@ fn list_cached_provider_records(
     let mut stmt = conn.prepare(
         "SELECT provider, remote_id, remote_name, business_id, business_name,
                 backup_id, created_at, ciphertext_size_bytes, plaintext_size_bytes,
-                ciphertext_sha256, manifest_sha256, dataset_fingerprint, verified
+                ciphertext_sha256, manifest_sha256, dataset_fingerprint, verified,
+                attachments_included
          FROM cloud_backup_records
          WHERE provider = ?1
          ORDER BY created_at DESC, backup_id DESC",
@@ -156,6 +171,7 @@ fn list_cached_provider_records(
             manifest_sha256: r.get(10)?,
             dataset_fingerprint: r.get(11)?,
             verified: r.get::<_, i64>(12)? != 0,
+            attachments_included: r.get::<_, i64>(13)? != 0,
         })
     })?;
     let mut list: Vec<CloudRemoteBackup> = rows.collect::<Result<_, _>>()?;
@@ -190,8 +206,9 @@ fn write_cached_provider_records(
             "INSERT INTO cloud_backup_records (
                 id, provider, business_id, business_name, backup_id, remote_id, remote_name,
                 created_at, ciphertext_size_bytes, plaintext_size_bytes,
-                ciphertext_sha256, manifest_sha256, dataset_fingerprint, verified, synced_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                ciphertext_sha256, manifest_sha256, dataset_fingerprint, verified,
+                attachments_included, synced_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 id,
                 provider,
@@ -207,6 +224,7 @@ fn write_cached_provider_records(
                 rec.manifest_sha256,
                 rec.dataset_fingerprint,
                 i64::from(rec.verified),
+                i64::from(rec.attachments_included),
                 now,
             ],
         )?;
@@ -298,6 +316,35 @@ pub fn get_cloud_overview(state: &AppState) -> AppResult<CloudBackupOverview> {
         let data_changed = (gd_connected && gd_state.last_uploaded_fingerprint != fingerprint)
             || (r2_connected && r2_state.last_uploaded_fingerprint != fingerprint);
 
+        let latest_size = if settings.latest_cloud_archive_size_bytes > 0 {
+            Some(settings.latest_cloud_archive_size_bytes)
+        } else {
+            conn.query_row(
+                "SELECT ciphertext_size_bytes FROM cloud_backup_records
+                 WHERE verified = 1 ORDER BY created_at DESC, backup_id DESC LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+            .map(|v| v.max(0) as u64)
+        };
+        let latest_att = if settings.latest_cloud_archive_size_bytes > 0 {
+            Some(settings.latest_cloud_archive_attachments_included)
+        } else {
+            conn.query_row(
+                "SELECT attachments_included FROM cloud_backup_records
+                 WHERE verified = 1 ORDER BY created_at DESC, backup_id DESC LIMIT 1",
+                [],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )
+            .ok()
+        };
+        let last_ok = pick_latest_timestamp(&[
+            settings.last_cloud_backup_at.as_deref(),
+            gd_state.last_success_at.as_deref(),
+            r2_state.last_success_at.as_deref(),
+        ]);
+
         let mut warnings = Vec::new();
         for (label, enabled, connected, st) in [
             ("Google Drive", settings.google_drive_enabled, gd_connected, &gd_state),
@@ -314,9 +361,7 @@ pub fn get_cloud_overview(state: &AppState) -> AppResult<CloudBackupOverview> {
                 warnings.push(format!("{label} has no verified cloud backup yet."));
             } else if let Some(ref ts) = st.last_success_at {
                 if let Ok(dt) = DateTime::parse_from_rfc3339(ts) {
-                    if Utc::now() - dt.with_timezone(&Utc)
-                        >= Duration::hours((settings.interval_hours * 2).max(12))
-                    {
+                    if Utc::now() - dt.with_timezone(&Utc) >= Duration::hours(48) {
                         warnings.push(format!("{label} cloud backup is overdue."));
                     }
                 }
@@ -342,7 +387,9 @@ pub fn get_cloud_overview(state: &AppState) -> AppResult<CloudBackupOverview> {
 
         Ok(CloudBackupOverview {
             auto_cloud_enabled: settings.auto_cloud_enabled,
-            interval_hours: settings.interval_hours,
+            include_attachments: settings.include_attachments,
+            interval_hours: DAILY_SCHEDULE_INTERVAL_HOURS,
+            schedule_cadence_label: "Once daily".into(),
             recovery_key_configured,
             current_data_fingerprint: fingerprint,
             data_changed_since_last_cloud: data_changed,
@@ -352,6 +399,9 @@ pub fn get_cloud_overview(state: &AppState) -> AppResult<CloudBackupOverview> {
             r2_account_id: settings.r2_account_id.clone(),
             r2_bucket_name: settings.r2_bucket_name.clone(),
             r2_endpoint_override: settings.r2_endpoint_override.clone(),
+            latest_cloud_archive_size_bytes: latest_size,
+            latest_cloud_archive_attachments_included: latest_att,
+            last_successful_backup_at: last_ok,
             google_drive: CloudProviderStatusView {
                 provider: gd_state.provider,
                 enabled: settings.google_drive_enabled,
@@ -418,7 +468,9 @@ pub fn update_cloud_settings(
     state.with_conn(|conn| {
         let cur = load_cloud_settings(conn)?;
         let auto_enabled = input.auto_cloud_enabled.unwrap_or(cur.auto_cloud_enabled);
-        let interval = input.interval_hours.unwrap_or(cur.interval_hours).clamp(1, 168);
+        let include_attachments = input.include_attachments.unwrap_or(cur.include_attachments);
+        let _ = input.interval_hours;
+        let interval = DAILY_SCHEDULE_INTERVAL_HOURS;
         let client_id = input
             .google_client_id
             .map(|s| s.trim().to_string())
@@ -430,11 +482,12 @@ pub fn update_cloud_settings(
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "UPDATE cloud_backup_settings
-             SET auto_cloud_enabled = ?1, interval_hours = ?2,
-                 google_client_id = ?3, google_endpoint_override = ?4, updated_at = ?5
+             SET auto_cloud_enabled = ?1, include_attachments = ?2, interval_hours = ?3,
+                 google_client_id = ?4, google_endpoint_override = ?5, updated_at = ?6
              WHERE id = 1",
             params![
                 i64::from(auto_enabled),
+                i64::from(include_attachments),
                 interval,
                 client_id,
                 gd_override,
@@ -444,6 +497,207 @@ pub fn update_cloud_settings(
         Ok(())
     })?;
     get_cloud_overview(state)
+}
+
+fn pick_latest_timestamp(candidates: &[Option<&str>]) -> Option<String> {
+    candidates
+        .iter()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .filter_map(|s| {
+            DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|dt| (dt.with_timezone(&Utc), (*s).to_string()))
+        })
+        .max_by_key(|(dt, _)| *dt)
+        .map(|(_, s)| s)
+}
+
+fn measure_wal_bytes(db_path: &Path) -> u64 {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    fs::metadata(PathBuf::from(wal_os)).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Computes actual local storage usage and optionally queries live Google Drive / Cloudflare R2
+/// object totals asynchronously off the UI thread.
+pub fn get_cloud_storage_usage(
+    state: &AppState,
+    refresh_remote: bool,
+) -> AppResult<CloudStorageUsageView> {
+    let db_main_bytes = fs::metadata(&state.paths.db_path).map(|m| m.len()).unwrap_or(0);
+    let db_wal_bytes = measure_wal_bytes(&state.paths.db_path);
+    let database_bytes = db_main_bytes.saturating_add(db_wal_bytes);
+    let attachments_bytes = dir_size_bytes(&state.paths.objects_dir);
+    let thumbnails_bytes = dir_size_bytes(&state.paths.thumbs_dir);
+    let total_without_attachments_bytes = database_bytes;
+    let total_with_attachments_bytes = database_bytes
+        .saturating_add(attachments_bytes)
+        .saturating_add(thumbnails_bytes);
+
+    let (settings, business_id) = state.with_conn(|conn| {
+        Ok((
+            load_cloud_settings(conn)?,
+            crate::db::get_db_instance_id(conn)?,
+        ))
+    })?;
+
+    let gd_connected = settings.google_drive_enabled
+        && state
+            .secrets
+            .get_secret(SECRET_GOOGLE_TOKENS)
+            .ok()
+            .flatten()
+            .is_some();
+    let r2_connected = settings.r2_enabled
+        && !settings.r2_account_id.trim().is_empty()
+        && !settings.r2_bucket_name.trim().is_empty()
+        && state
+            .secrets
+            .get_secret(SECRET_R2_ACCESS_KEY_ID)
+            .ok()
+            .flatten()
+            .is_some();
+
+    let mut refreshed_any = false;
+    if refresh_remote && gd_connected {
+        if let Ok(mut listed) = google_drive::list_managed_backups(
+            state.secrets.as_ref(),
+            &settings.google_client_id,
+            &settings.google_endpoint_override,
+            if settings.google_folder_id.is_empty() {
+                None
+            } else {
+                Some(settings.google_folder_id.as_str())
+            },
+            Some(&business_id),
+        ) {
+            sort_remote_backups_desc(&mut listed);
+            let total_bytes: u64 = listed.iter().map(|b| b.ciphertext_size_bytes).sum();
+            let quota = google_drive::get_quota_and_user(
+                state.secrets.as_ref(),
+                &settings.google_client_id,
+                &settings.google_endpoint_override,
+            )
+            .ok();
+            let _ = state.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE cloud_provider_state
+                     SET active_backup_count = ?1, total_bytes_used = ?2,
+                         quota_total_bytes = COALESCE(?3, quota_total_bytes),
+                         quota_used_bytes = COALESCE(?4, quota_used_bytes),
+                         updated_at = ?5
+                     WHERE provider = 'google_drive'",
+                    params![
+                        listed.len() as i64,
+                        total_bytes as i64,
+                        quota.as_ref().and_then(|q| q.quota_limit_bytes.map(|v| v as i64)),
+                        quota.as_ref().and_then(|q| q.quota_used_bytes.map(|v| v as i64)),
+                        Utc::now().to_rfc3339(),
+                    ],
+                )?;
+                replace_cached_provider_records(conn, "google_drive", &listed)?;
+                Ok(())
+            });
+            refreshed_any = true;
+        }
+    }
+
+    if refresh_remote && r2_connected {
+        if let Ok(cfg) = R2Config::load_from_secrets(
+            state.secrets.as_ref(),
+            &settings.r2_account_id,
+            &settings.r2_bucket_name,
+            &settings.r2_endpoint_override,
+        ) {
+            if let Ok(mut listed) = r2::list_managed_backups(&cfg, Some(&business_id)) {
+                sort_remote_backups_desc(&mut listed);
+                let total_bytes: u64 = listed.iter().map(|b| b.ciphertext_size_bytes).sum();
+                let _ = state.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE cloud_provider_state
+                         SET active_backup_count = ?1, total_bytes_used = ?2,
+                             quota_used_bytes = ?2, updated_at = ?3
+                         WHERE provider = 'cloudflare_r2'",
+                        params![
+                            listed.len() as i64,
+                            total_bytes as i64,
+                            Utc::now().to_rfc3339(),
+                        ],
+                    )?;
+                    replace_cached_provider_records(conn, "cloudflare_r2", &listed)?;
+                    Ok(())
+                });
+                refreshed_any = true;
+            }
+        }
+    }
+
+    state.with_conn(|conn| {
+        let fresh_settings = load_cloud_settings(conn)?;
+        let gd_state = load_provider_state(conn, "google_drive")?;
+        let r2_state = load_provider_state(conn, "cloudflare_r2")?;
+        let gd_records = list_cached_provider_records(conn, "google_drive")?;
+        let r2_records = list_cached_provider_records(conn, "cloudflare_r2")?;
+
+        let latest_remote = gd_records
+            .first()
+            .into_iter()
+            .chain(r2_records.first())
+            .max_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.backup_id.cmp(&b.backup_id)));
+
+        let (latest_compressed_backup_bytes, latest_backup_attachments_included) =
+            match (fresh_settings.latest_cloud_archive_size_bytes > 0, latest_remote) {
+                (true, Some(rec)) => {
+                    let prefer_remote = fresh_settings
+                        .last_cloud_backup_at
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .zip(DateTime::parse_from_rfc3339(&rec.created_at).ok())
+                        .map(|(stored_dt, remote_dt)| remote_dt > stored_dt)
+                        .unwrap_or(false);
+                    if prefer_remote {
+                        (Some(rec.ciphertext_size_bytes), Some(rec.attachments_included))
+                    } else {
+                        (
+                            Some(fresh_settings.latest_cloud_archive_size_bytes),
+                            Some(fresh_settings.latest_cloud_archive_attachments_included),
+                        )
+                    }
+                }
+                (true, None) => (
+                    Some(fresh_settings.latest_cloud_archive_size_bytes),
+                    Some(fresh_settings.latest_cloud_archive_attachments_included),
+                ),
+                (false, Some(rec)) => (Some(rec.ciphertext_size_bytes), Some(rec.attachments_included)),
+                (false, None) => (None, None),
+            };
+
+        let last_successful_backup_at = pick_latest_timestamp(&[
+            fresh_settings.last_cloud_backup_at.as_deref(),
+            gd_state.last_success_at.as_deref(),
+            r2_state.last_success_at.as_deref(),
+        ]);
+
+        Ok(CloudStorageUsageView {
+            database_bytes,
+            attachments_bytes,
+            thumbnails_bytes,
+            total_with_attachments_bytes,
+            total_without_attachments_bytes,
+            latest_compressed_backup_bytes,
+            latest_backup_attachments_included,
+            google_drive_usage_bytes: if gd_connected { gd_state.total_bytes_used } else { 0 },
+            google_drive_backup_count: if gd_connected { gd_records.len() } else { 0 },
+            google_drive_connected: gd_connected,
+            cloudflare_r2_usage_bytes: if r2_connected { r2_state.total_bytes_used } else { 0 },
+            cloudflare_r2_backup_count: if r2_connected { r2_records.len() } else { 0 },
+            cloudflare_r2_connected: r2_connected,
+            last_successful_backup_at,
+            refreshed_from_remote: refreshed_any,
+            measured_at: Utc::now().to_rfc3339(),
+        })
+    })
 }
 
 pub fn set_recovery_password(state: &AppState, mut password: String) -> AppResult<CloudBackupOverview> {
@@ -684,22 +938,27 @@ pub fn disconnect_r2(state: &AppState) -> AppResult<CloudBackupOverview> {
 fn provider_needs_sync(
     row: &ProviderStateRow,
     current_fingerprint: &str,
-    interval_hours: i64,
+    _interval_hours: i64,
     force_manual: bool,
 ) -> bool {
     if force_manual || row.pending_upload {
         return true;
     }
-    if row.last_uploaded_fingerprint != current_fingerprint {
-        let Some(ref last_ok) = row.last_success_at else {
-            return true;
-        };
-        return DateTime::parse_from_rfc3339(last_ok)
-            .map(|dt| Utc::now() - dt.with_timezone(&Utc) >= Duration::hours(interval_hours.max(1)))
-            .unwrap_or(true);
+    let Some(ref last_ok) = row.last_success_at else {
+        return true;
+    };
+    if row.last_uploaded_fingerprint == current_fingerprint {
+        return false;
     }
-    // Even if fingerprint did not change, still verify overdue missing backup
-    row.last_success_at.is_none()
+    DateTime::parse_from_rfc3339(last_ok)
+        .map(|dt| {
+            let utc_dt = dt.with_timezone(&Utc);
+            let last_local_day = utc_dt.with_timezone(&Local).date_naive();
+            let today_local_day = Local::now().date_naive();
+            last_local_day < today_local_day
+                || (Utc::now() - utc_dt) >= Duration::hours(DAILY_SCHEDULE_INTERVAL_HOURS)
+        })
+        .unwrap_or(true)
 }
 
 /// Core independent dual-cloud backup + verification + 2-count rotation coordinator.
@@ -825,30 +1084,51 @@ fn run_cloud_sync_locked(
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         let _ = ro_conn.busy_timeout(std::time::Duration::from_millis(5000));
-        let local_entry = backup::create_backup(
-            &ro_conn,
-            &state.paths,
-            None,
-            if force_manual { "cloud" } else { "cloud_auto" },
-        )?;
+        let local_entry = if settings.include_attachments {
+            backup::create_backup(
+                &ro_conn,
+                &state.paths,
+                None,
+                if force_manual { "cloud" } else { "cloud_auto" },
+            )?
+        } else {
+            backup::create_backup_with_options(
+                &ro_conn,
+                &state.paths,
+                Some(&stage_dir),
+                if force_manual { "cloud_db" } else { "cloud_auto_db" },
+                false,
+            )?
+        };
         let remote_name = format!("{}.hisab.enc", local_entry.backup_id);
         let enc_path = stage_dir.join(&remote_name);
-        let enc_result = encrypt_backup_folder_to_file(
-            Path::new(&local_entry.path), &enc_path, &recovery_password, &business_id,
-            &business_name, &local_entry.backup_id, &local_entry.created_at, &fingerprint,
+        let enc_result = encrypt_backup_folder_to_file_with_options(
+            Path::new(&local_entry.path),
+            &enc_path,
+            &recovery_password,
+            &business_id,
+            &business_name,
+            &local_entry.backup_id,
+            &local_entry.created_at,
+            &fingerprint,
+            settings.include_attachments,
         );
         recovery_password.zeroize();
         let enc_summary = match enc_result {
             Ok(summary) => summary,
             Err(error) => {
                 let _ = fs::remove_dir_all(&stage_dir);
-                if let Err(cleanup) = fs::remove_dir_all(&local_entry.path) {
-                    tracing::warn!("Could not remove new cloud staging snapshot: {cleanup}");
+                if settings.include_attachments {
+                    if let Err(cleanup) = fs::remove_dir_all(&local_entry.path) {
+                        tracing::warn!("Could not remove new cloud staging snapshot: {cleanup}");
+                    }
                 }
                 return Err(error);
             }
         };
-        let _ = backup::apply_backup_retention(&state.paths);
+        if settings.include_attachments {
+            let _ = backup::apply_backup_retention(&state.paths);
+        }
         (local_entry, remote_name, enc_path, enc_summary)
     };
 
@@ -865,8 +1145,10 @@ fn run_cloud_sync_locked(
             &enc_summary.ciphertext_sha256,
             &enc_summary.header.manifest_sha256,
             enc_summary.header.plaintext_size_bytes,
+            enc_summary.ciphertext_size_bytes,
             &fingerprint,
             trigger_reason,
+            settings.include_attachments,
         ))
     } else {
         None
@@ -884,8 +1166,10 @@ fn run_cloud_sync_locked(
             &enc_summary.ciphertext_sha256,
             &enc_summary.header.manifest_sha256,
             enc_summary.header.plaintext_size_bytes,
+            enc_summary.ciphertext_size_bytes,
             &fingerprint,
             trigger_reason,
+            settings.include_attachments,
         ))
     } else {
         None
@@ -914,8 +1198,10 @@ fn sync_single_google_drive(
     ciphertext_sha256: &str,
     manifest_sha256: &str,
     plaintext_size_bytes: u64,
+    ciphertext_size_bytes: u64,
     fingerprint: &str,
     trigger_reason: &str,
+    attachments_included: bool,
 ) -> ProviderSyncOutcome {
     let now = Utc::now();
     let _ = state.with_conn(|conn| {
@@ -935,7 +1221,7 @@ fn sync_single_google_drive(
                 &settings.google_endpoint_override,
                 Some(&settings.google_folder_id),
             )?;
-            let uploaded = google_drive::upload_and_verify_backup(
+            let uploaded = google_drive::upload_and_verify_backup_with_mode(
                 state.secrets.as_ref(),
                 &settings.google_client_id,
                 &settings.google_endpoint_override,
@@ -950,6 +1236,7 @@ fn sync_single_google_drive(
                 manifest_sha256,
                 plaintext_size_bytes,
                 fingerprint,
+                attachments_included,
             )?;
 
             // Verify our new backup is present and sorted before pruning old copies
@@ -1020,11 +1307,23 @@ fn sync_single_google_drive(
         Ok((deleted, final_list, quota, folder_id)) => {
             let total_bytes: u64 = final_list.iter().map(|b| b.ciphertext_size_bytes).sum();
             let done_at = Utc::now();
-            let next_at = (done_at + Duration::hours(settings.interval_hours.max(1))).to_rfc3339();
+            let done_iso = done_at.to_rfc3339();
+            let next_at = (done_at + Duration::hours(DAILY_SCHEDULE_INTERVAL_HOURS)).to_rfc3339();
             let _ = state.with_conn(|conn| {
                 conn.execute(
-                    "UPDATE cloud_backup_settings SET google_folder_id = ?1, google_account_email = ?2 WHERE id = 1",
-                    params![folder_id, quota.email],
+                    "UPDATE cloud_backup_settings
+                     SET google_folder_id = ?1, google_account_email = ?2,
+                         latest_cloud_archive_size_bytes = ?3,
+                         latest_cloud_archive_attachments_included = ?4,
+                         last_cloud_backup_at = ?5, updated_at = ?5
+                     WHERE id = 1",
+                    params![
+                        folder_id,
+                        quota.email,
+                        ciphertext_size_bytes as i64,
+                        i64::from(attachments_included),
+                        done_iso
+                    ],
                 )?;
                 conn.execute(
                     "UPDATE cloud_provider_state
@@ -1036,7 +1335,7 @@ fn sync_single_google_drive(
                          consecutive_failures = 0, updated_at = ?1
                      WHERE provider = 'google_drive'",
                     params![
-                        done_at.to_rfc3339(),
+                        done_iso,
                         next_at,
                         fingerprint,
                         backup_id,
@@ -1099,8 +1398,10 @@ fn sync_single_r2(
     ciphertext_sha256: &str,
     manifest_sha256: &str,
     plaintext_size_bytes: u64,
+    ciphertext_size_bytes: u64,
     fingerprint: &str,
     trigger_reason: &str,
+    attachments_included: bool,
 ) -> ProviderSyncOutcome {
     let now = Utc::now();
     let _ = state.with_conn(|conn| {
@@ -1119,7 +1420,7 @@ fn sync_single_r2(
             &settings.r2_bucket_name,
             &settings.r2_endpoint_override,
         )?;
-        let uploaded = r2::upload_and_verify_backup(
+        let uploaded = r2::upload_and_verify_backup_with_mode(
             &cfg,
             enc_path,
             business_id,
@@ -1130,6 +1431,7 @@ fn sync_single_r2(
             manifest_sha256,
             plaintext_size_bytes,
             fingerprint,
+            attachments_included,
         )?;
 
         let mut listed = r2::list_managed_backups(&cfg, Some(business_id))?;
@@ -1170,8 +1472,21 @@ fn sync_single_r2(
         Ok((deleted, final_list)) => {
             let total_bytes: u64 = final_list.iter().map(|b| b.ciphertext_size_bytes).sum();
             let done_at = Utc::now();
-            let next_at = (done_at + Duration::hours(settings.interval_hours.max(1))).to_rfc3339();
+            let done_iso = done_at.to_rfc3339();
+            let next_at = (done_at + Duration::hours(DAILY_SCHEDULE_INTERVAL_HOURS)).to_rfc3339();
             let _ = state.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE cloud_backup_settings
+                     SET latest_cloud_archive_size_bytes = ?1,
+                         latest_cloud_archive_attachments_included = ?2,
+                         last_cloud_backup_at = ?3, updated_at = ?3
+                     WHERE id = 1",
+                    params![
+                        ciphertext_size_bytes as i64,
+                        i64::from(attachments_included),
+                        done_iso
+                    ],
+                )?;
                 conn.execute(
                     "UPDATE cloud_provider_state
                      SET status = 'IDLE', last_sync_at = ?1, last_success_at = ?1, next_scheduled_at = ?2,
@@ -1182,7 +1497,7 @@ fn sync_single_r2(
                          consecutive_failures = 0, updated_at = ?1
                      WHERE provider = 'cloudflare_r2'",
                     params![
-                        done_at.to_rfc3339(),
+                        done_iso,
                         next_at,
                         fingerprint,
                         backup_id,

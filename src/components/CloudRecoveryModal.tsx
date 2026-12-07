@@ -332,8 +332,17 @@ export function CloudRecoveryModal({
                   }`}
                 >
                   <div className="truncate">
-                    <div className="font-semibold text-foreground truncate">
-                      {b.businessName || b.businessId} • {b.backupId}
+                    <div className="font-semibold text-foreground truncate flex items-center gap-1.5">
+                      <span>{b.businessName || b.businessId} • {b.backupId}</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-md text-[10px] font-medium ${
+                          b.attachmentsIncluded === false
+                            ? "bg-amber-500/15 text-amber-300"
+                            : "bg-sky-500/15 text-sky-300"
+                        }`}
+                      >
+                        {b.attachmentsIncluded === false ? "Database only" : "With attachments"}
+                      </span>
                     </div>
                     <div className="text-muted">
                       {b.createdAt.slice(0, 16).replace("T", " ")} •{" "}
@@ -359,6 +368,15 @@ export function CloudRecoveryModal({
                 <strong>{selectedBackup.backupId}</strong>.
               </span>
             </div>
+
+            {selectedBackup.attachmentsIncluded === false && (
+              <div className="p-2.5 rounded-xl bg-surface border border-border text-muted">
+                <strong>Database-only backup:</strong> All financial records, balances, and
+                attachment references will be restored. Attachment files and thumbnails are excluded
+                from this archive; any matching verified local attachment files on this device will
+                be preserved.
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>

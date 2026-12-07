@@ -180,6 +180,8 @@ export function SettingsPage() {
       toast.success(`Backup created: ${b.backupId}`);
       void qc.invalidateQueries({ queryKey: ["backups-list"] });
       void qc.invalidateQueries({ queryKey: ["pre-restores-list"] });
+      void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
+      void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
     },
     onError: (err) => toast.error(parseIpcError(err)),
   });

@@ -991,6 +991,7 @@ export interface CloudRemoteBackup {
   manifestSha256: string;
   datasetFingerprint: string;
   verified: boolean;
+  attachmentsIncluded?: boolean;
 }
 
 export interface CloudProviderStatusView {
@@ -1018,7 +1019,9 @@ export interface CloudProviderStatusView {
 
 export interface CloudBackupOverview {
   autoCloudEnabled: boolean;
+  includeAttachments: boolean;
   intervalHours: number;
+  scheduleCadenceLabel: string;
   recoveryKeyConfigured: boolean;
   currentDataFingerprint: string;
   dataChangedSinceLastCloud: boolean;
@@ -1028,12 +1031,35 @@ export interface CloudBackupOverview {
   r2AccountId: string;
   r2BucketName: string;
   r2EndpointOverride: string;
+  latestCloudArchiveSizeBytes?: number | null;
+  latestCloudArchiveAttachmentsIncluded?: boolean | null;
+  lastSuccessfulBackupAt?: string | null;
   googleDrive: CloudProviderStatusView;
   cloudflareR2: CloudProviderStatusView;
 }
 
+export interface CloudStorageUsageView {
+  databaseBytes: number;
+  attachmentsBytes: number;
+  thumbnailsBytes: number;
+  totalWithAttachmentsBytes: number;
+  totalWithoutAttachmentsBytes: number;
+  latestCompressedBackupBytes?: number | null;
+  latestBackupAttachmentsIncluded?: boolean | null;
+  googleDriveUsageBytes: number;
+  googleDriveBackupCount: number;
+  googleDriveConnected: boolean;
+  cloudflareR2UsageBytes: number;
+  cloudflareR2BackupCount: number;
+  cloudflareR2Connected: boolean;
+  lastSuccessfulBackupAt?: string | null;
+  refreshedFromRemote: boolean;
+  measuredAt: string;
+}
+
 export interface UpdateCloudSettingsInput {
   autoCloudEnabled?: boolean;
+  includeAttachments?: boolean;
   intervalHours?: number;
   googleClientId?: string;
   googleClientSecret?: string;
@@ -1313,6 +1339,8 @@ export const ipc = {
 
   // Dual Cloud Backup & Disaster Recovery
   getCloudOverview: () => authedInvoke<CloudBackupOverview>("cmd_get_cloud_overview"),
+  getCloudStorageUsage: (refreshRemote = false) =>
+    authedInvoke<CloudStorageUsageView>("cmd_get_cloud_storage_usage", { refreshRemote }),
   updateCloudSettings: (input: UpdateCloudSettingsInput) =>
     authedInvoke<CloudBackupOverview>("cmd_update_cloud_settings", { input }),
   setCloudRecoveryPassword: (password: string) =>

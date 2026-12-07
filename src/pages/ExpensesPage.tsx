@@ -141,6 +141,8 @@ export function ExpensesPage() {
     setKeepOriginalReceipt(false);
       void qc.invalidateQueries({ queryKey: ["expenses-list"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
+      void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
     },
     onError: (err) => toast.error(parseIpcError(err)),
   });
@@ -151,6 +153,8 @@ export function ExpensesPage() {
       toast.success("Expense marked Paid");
       void qc.invalidateQueries({ queryKey: ["expenses-list"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
+      void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
     },
     onError: (err) => toast.error(parseIpcError(err)),
   });
@@ -161,6 +165,8 @@ export function ExpensesPage() {
       toast.success("Expense reversed");
       void qc.invalidateQueries({ queryKey: ["expenses-list"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
+      void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
     },
     onError: (err) => toast.error(parseIpcError(err)),
   });

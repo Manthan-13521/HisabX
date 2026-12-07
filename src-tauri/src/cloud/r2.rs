@@ -492,6 +492,35 @@ pub fn upload_and_verify_backup(
     expected_plaintext_bytes: u64,
     dataset_fingerprint: &str,
 ) -> AppResult<CloudRemoteBackup> {
+    upload_and_verify_backup_with_mode(
+        cfg,
+        enc_file_path,
+        business_id,
+        business_name,
+        backup_id,
+        created_at,
+        expected_sha256,
+        expected_manifest_sha256,
+        expected_plaintext_bytes,
+        dataset_fingerprint,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upload_and_verify_backup_with_mode(
+    cfg: &R2Config,
+    enc_file_path: &Path,
+    business_id: &str,
+    business_name: &str,
+    backup_id: &str,
+    created_at: &str,
+    expected_sha256: &str,
+    expected_manifest_sha256: &str,
+    expected_plaintext_bytes: u64,
+    dataset_fingerprint: &str,
+    attachments_included: bool,
+) -> AppResult<CloudRemoteBackup> {
     let client = http_client()?;
     let transfer_client = transfer_http_client()?;
     let expected_size = fs::metadata(enc_file_path)?.len();
@@ -520,6 +549,10 @@ pub fn upload_and_verify_backup(
     meta_headers.insert(
         "x-amz-meta-hisab-fingerprint".into(),
         dataset_fingerprint.into(),
+    );
+    meta_headers.insert(
+        "x-amz-meta-hisab-attachments-included".into(),
+        if attachments_included { "true" } else { "false" }.into(),
     );
 
     if expected_size <= MULTIPART_THRESHOLD_BYTES as u64 {
@@ -655,6 +688,7 @@ pub fn upload_and_verify_backup(
         manifest_sha256: expected_manifest_sha256.to_string(),
         dataset_fingerprint: dataset_fingerprint.to_string(),
         verified: true,
+        attachments_included,
     })
 }
 
@@ -762,6 +796,10 @@ fn list_backup_candidates(
             manifest_sha256: meta.get("hisab-manifest-sha256").cloned().unwrap_or_default(),
             dataset_fingerprint: meta.get("hisab-fingerprint").cloned().unwrap_or_default(),
             verified,
+            attachments_included: meta
+                .get("hisab-attachments-included")
+                .map(|v| v != "false")
+                .unwrap_or(true),
         });
     }
     sort_remote_backups_desc(&mut out);

@@ -499,6 +499,50 @@ Starting from `300,000` new operational records/year (`500` parties + `2` legal-
 | 7 | Failure Isolation, Stale Cleanup Guard & Wrong/Corrupt Rejection | **GO** | Independent provider failure isolation verified at Year 10 |
 | 8 | Fresh-Profile Windows GUI Disaster Recovery & Post-Recovery Backup | **GO** | Verified on `HisabRecoveryQA` with `1.136M`-record DB |
 | 9 | Real Windows GUI Usability & Unclean Crash WAL Integrity | **GO** | `PRAGMA integrity_check = ok`, `0` drift post-crash |
-| 10 | Controlled Real-Business Pilot (`<= 1 GiB` compressed archive profile) | **CONDITIONAL GO** | Ready under regular cleanup or 10% attachment density; DB-only cloud mode remains recommended for heavy attachment users |
-| 11 | Native Intel/AMD Bare-Metal Windows x64 Verification | **NO-GO (BLOCKED)** | Rebuilt `Hisab_1.0.0_x64-setup.exe` (`648e0982...`) pending local bare-metal smoke verification (`192.168.1.13` unreachable) |
+| 10 | Controlled Real-Business Pilot (`<= 1 GiB` compressed archive profile) | **CONDITIONAL GO** | Ready under regular cleanup or 10% attachment density; DB-only cloud mode now implemented and verified in Section 16 |
+| 11 | Native Intel/AMD Bare-Metal Windows x64 Verification | **NO-GO (BLOCKED)** | Rebuilt `Hisab_1.0.0_x64-setup.exe` (`5bfb71f7...`) pending local bare-metal smoke verification (`192.168.1.13` unreachable) |
 | 12 | Unrestricted Public Distribution & Authenticode Signing | **NO-GO (EXTERNAL)** | NSIS installer remains unsigned (external certificate step) |
+
+---
+
+## 16. Cloud Backup Attachment Toggle, Once-Daily Sync & Live Storage Usage (`Schema v9`)
+
+Following user approval, three targeted updates were added to the verified Hisab codebase without modifying unrelated accounting, billing, inventory, payroll, or report modules:
+
+1. **Cloud Backup Attachment Toggle (`Include Attachments in Cloud Backups`)**
+   - Added SQLite Migration `009` (`009_hisab_cloud_attachment_toggle.sql`, idempotent column check in `src-tauri/src/db.rs`) adding `include_attachments` (default `1` / ON) to `cloud_backup_settings`.
+   - Added `attachments_included: bool` metadata across backup manifests (`backup.rs`), AES-256-GCM archive headers (`cloud/crypto.rs`), Google Drive `appProperties` (`hisabAttachmentsIncluded`), and Cloudflare R2 S3 metadata (`x-amz-meta-hisab-attachments-included`), while maintaining backward compatibility for older archives without the header field (defaulting `true`).
+   - Switching the toggle **OFF** displays a UI warning in `CloudBackupSection.tsx`, skips copying attachment objects and thumbnails for staged cloud backups while leaving local attachments and full local backups (`paths.backups_dir`) completely untouched. Switching **ON** after accumulation (tested across a 2-year simulation) includes **all** existing committed attachments and thumbnails in the next backup.
+   - Restoring either full or database-only backups preserves all accounting records, balances, and `attachments` metadata rows; `storage::get_attachment_preview` and `AttachmentViewer.tsx` safely display *"Attachment file not available on this device"* when local files are absent, while keeping any matching SHA-256 verified local attachments intact.
+
+2. **Once-Daily Change-Aware Automatic Backup**
+   - Replaced the legacy 6-hour default cadence with **Once daily** (`interval_hours = 24`, normalized by Migration `009` and `cloud/sync.rs`).
+   - Automatic scheduler compares local calendar day (`last_local_day < today_local_day` or elapsed `>= 24h`) and dataset + config fingerprint (`compute_dataset_fingerprint` including `include_attachments`), runs catch-up automatically on next launch if the app was closed across the day boundary, prevents duplicate auto-backups on the same day across restarts, preserves per-provider pending-retry backoff, retains manual **Back Up Now**, and strictly enforces latest-`2` verified retention per provider before deleting older backups.
+
+3. **Live Asynchronous Storage Usage in Settings**
+   - Added `cmd_get_cloud_storage_usage` (`cloud::sync::get_cloud_storage_usage`) computing live non-blocking sizes in `Settings -> Business Settings -> Cloud Backup -> Storage Usage`, with automatic refresh on sales/payments/expenses/backups and a manual **Refresh** button querying remote Drive/R2 usage:
+     - Database (`hisab.db` + `-wal`)
+     - Attachments (`attachments/objects/` physical bytes, deduplicated so duplicate references are never double-counted)
+     - Thumbnails (`attachments/thumbs/`)
+     - Total active data with attachments (before compression) vs. total active data without attachments
+     - Latest compressed & encrypted backup archive size (`Full` vs. `DB-only` badge)
+     - Total Google Drive usage, total Cloudflare R2 usage, and last successful backup timestamp
+
+### 16.1 Verification Results & Measured Windows x64 Smoke Figures
+
+- **Automated Backend & Frontend Suite:**
+  - `cargo test --release --manifest-path src-tauri/Cargo.toml -- --test-threads=1`: **91 passed, 0 failed** (`12` opt-in long-stress/live suites ignored), including:
+    - `cloud_attachment_toggle_two_year_accumulation_and_dual_recovery_modes`
+    - `once_daily_schedule_missed_catchup_no_same_day_duplicate_and_provider_retry`
+    - `live_storage_usage_avoids_dedup_double_counting_and_refreshes_remote`
+  - `pnpm run typecheck && pnpm test`: **0 TypeScript errors**, **26/26** Vitest frontend tests passed across 3 test suites.
+- **Installed Windows x64 MSVC Application Smoke Verification (`Hisab_1.0.0_x64-setup.exe`):**
+  - Cross-compiled `Hisab_1.0.0_x64-setup.exe` (`6,107,932` bytes / `5.82 MiB`, SHA-256 `5bfb71f7dad5c0bc4e36651c455252ec68313b0cd7dd225df11b0f2d1f268deb`; extracted `hisab-desktop.exe`: `24,165,888` bytes, SHA-256 `7a40e8b0e55865da7e885e597f4966579d14b6c1dac02c28404a69e5297c17c3`).
+  - Silently installed (`/S`) onto clean Windows 11 ARM VM (`HisabRecoveryQA` & `manth`), initialized fresh Schema v9 database (`schema_migrations = 9`), and verified end-to-end via WebView2 DevTools CDP + local loopback R2 server:
+    - Default UI verified: `Include Attachments in Cloud Backups` checked (`true`), `Once daily` schedule, `2 backups` retention per provider, `Storage Usage` card active.
+    - Deduplicated attachment check: two payments referencing identical `128x128` PNG bytes (`932` bytes compressed `.webp`, `3,886` bytes thumbnail) mapped to the same physical `attachmentId` (`attIdDedup: true`), measuring `databaseBytes = 1,269,464`, `attachmentsBytes = 932`, `thumbnailsBytes = 3,886`, `totalWithAttachmentsBytes = 1,274,282`, `totalWithoutAttachmentsBytes = 1,269,464`.
+    - Toggle **ON** loopback R2 backup: `21,908` bytes (`hisabAttachmentsIncluded = true`).
+    - Toggle switched **OFF** (warning verified), app restarted cleanly (`toggleAfterRestart = false`), subsequent loopback R2 backup (`hisab_backup_..._cloud_db.hisab.enc`): **`21,429` bytes** (`x-amz-meta-hisab-attachments-included = false`), combined R2 storage `43,337` bytes across `2` backups.
+    - Restored DB-only backup via `cmd_restore_from_cloud`, removed local `attachments\objects` & `thumbs`, relaunched app: customer net balance preserved at **`₹120.00`** (`150 - 20 - 10`), and opening receipt safely rendered **`Attachment file not available on this device`** without error.
+  - All temporary VM smoke data, loopback R2 mock state, and test Credential Manager entries were cleaned after verification.
+

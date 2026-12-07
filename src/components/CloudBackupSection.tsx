@@ -6,8 +6,10 @@ import {
   Cloud,
   CloudDownload,
   CloudUpload,
+  HardDrive,
   KeyRound,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Unplug,
 } from "lucide-react";
@@ -88,10 +90,16 @@ export function CloudBackupSection() {
 
   const [recoveryPassword, setRecoveryPassword] = useState("");
   const [recoveryModalOpen, setRecoveryModalOpen] = useState(false);
+  const [refreshingStorage, setRefreshingStorage] = useState(false);
 
   const { data: overview } = useQuery({
     queryKey: ["cloud-overview"],
     queryFn: () => ipc.getCloudOverview(),
+  });
+
+  const { data: storageUsage, isFetching: storageFetching } = useQuery({
+    queryKey: ["cloud-storage-usage"],
+    queryFn: () => ipc.getCloudStorageUsage(false),
   });
 
   useEffect(() => {
@@ -109,7 +117,23 @@ export function CloudBackupSection() {
 
   const invalidateCloud = () => {
     void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
+    void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
     void qc.invalidateQueries({ queryKey: ["backups-list"] });
+  };
+
+  const handleRefreshStorage = async () => {
+    if (refreshingStorage) return;
+    setRefreshingStorage(true);
+    try {
+      const fresh = await ipc.getCloudStorageUsage(true);
+      qc.setQueryData(["cloud-storage-usage"], fresh);
+      void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
+      toast.success("Storage usage refreshed");
+    } catch (e) {
+      toast.error(parseIpcError(e));
+    } finally {
+      setRefreshingStorage(false);
+    }
   };
 
   const connectGoogleMut = useMutation({
@@ -176,10 +200,18 @@ export function CloudBackupSection() {
   });
 
   const updateScheduleMut = useMutation({
-    mutationFn: (vars: { autoCloudEnabled?: boolean; intervalHours?: number }) =>
+    mutationFn: (vars: { autoCloudEnabled?: boolean; includeAttachments?: boolean }) =>
       ipc.updateCloudSettings(vars),
-    onSuccess: () => {
-      toast.success("Cloud backup schedule updated");
+    onSuccess: (_data, vars) => {
+      if (typeof vars.includeAttachments === "boolean") {
+        toast.success(
+          vars.includeAttachments
+            ? "Cloud backups will include attachments from the next backup"
+            : "Cloud backups switched to database-only from the next backup",
+        );
+      } else {
+        toast.success("Backup settings updated");
+      }
       invalidateCloud();
     },
     onError: (e) => toast.error(parseIpcError(e)),
@@ -322,7 +354,18 @@ export function CloudBackupSection() {
                   className="px-2.5 py-1.5 rounded-xl bg-surface border border-border flex items-center justify-between gap-2"
                 >
                   <div className="truncate">
-                    <div className="font-medium text-foreground truncate">{b.backupId}</div>
+                    <div className="font-medium text-foreground truncate flex items-center gap-1.5">
+                      <span>{b.backupId}</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                          b.attachmentsIncluded === false
+                            ? "bg-amber-500/15 text-amber-300"
+                            : "bg-sky-500/15 text-sky-300"
+                        }`}
+                      >
+                        {b.attachmentsIncluded === false ? "DB only" : "With attachments"}
+                      </span>
+                    </div>
                     <div className="text-[11px] text-muted">
                       {formatCloudTs(b.createdAt)} • {formatStorageSize(b.ciphertextSizeBytes)}
                     </div>
@@ -463,7 +506,18 @@ export function CloudBackupSection() {
                   className="px-2.5 py-1.5 rounded-xl bg-surface border border-border flex items-center justify-between gap-2"
                 >
                   <div className="truncate">
-                    <div className="font-medium text-foreground truncate">{b.backupId}</div>
+                    <div className="font-medium text-foreground truncate flex items-center gap-1.5">
+                      <span>{b.backupId}</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                          b.attachmentsIncluded === false
+                            ? "bg-amber-500/15 text-amber-300"
+                            : "bg-sky-500/15 text-sky-300"
+                        }`}
+                      >
+                        {b.attachmentsIncluded === false ? "DB only" : "With attachments"}
+                      </span>
+                    </div>
                     <div className="text-[11px] text-muted">
                       {formatCloudTs(b.createdAt)} • {formatStorageSize(b.ciphertextSizeBytes)}
                     </div>
@@ -566,46 +620,85 @@ export function CloudBackupSection() {
         </div>
       </div>
 
-      {/* Automation & Portable Encryption Key Setup */}
+      {/* Backup Settings & Portable Encryption Key Setup */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-        <div className="p-3.5 rounded-xl bg-background border border-border space-y-2 text-xs">
+        <div className="p-4 rounded-xl bg-background border border-border space-y-3 text-xs">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold text-foreground">
-              Automatic backup &amp; deletion
-            </span>
+            <h3 className="font-semibold text-sm text-foreground">Backup Settings</h3>
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={overview?.autoCloudEnabled ?? true}
+                disabled={updateScheduleMut.isPending}
                 onChange={(e) =>
                   updateScheduleMut.mutate({ autoCloudEnabled: e.target.checked })
                 }
                 className="rounded border-input-border accent-brand"
               />
-              <span className="text-muted">Enabled</span>
+              <span className="text-muted">Auto backup enabled</span>
             </label>
           </div>
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-muted">Sync interval when data changes</span>
-            <select
-              aria-label="Cloud backup interval"
-              value={overview?.intervalHours ?? 6}
-              onChange={(e) =>
-                updateScheduleMut.mutate({ intervalHours: Number(e.target.value) })
-              }
-              className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-xs"
-            >
-              <option value={1}>Every 1 hour</option>
-              <option value={3}>Every 3 hours</option>
-              <option value={6}>Every 6 hours (Recommended)</option>
-              <option value={12}>Every 12 hours</option>
-              <option value={24}>Every 24 hours</option>
-            </select>
+
+          <div className="p-3 rounded-xl bg-surface border border-border space-y-2">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="font-semibold text-foreground">
+                  Include Attachments in Cloud Backups
+                </div>
+                <div className="text-[11px] text-muted">
+                  Include all saved images, documents and receipts.
+                </div>
+              </div>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer shrink-0 pt-0.5">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  aria-label="Include Attachments in Cloud Backups"
+                  checked={overview?.includeAttachments ?? true}
+                  disabled={updateScheduleMut.isPending}
+                  onChange={(e) =>
+                    updateScheduleMut.mutate({ includeAttachments: e.target.checked })
+                  }
+                  className="rounded border-input-border accent-brand w-4 h-4"
+                />
+                <span className="font-semibold text-foreground">
+                  {overview?.includeAttachments === false ? "OFF" : "ON"}
+                </span>
+              </label>
+            </div>
+            {overview?.includeAttachments === false && (
+              <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-300 flex items-start gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
+                <span>
+                  Warning: Attachment files and thumbnails will be excluded from new cloud backups
+                  (database &amp; attachment references are still backed up). Existing local
+                  attachments are never deleted and local backups still include all attachments.
+                  Re-enabling later includes all existing committed attachments in the next backup.
+                </span>
+              </div>
+            )}
           </div>
+
+          <div className="divide-y divide-border rounded-xl border border-border bg-surface/50">
+            <div className="px-3 py-2 flex items-center justify-between">
+              <span className="text-muted">Automatic backup</span>
+              <span className="font-semibold text-foreground">
+                {overview?.scheduleCadenceLabel || "Once daily"}
+              </span>
+            </div>
+            <div className="px-3 py-2 flex items-center justify-between">
+              <span className="text-muted">Google Drive retention</span>
+              <span className="font-semibold text-foreground">2 backups</span>
+            </div>
+            <div className="px-3 py-2 flex items-center justify-between">
+              <span className="text-muted">Cloudflare R2 retention</span>
+              <span className="font-semibold text-foreground">2 backups</span>
+            </div>
+          </div>
+
           <div className="text-[11px] text-muted">
-            Automatic deletion keeps only the latest <strong>2</strong> verified backups per cloud
-            provider. Scheduled backups run while Hisab is open and cannot run while this computer
-            is powered off.
+            Runs once daily only when business data or backup settings change. Missed daily backups
+            run automatically when Hisab next opens; failed uploads retry independently per provider.
           </div>
         </div>
 
@@ -614,7 +707,7 @@ export function CloudBackupSection() {
             e.preventDefault();
             setRecoveryPwMut.mutate();
           }}
-          className="p-3.5 rounded-xl bg-background border border-border space-y-2 text-xs"
+          className="p-4 rounded-xl bg-background border border-border space-y-2 text-xs"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="font-semibold text-foreground inline-flex items-center gap-1.5">
@@ -658,6 +751,107 @@ export function CloudBackupSection() {
             recover your business on another computer even if this laptop is lost.
           </div>
         </form>
+      </div>
+
+      {/* Live Storage Usage */}
+      <div className="p-4 rounded-2xl bg-background border border-border space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <HardDrive className="w-4 h-4 text-brand" />
+            <h3 className="font-semibold text-sm text-foreground">Storage Usage</h3>
+          </div>
+          <button
+            type="button"
+            disabled={refreshingStorage || storageFetching}
+            onClick={() => void handleRefreshStorage()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-surface hover:bg-surface-hover text-xs font-medium disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${refreshingStorage || storageFetching ? "animate-spin" : ""}`}
+            />
+            {refreshingStorage ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="divide-y divide-border rounded-xl border border-border bg-surface/50">
+            <div className="px-3 py-2 flex items-center justify-between">
+              <span className="text-muted">Database</span>
+              <span className="font-medium text-foreground">
+                {formatStorageSize(storageUsage?.databaseBytes ?? 0)}
+              </span>
+            </div>
+            <div className="px-3 py-2 flex items-center justify-between">
+              <span className="text-muted">Attachments</span>
+              <span className="font-medium text-foreground">
+                {formatStorageSize(storageUsage?.attachmentsBytes ?? 0)}
+              </span>
+            </div>
+            <div className="px-3 py-2 flex items-center justify-between">
+              <span className="text-muted">Thumbnails</span>
+              <span className="font-medium text-foreground">
+                {formatStorageSize(storageUsage?.thumbnailsBytes ?? 0)}
+              </span>
+            </div>
+            <div className="px-3 py-2 flex items-center justify-between">
+              <span className="text-foreground font-semibold">Total data with attachments</span>
+              <span className="font-bold text-foreground">
+                {formatStorageSize(storageUsage?.totalWithAttachmentsBytes ?? 0)}
+              </span>
+            </div>
+            <div className="px-3 py-2 flex items-center justify-between">
+              <span className="text-foreground font-semibold">Total data without attachments</span>
+              <span className="font-bold text-foreground">
+                {formatStorageSize(storageUsage?.totalWithoutAttachmentsBytes ?? 0)}
+              </span>
+            </div>
+          </div>
+
+          <div className="divide-y divide-border rounded-xl border border-border bg-surface/50">
+            <div className="px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-muted">Latest compressed backup</span>
+              <span className="font-semibold text-foreground inline-flex items-center gap-1.5">
+                {storageUsage?.latestCompressedBackupBytes != null
+                  ? formatStorageSize(storageUsage.latestCompressedBackupBytes)
+                  : "None yet"}
+                {storageUsage?.latestCompressedBackupBytes != null &&
+                  storageUsage?.latestBackupAttachmentsIncluded != null && (
+                    <span className="px-1.5 py-0.5 rounded bg-surface border border-border text-[10px] text-muted">
+                      {storageUsage.latestBackupAttachmentsIncluded ? "Full" : "DB only"}
+                    </span>
+                  )}
+              </span>
+            </div>
+            <div className="px-3 py-2 flex items-center justify-between">
+              <span className="text-muted">Google Drive usage</span>
+              <span className="font-semibold text-foreground">
+                {storageUsage?.googleDriveConnected
+                  ? `${formatStorageSize(storageUsage.googleDriveUsageBytes)} (${storageUsage.googleDriveBackupCount} backups)`
+                  : "Not connected"}
+              </span>
+            </div>
+            <div className="px-3 py-2 flex items-center justify-between">
+              <span className="text-muted">Cloudflare R2 usage</span>
+              <span className="font-semibold text-foreground">
+                {storageUsage?.cloudflareR2Connected
+                  ? `${formatStorageSize(storageUsage.cloudflareR2UsageBytes)} (${storageUsage.cloudflareR2BackupCount} backups)`
+                  : "Not connected"}
+              </span>
+            </div>
+            <div className="px-3 py-2 flex items-center justify-between">
+              <span className="text-muted">Last successful backup</span>
+              <span className="font-medium text-foreground">
+                {formatCloudTs(storageUsage?.lastSuccessfulBackupAt)}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="text-[11px] text-muted">
+          Local totals measure actual active files on disk before backup archive compression,
+          counting deduplicated attachment blobs once. Cloud figures reflect verified encrypted{" "}
+          <code>.hisab.enc</code> archive sizes stored on each provider.
+        </div>
       </div>
 
       <CloudRecoveryModal

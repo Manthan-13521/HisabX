@@ -1391,3 +1391,681 @@ fn recovered_device_missing_recovery_secret_reports_unconfigured_until_resaved()
     assert!(sync_res.google_result.as_ref().unwrap().success);
     assert!(sync_res.r2_result.as_ref().unwrap().success);
 }
+
+#[test]
+fn cloud_attachment_toggle_two_year_accumulation_and_dual_recovery_modes() {
+    use hisab_desktop_lib::{
+        backup,
+        cloud::{
+            r2,
+            UpdateCloudSettingsInput,
+        },
+    };
+
+    let mock = MockCloudServer::start(MockCloudServerState::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace_path = workspace.path().to_path_buf();
+    let (state, secrets) = setup_connected_state(&workspace_path, &mock.base_url, "ToggleSecret#2026");
+
+    // 1. Default setting must be ON and cadence Once daily (24h).
+    let initial_ov = sync::get_cloud_overview(&state).unwrap();
+    assert!(initial_ov.include_attachments);
+    assert_eq!(initial_ov.interval_hours, 24);
+    assert_eq!(initial_ov.schedule_cadence_label, "Once daily");
+
+    let png_y0 = receipt_fixture::receipt_png(false, false);
+    let pdf_y0 = b"%PDF-1.4\n%Synthetic-Y0-Invoice\n".to_vec();
+    let (cust_id, att_png_y0, rel_png_y0, att_pdf_y0, rel_pdf_y0) = state
+        .with_conn(|conn| {
+            let cust = customers::create_customer(
+                conn,
+                CreateCustomerInput {
+                    name: "Toggle QA Customer".into(),
+                    phone: Some("9876543210".into()),
+                    business_name: None,
+                    gst_number: None,
+                    address: None,
+                    notes: None,
+                    opening_balance_paise: Some(15_000),
+                    opening_date: Some("2026-01-01".into()),
+                },
+            )?;
+            let a1 = storage::store_attachment_bytes(conn, &state.paths, "y0_bill.png", &png_y0)?;
+            let r1: String = conn.query_row("SELECT relative_path FROM attachments WHERE id = ?1", [&a1.id], |r| r.get(0))?;
+            let a2 = storage::store_attachment_bytes(conn, &state.paths, "y0_doc.pdf", &pdf_y0)?;
+            let r2: String = conn.query_row("SELECT relative_path FROM attachments WHERE id = ?1", [&a2.id], |r| r.get(0))?;
+
+            engine::post_sale(
+                conn,
+                PostSaleInput {
+                    customer_id: cust.id.clone(),
+                    sale_type: "sent".into(),
+                    items: vec![SaleItemInput {
+                        product_id: None,
+                        name: "Starter Fan".into(),
+                        unit: "pcs".into(),
+                        qty_milli: 2000,
+                        price_paise: 120_000,
+                        discount_paise: 0,
+                        tax_bps: 0,
+                        hsn_code: "8414".into(),
+                        direct_cost_paise: Some(90_000),
+                    }],
+                    transportation_cost_paise: 0,
+                    bill_discount_paise: 0,
+                    cgst_paise: 0,
+                    sgst_paise: 0,
+                    igst_paise: 0,
+                    paid_amount_paise: 40_000,
+                    payment_method: Some("cash".into()),
+                    reference_no: "Y0-S1".into(),
+                    date: Some("2026-04-10".into()),
+                    receipt_attachment_id: Some(a1.id.clone()),
+                    idempotency_key: "y0-sale-1".into(),
+                    notes: "".into(),
+                },
+            )?;
+            ledger::create_payment(
+                conn,
+                CreatePaymentInput {
+                    customer_id: cust.id.clone(),
+                    date: Some("2026-04-11".into()),
+                    payment_type: "received".into(),
+                    amount_paise: 50_000,
+                    payment_method: "upi".into(),
+                    reference_no: "Y0-P1".into(),
+                    notes: None,
+                    receipt_attachment_id: Some(a2.id.clone()),
+                    idempotency_key: "y0-pay-1".into(),
+                    allow_duplicate: false,
+                },
+            )?;
+            Ok((cust.id, a1, r1, a2, r2))
+        })
+        .unwrap();
+
+    // Test 1: Toggle ON -> both Google Drive and Cloudflare R2 include all committed attachments.
+    let res_on_1 = sync::run_cloud_sync(&state, true, None, "manual").unwrap();
+    assert!(res_on_1.google_result.unwrap().success);
+    assert!(res_on_1.r2_result.unwrap().success);
+    let bkp_on_1_id = res_on_1.backup_id.unwrap();
+
+    let business_id = state
+        .with_conn(|conn| hisab_desktop_lib::db::get_db_instance_id(conn))
+        .unwrap();
+    let gd_list_1 = google_drive::list_managed_backups(
+        secrets.as_ref(),
+        "test-client-id",
+        &mock.base_url,
+        None,
+        Some(&business_id),
+    )
+    .unwrap();
+    assert_eq!(gd_list_1[0].backup_id, bkp_on_1_id);
+    assert!(gd_list_1[0].attachments_included);
+
+    let r2_cfg = r2::R2Config {
+        account_id: "r2acc".into(),
+        bucket_name: "hisab-bucket".into(),
+        access_key_id: "r2ak".into(),
+        secret_access_key: "r2sk".into(),
+        endpoint_override: mock.base_url.clone(),
+    };
+    let r2_list_1 = r2::list_managed_backups(&r2_cfg, Some(&business_id)).unwrap();
+    assert_eq!(r2_list_1[0].backup_id, bkp_on_1_id);
+    assert!(r2_list_1[0].attachments_included);
+
+    let unpack_1 = tempfile::tempdir().unwrap();
+    let dl_1 = unpack_1.path().join("on1.hisab.enc");
+    r2::download_verified_backup(&r2_cfg, &r2_list_1[0], &dl_1).unwrap();
+    let hdr_1 = decrypt_backup_file_to_folder(&dl_1, "ToggleSecret#2026", &unpack_1.path().join("ext")).unwrap();
+    assert!(hdr_1.attachments_included);
+    assert!(unpack_1.path().join("ext/attachments").join(&rel_png_y0).is_file());
+    assert!(unpack_1.path().join("ext/attachments").join(&rel_pdf_y0).is_file());
+
+    // Test 2 & 6: Toggle OFF -> persists across restart -> excludes attachments on cloud, preserves local files & full local backups.
+    let ov_off = sync::update_cloud_settings(
+        &state,
+        UpdateCloudSettingsInput {
+            auto_cloud_enabled: None,
+            include_attachments: Some(false),
+            interval_hours: None,
+            google_client_id: None,
+            google_client_secret: None,
+            google_endpoint_override: None,
+        },
+    )
+    .unwrap();
+    assert!(!ov_off.include_attachments);
+    assert!(ov_off.data_changed_since_last_cloud);
+
+    // Simulate application restart and confirm toggle persistence.
+    drop(state);
+    let state = Arc::new(AppState::initialize_with_secrets(workspace_path.clone(), secrets.clone()).unwrap());
+    let ov_after_restart = sync::get_cloud_overview(&state).unwrap();
+    assert!(!ov_after_restart.include_attachments);
+
+    let res_off_1 = sync::run_cloud_sync(&state, true, None, "manual").unwrap();
+    assert!(res_off_1.google_result.unwrap().success);
+    assert!(res_off_1.r2_result.unwrap().success);
+    let bkp_off_1_id = res_off_1.backup_id.unwrap();
+
+    // Local backups stay full (attachments_included = true) and local files stay untouched on disk.
+    let local_bkps = backup::list_backups(&state.paths, None).unwrap();
+    assert!(local_bkps.iter().all(|b| b.backup_id != bkp_off_1_id));
+    assert!(state.paths.attachments_dir.join(&rel_png_y0).is_file());
+    assert!(state.paths.attachments_dir.join(&rel_pdf_y0).is_file());
+
+    let r2_list_off = r2::list_managed_backups(&r2_cfg, Some(&business_id)).unwrap();
+    let off_entry_r2 = r2_list_off.iter().find(|b| b.backup_id == bkp_off_1_id).unwrap().clone();
+    assert!(!off_entry_r2.attachments_included);
+    let gd_list_off = google_drive::list_managed_backups(
+        secrets.as_ref(),
+        "test-client-id",
+        &mock.base_url,
+        None,
+        Some(&business_id),
+    )
+    .unwrap();
+    let off_entry_gd = gd_list_off.iter().find(|b| b.backup_id == bkp_off_1_id).unwrap().clone();
+    assert!(!off_entry_gd.attachments_included);
+
+    let unpack_off = tempfile::tempdir().unwrap();
+    let dl_off = unpack_off.path().join("off1.hisab.enc");
+    google_drive::download_verified_backup(
+        secrets.as_ref(),
+        "test-client-id",
+        &mock.base_url,
+        &off_entry_gd,
+        &dl_off,
+    )
+    .unwrap();
+    let hdr_off = decrypt_backup_file_to_folder(&dl_off, "ToggleSecret#2026", &unpack_off.path().join("ext")).unwrap();
+    assert!(!hdr_off.attachments_included);
+    assert!(!unpack_off.path().join("ext/attachments").exists());
+
+    // Test 3: Two years of attachment accumulation while OFF -> re-enable ON -> ALL existing committed attachments included!
+    let png_y1 = receipt_fixture::receipt_png(false, true);
+    let pdf_y2 = b"%PDF-1.4\n%Synthetic-Y2-Freight-Doc\n".to_vec();
+    let (att_y1, rel_y1, att_y2, rel_y2) = state
+        .with_conn(|conn| {
+            let a_y1 = storage::store_attachment_bytes(conn, &state.paths, "y1_receipt.png", &png_y1)?;
+            let r_y1: String = conn.query_row("SELECT relative_path FROM attachments WHERE id = ?1", [&a_y1.id], |r| r.get(0))?;
+            ledger::create_payment(
+                conn,
+                CreatePaymentInput {
+                    customer_id: cust_id.clone(),
+                    date: Some("2027-06-15".into()),
+                    payment_type: "received".into(),
+                    amount_paise: 25_000,
+                    payment_method: "bank".into(),
+                    reference_no: "Y1-P2".into(),
+                    notes: None,
+                    receipt_attachment_id: Some(a_y1.id.clone()),
+                    idempotency_key: "y1-pay-2".into(),
+                    allow_duplicate: false,
+                },
+            )?;
+            let a_y2 = storage::store_attachment_bytes(conn, &state.paths, "y2_freight.pdf", &pdf_y2)?;
+            let r_y2: String = conn.query_row("SELECT relative_path FROM attachments WHERE id = ?1", [&a_y2.id], |r| r.get(0))?;
+            expenses::create_expense(
+                conn,
+                CreateExpenseInput {
+                    expense_date: Some("2028-09-20".into()),
+                    category: "Travel & Transport".into(),
+                    description: "Year 2 Freight".into(),
+                    amount_paise: 12_500,
+                    payment_method: "cash".into(),
+                    is_paid: true,
+                    vendor_name: Some("Courier".into()),
+                    notes: None,
+                    receipt_attachment_id: Some(a_y2.id.clone()),
+                    idempotency_key: Some("y2-exp-1".into()),
+                },
+            )?;
+            Ok((a_y1, r_y1, a_y2, r_y2))
+        })
+        .unwrap();
+
+    // Intermediate backup while OFF still excludes all attachments.
+    let res_off_y2 = sync::run_cloud_sync(&state, true, None, "manual").unwrap();
+    let bkp_off_y2_id = res_off_y2.backup_id.unwrap();
+    let r2_y2_off = r2::list_managed_backups(&r2_cfg, Some(&business_id)).unwrap();
+    let entry_off_y2 = r2_y2_off.iter().find(|b| b.backup_id == bkp_off_y2_id).unwrap().clone();
+    assert!(!entry_off_y2.attachments_included);
+
+    // Re-enable toggle ON and verify ALL 4 attachments (Y0 PNG, Y0 PDF, Y1 PNG, Y2 PDF) are packaged!
+    sync::update_cloud_settings(
+        &state,
+        UpdateCloudSettingsInput {
+            auto_cloud_enabled: None,
+            include_attachments: Some(true),
+            interval_hours: None,
+            google_client_id: None,
+            google_client_secret: None,
+            google_endpoint_override: None,
+        },
+    )
+    .unwrap();
+    let res_on_y2 = sync::run_cloud_sync(&state, true, None, "manual").unwrap();
+    let bkp_on_y2_id = res_on_y2.backup_id.unwrap();
+    let gd_on_y2 = google_drive::list_managed_backups(
+        secrets.as_ref(),
+        "test-client-id",
+        &mock.base_url,
+        None,
+        Some(&business_id),
+    )
+    .unwrap();
+    let full_y2_entry = gd_on_y2.iter().find(|b| b.backup_id == bkp_on_y2_id).unwrap().clone();
+    assert!(full_y2_entry.attachments_included);
+    assert!(full_y2_entry.ciphertext_size_bytes > entry_off_y2.ciphertext_size_bytes);
+
+    let unpack_full_y2 = tempfile::tempdir().unwrap();
+    let dl_full_y2 = unpack_full_y2.path().join("full_y2.hisab.enc");
+    google_drive::download_verified_backup(
+        secrets.as_ref(),
+        "test-client-id",
+        &mock.base_url,
+        &full_y2_entry,
+        &dl_full_y2,
+    )
+    .unwrap();
+    let ext_full_dir = unpack_full_y2.path().join("ext");
+    decrypt_backup_file_to_folder(&dl_full_y2, "ToggleSecret#2026", &ext_full_dir).unwrap();
+    for (rel, name) in [
+        (&rel_png_y0, &att_png_y0.original_filename),
+        (&rel_pdf_y0, &att_pdf_y0.original_filename),
+        (&rel_y1, &att_y1.original_filename),
+        (&rel_y2, &att_y2.original_filename),
+    ] {
+        assert!(
+            ext_full_dir.join("attachments").join(rel).is_file(),
+            "Expected accumulated attachment {name} ({rel}) to be included after toggling ON",
+        );
+    }
+
+    // Test 4: Toggle OFF again -> subsequent cloud backup excludes all attachments again.
+    sync::update_cloud_settings(
+        &state,
+        UpdateCloudSettingsInput {
+            auto_cloud_enabled: None,
+            include_attachments: Some(false),
+            interval_hours: None,
+            google_client_id: None,
+            google_client_secret: None,
+            google_endpoint_override: None,
+        },
+    )
+    .unwrap();
+    let res_off_2 = sync::run_cloud_sync(&state, true, None, "manual").unwrap();
+    let bkp_off_2_id = res_off_2.backup_id.unwrap();
+    let r2_after_off_2 = r2::list_managed_backups(&r2_cfg, Some(&business_id)).unwrap();
+    let off_2_entry = r2_after_off_2.iter().find(|b| b.backup_id == bkp_off_2_id).unwrap().clone();
+    assert!(!off_2_entry.attachments_included);
+
+    // Expected accounting figures on source before restores:
+    let expected_dash = state
+        .with_conn(|conn| analytics::get_dashboard_stats(conn, &DateRangeFilter::default()))
+        .unwrap();
+
+    // Test 5A: Database-only restore onto a fresh empty workspace preserves accounting & attachment refs and marks missing files safely.
+    let db_only_dir = tempfile::tempdir().unwrap();
+    let db_only_secrets = Arc::new(MemorySecretStore::new());
+    db_only_secrets.set_secret(SECRET_R2_ACCESS_KEY_ID, "r2ak").unwrap();
+    db_only_secrets.set_secret(SECRET_R2_SECRET_ACCESS_KEY, "r2sk").unwrap();
+    let db_only_app = Arc::new(
+        AppState::initialize_with_secrets(db_only_dir.path().to_path_buf(), db_only_secrets).unwrap(),
+    );
+    sync::save_and_test_r2_config(
+        &db_only_app,
+        SaveR2ConfigInput {
+            account_id: "r2acc".into(),
+            bucket_name: "hisab-bucket".into(),
+            access_key_id: "r2ak".into(),
+            secret_access_key: "r2sk".into(),
+            endpoint_override: Some(mock.base_url.clone()),
+            enabled: Some(true),
+        },
+    )
+    .unwrap();
+    sync::restore_from_cloud_backup(
+        &db_only_app,
+        CloudProviderKind::CloudflareR2,
+        off_2_entry.clone(),
+        "ToggleSecret#2026",
+        "RESTORE",
+        None,
+    )
+    .unwrap();
+    db_only_app
+        .with_conn(|conn| {
+            let d = analytics::get_dashboard_stats(conn, &DateRangeFilter::default())?;
+            assert_eq!(d.total_receivables_paise, expected_dash.total_receivables_paise);
+            assert_eq!(d.business_expenses_paise, expected_dash.business_expenses_paise);
+            let att_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM attachments WHERE status='COMMITTED'", [], |r| r.get(0))?;
+            assert_eq!(att_cnt, 4);
+            let unavailable = storage::get_attachment_preview(conn, &db_only_app.paths, &att_y2.id, false)?;
+            assert!(!unavailable.info.file_exists);
+            assert!(unavailable.data_url.is_empty());
+            assert_eq!(unavailable.info.sha256, att_y2.sha256);
+            Ok(())
+        })
+        .unwrap();
+
+    // Test 5B: Database-only restore onto workspace that ALREADY has one matching verified local attachment preserves that file!
+    let dest_match = db_only_app.paths.attachments_dir.join(&rel_y1);
+    fs::create_dir_all(dest_match.parent().unwrap()).unwrap();
+    fs::copy(state.paths.attachments_dir.join(&rel_y1), &dest_match).unwrap();
+    sync::restore_from_cloud_backup(
+        &db_only_app,
+        CloudProviderKind::CloudflareR2,
+        off_2_entry,
+        "ToggleSecret#2026",
+        "RESTORE",
+        None,
+    )
+    .unwrap();
+    db_only_app
+        .with_conn(|conn| {
+            let present = storage::get_attachment_preview(conn, &db_only_app.paths, &att_y1.id, false)?;
+            assert!(present.info.file_exists);
+            assert!(present.data_url.starts_with("data:"));
+            assert_eq!(
+                storage::sha256_file(&storage::resolve_attachment_path(conn, &db_only_app.paths, &att_y1.id)?)?,
+                att_y1.sha256
+            );
+            let still_missing = storage::get_attachment_preview(conn, &db_only_app.paths, &att_y2.id, false)?;
+            assert!(!still_missing.info.file_exists);
+            Ok(())
+        })
+        .unwrap();
+
+    // Test 5C: Full (with attachments) restore onto a fresh empty workspace restores ALL 4 attachments and balances cleanly.
+    let full_dir = tempfile::tempdir().unwrap();
+    let full_secrets = Arc::new(MemorySecretStore::new());
+    google_drive::save_tokens(
+        full_secrets.as_ref(),
+        &GoogleOAuthTokens {
+            access_token: "mock_access_ok".into(),
+            refresh_token: Some("mock_refresh_ok".into()),
+            expires_at: (Utc::now() + Duration::hours(1)).to_rfc3339(),
+        },
+    )
+    .unwrap();
+    let full_app = Arc::new(
+        AppState::initialize_with_secrets(full_dir.path().to_path_buf(), full_secrets).unwrap(),
+    );
+    full_app
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE cloud_backup_settings SET google_client_id = 'test-client-id', google_endpoint_override = ?1 WHERE id = 1",
+                [&mock.base_url],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    sync::restore_from_cloud_backup(
+        &full_app,
+        CloudProviderKind::GoogleDrive,
+        full_y2_entry,
+        "ToggleSecret#2026",
+        "RESTORE",
+        None,
+    )
+    .unwrap();
+    full_app
+        .with_conn(|conn| {
+            let d = analytics::get_dashboard_stats(conn, &DateRangeFilter::default())?;
+            assert_eq!(d.total_receivables_paise, expected_dash.total_receivables_paise);
+            assert_eq!(d.business_expenses_paise, expected_dash.business_expenses_paise);
+            for att in [&att_png_y0, &att_pdf_y0, &att_y1, &att_y2] {
+                let preview = storage::get_attachment_preview(conn, &full_app.paths, &att.id, false)?;
+                assert!(preview.info.file_exists);
+                assert_eq!(
+                    storage::sha256_file(&storage::resolve_attachment_path(conn, &full_app.paths, &att.id)?)?,
+                    att.sha256
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn once_daily_schedule_missed_catchup_no_same_day_duplicate_and_provider_retry() {
+    use hisab_desktop_lib::cloud::UpdateCloudSettingsInput;
+
+    let mock = MockCloudServer::start(MockCloudServerState::default());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let (state, secrets) = setup_connected_state(&root, &mock.base_url, "DailySched#2026");
+
+    // 1. Initial scheduled run succeeds on both providers (Once daily).
+    let run1 = sync::run_cloud_sync(&state, false, None, "startup").unwrap();
+    assert!(!run1.skipped_unchanged);
+    assert!(run1.google_result.unwrap().success);
+    assert!(run1.r2_result.unwrap().success);
+
+    // 2. Adding a transaction LATER THE SAME DAY + restarting app must NOT run a duplicate automatic backup today.
+    let cust_id = state
+        .with_conn(|conn| {
+            let c = customers::create_customer(
+                conn,
+                CreateCustomerInput {
+                    name: "Daily Sched Customer".into(),
+                    phone: None,
+                    business_name: None,
+                    gst_number: None,
+                    address: None,
+                    notes: None,
+                    opening_balance_paise: Some(1_000),
+                    opening_date: None,
+                },
+            )?;
+            Ok(c.id)
+        })
+        .unwrap();
+    let same_day_skip = sync::run_cloud_sync(&state, false, None, "scheduler").unwrap();
+    assert!(same_day_skip.skipped_unchanged);
+
+    drop(state);
+    let state = Arc::new(AppState::initialize_with_secrets(root.clone(), secrets.clone()).unwrap());
+    let restart_same_day_skip = sync::run_cloud_sync(&state, false, None, "startup").unwrap();
+    assert!(restart_same_day_skip.skipped_unchanged);
+
+    // Manual Back Up Now on the same day still works immediately.
+    let manual_same_day = sync::run_cloud_sync(&state, true, None, "manual").unwrap();
+    assert!(!manual_same_day.skipped_unchanged);
+    assert!(manual_same_day.google_result.unwrap().success);
+    assert!(manual_same_day.r2_result.unwrap().success);
+
+    // 3. Simulate app closed across a day boundary (backdate last_success_at to yesterday) WITH NO changes -> still skips unchanged!
+    let yesterday = (Utc::now() - Duration::hours(25)).to_rfc3339();
+    state
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE cloud_provider_state SET last_success_at = ?1",
+                [&yesterday],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let unchanged_new_day = sync::run_cloud_sync(&state, false, None, "startup").unwrap();
+    assert!(unchanged_new_day.skipped_unchanged);
+
+    // 4. Missed backup with data or config change while closed -> runs immediately on next startup!
+    state
+        .with_conn(|conn| {
+            ledger::create_payment(
+                conn,
+                CreatePaymentInput {
+                    customer_id: cust_id.clone(),
+                    date: Some("2026-12-07".into()),
+                    payment_type: "received".into(),
+                    amount_paise: 500,
+                    payment_method: "cash".into(),
+                    reference_no: "DAY2".into(),
+                    notes: None,
+                    receipt_attachment_id: None,
+                    idempotency_key: "day2-pay-1".into(),
+                    allow_duplicate: false,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let missed_catchup = sync::run_cloud_sync(&state, false, None, "startup").unwrap();
+    assert!(!missed_catchup.skipped_unchanged);
+    assert!(missed_catchup.google_result.unwrap().success);
+    assert!(missed_catchup.r2_result.unwrap().success);
+
+    // 5. Independent failure retry when R2 fails while Drive succeeds (even same day!).
+    state
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE cloud_provider_state SET last_success_at = ?1",
+                [&yesterday],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    sync::update_cloud_settings(
+        &state,
+        UpdateCloudSettingsInput {
+            auto_cloud_enabled: None,
+            include_attachments: Some(false), // backup config change triggers next scheduled run
+            interval_hours: None,
+            google_client_id: None,
+            google_client_secret: None,
+            google_endpoint_override: None,
+        },
+    )
+    .unwrap();
+    mock.state.lock().unwrap().r2_fail_mode = Some("network_500".into());
+    let partial_fail = sync::run_cloud_sync(&state, false, None, "scheduler").unwrap();
+    assert!(!partial_fail.skipped_unchanged);
+    assert!(partial_fail.google_result.unwrap().success);
+    assert!(!partial_fail.r2_result.unwrap().success);
+
+    let ov_err = sync::get_cloud_overview(&state).unwrap();
+    assert_eq!(ov_err.google_drive.status, "IDLE");
+    assert_eq!(ov_err.cloudflare_r2.status, "ERROR");
+    assert!(ov_err.cloudflare_r2.pending_upload);
+
+    // Clear R2 fault -> retry runs ONLY R2 without duplicating Drive!
+    mock.state.lock().unwrap().r2_fail_mode = None;
+    let retry_r2_only = sync::run_cloud_sync(&state, false, None, "connectivity_recovery").unwrap();
+    assert!(!retry_r2_only.skipped_unchanged);
+    assert!(retry_r2_only.google_result.is_none());
+    assert!(retry_r2_only.r2_result.unwrap().success);
+
+    // Latest-2 retention enforced independently on both providers.
+    let ov_final = sync::get_cloud_overview(&state).unwrap();
+    assert_eq!(ov_final.google_drive.active_backup_count, 2);
+    assert_eq!(ov_final.cloudflare_r2.active_backup_count, 2);
+}
+
+#[test]
+fn live_storage_usage_avoids_dedup_double_counting_and_refreshes_remote() {
+    let mock = MockCloudServer::start(MockCloudServerState::default());
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) = setup_connected_state(dir.path(), &mock.base_url, "StorageStats#2026");
+
+    let dup_png = receipt_fixture::receipt_png(false, false);
+    let uniq_png = receipt_fixture::receipt_png(false, true);
+    let (a1_id, a2_id, u_id) = state
+        .with_conn(|conn| {
+            let cust = customers::create_customer(
+                conn,
+                CreateCustomerInput {
+                    name: "Storage Dedup Party".into(),
+                    phone: None,
+                    business_name: None,
+                    gst_number: None,
+                    address: None,
+                    notes: None,
+                    opening_balance_paise: Some(0),
+                    opening_date: None,
+                },
+            )?;
+            let a1 = storage::store_attachment_bytes(conn, &state.paths, "dup1.png", &dup_png)?;
+            let a2 = storage::store_attachment_bytes(conn, &state.paths, "dup2.png", &dup_png)?;
+            let u = storage::store_attachment_bytes(conn, &state.paths, "uniq.png", &uniq_png)?;
+
+            for (idx, att_id) in [&a1.id, &a2.id, &u.id].iter().enumerate() {
+                ledger::create_payment(
+                    conn,
+                    CreatePaymentInput {
+                        customer_id: cust.id.clone(),
+                        date: Some("2026-12-07".into()),
+                        payment_type: "received".into(),
+                        amount_paise: 100,
+                        payment_method: "cash".into(),
+                        reference_no: format!("REF-{idx}"),
+                        notes: None,
+                        receipt_attachment_id: Some((*att_id).clone()),
+                        idempotency_key: format!("storage-dedup-idem-{idx}"),
+                        allow_duplicate: true,
+                    },
+                )?;
+            }
+            Ok((a1.id, a2.id, u.id))
+        })
+        .unwrap();
+    assert_eq!(a1_id, a2_id);
+    assert_ne!(a1_id, u_id);
+
+    let sync_res = sync::run_cloud_sync(&state, true, None, "manual").unwrap();
+    assert!(sync_res.google_result.unwrap().success);
+    assert!(sync_res.r2_result.unwrap().success);
+
+    let usage = sync::get_cloud_storage_usage(&state, true).unwrap();
+    assert!(usage.refreshed_from_remote);
+
+    let (tx_att_ref_sum, physical_obj_bytes, physical_thumb_bytes) = state
+        .with_conn(|conn| {
+            let ref_sum: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(a.size_bytes), 0)
+                 FROM transactions t JOIN attachments a ON t.receipt_attachment_id = a.id",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((
+                ref_sum as u64,
+                hisab_desktop_lib::services::housekeeping::dir_size_bytes(&state.paths.objects_dir),
+                hisab_desktop_lib::services::housekeeping::dir_size_bytes(&state.paths.thumbs_dir),
+            ))
+        })
+        .unwrap();
+    assert!(
+        tx_att_ref_sum > physical_obj_bytes,
+        "Expected referenced transaction attachment sum ({tx_att_ref_sum}) > deduplicated physical objects_dir bytes ({physical_obj_bytes})"
+    );
+    assert_eq!(usage.attachments_bytes, physical_obj_bytes);
+    assert_eq!(usage.thumbnails_bytes, physical_thumb_bytes);
+    assert_eq!(
+        usage.total_with_attachments_bytes,
+        usage.database_bytes + physical_obj_bytes + physical_thumb_bytes
+    );
+    assert_eq!(usage.total_without_attachments_bytes, usage.database_bytes);
+
+    let guard = mock.state.lock().unwrap();
+    let expected_drive: u64 = guard
+        .drive_files
+        .values()
+        .filter(|f| f.name.ends_with(".hisab.enc"))
+        .map(|f| f.bytes.len() as u64)
+        .sum();
+    let expected_r2: u64 = guard
+        .r2_objects
+        .values()
+        .filter(|o| o.key.ends_with(".hisab.enc"))
+        .map(|o| o.bytes.len() as u64)
+        .sum();
+    assert_eq!(usage.google_drive_usage_bytes, expected_drive);
+    assert_eq!(usage.cloudflare_r2_usage_bytes, expected_r2);
+    assert_eq!(usage.latest_compressed_backup_bytes, Some(expected_r2));
+    assert_eq!(usage.latest_backup_attachments_included, Some(true));
+    assert!(usage.last_successful_backup_at.is_some());
+}

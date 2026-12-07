@@ -155,7 +155,15 @@ fn schema_seven_backup_restores_without_rewriting_legacy_attachment() {
     let (path, id) = state.with_conn(|conn| {
         let att = storage::store_attachment_from_base64(conn, &state.paths, "legacy.png", &STANDARD.encode(&original), true)?;
         conn.execute("UPDATE attachments SET status='COMMITTED' WHERE id=?1", [&att.id])?;
-        conn.execute_batch("DROP TABLE attachment_upload_fingerprints; DELETE FROM schema_migrations WHERE version=8;")?;
+        conn.execute_batch(
+            "DROP TABLE attachment_upload_fingerprints;
+             ALTER TABLE cloud_backup_settings DROP COLUMN include_attachments;
+             ALTER TABLE cloud_backup_settings DROP COLUMN latest_cloud_archive_size_bytes;
+             ALTER TABLE cloud_backup_settings DROP COLUMN latest_cloud_archive_attachments_included;
+             ALTER TABLE cloud_backup_settings DROP COLUMN last_cloud_backup_at;
+             ALTER TABLE cloud_backup_records DROP COLUMN attachments_included;
+             DELETE FROM schema_migrations WHERE version >= 8;"
+        )?;
         let backup = backup::create_backup(conn, &state.paths, None, "v7")?;
         Ok((backup.path, att.id))
     }).unwrap();

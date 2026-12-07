@@ -42,6 +42,10 @@ pub struct BackupAttachmentEntry {
     pub size_bytes: i64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupManifest {
@@ -56,6 +60,8 @@ pub struct BackupManifest {
     #[serde(default)]
     pub cleanup_generation: i64,
     pub attachments: Vec<BackupAttachmentEntry>,
+    #[serde(default = "default_true")]
+    pub attachments_included: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +124,16 @@ pub fn create_backup(
     dest_dir_override: Option<&Path>,
     label: &str,
 ) -> AppResult<BackupEntry> {
+    create_backup_with_options(conn, paths, dest_dir_override, label, true)
+}
+
+pub fn create_backup_with_options(
+    conn: &Connection,
+    paths: &DbPaths,
+    dest_dir_override: Option<&Path>,
+    label: &str,
+    include_attachments: bool,
+) -> AppResult<BackupEntry> {
     let base_dir = dest_dir_override.unwrap_or(&paths.backups_dir);
     crate::db::ensure_real_dir(base_dir)?;
 
@@ -160,31 +176,33 @@ pub fn create_backup(
         let db_size_bytes = fs::metadata(&db_dst_path)?.len();
         let db_sha256 = sha256_file(&db_dst_path)?;
 
-        let mut copied_paths = std::collections::HashSet::new();
-        for att in &attachments {
-            let safe_rel = validate_safe_rel_path(&att.relative_path)?;
-            let src_file = receipt_path(&paths.attachments_dir, &att.relative_path, false)?;
-            let src_meta = fs::symlink_metadata(&src_file).map_err(|e| {
-                AppError::Storage(format!("Cannot back up attachment {}: {e}", att.id))
-            })?;
-            if src_meta.file_type().is_symlink() || !src_meta.is_file() {
-                return Err(AppError::Storage(format!(
-                    "Refusing to back up symlink or non-regular attachment: {}",
-                    att.relative_path
-                )));
-            }
-            let dst_file = temp_dir.join("attachments").join(safe_rel);
-            if copied_paths.insert(&att.relative_path) {
-                if let Some(parent) = dst_file.parent() {
-                    crate::db::ensure_real_dir(parent)?;
+        if include_attachments {
+            let mut copied_paths = std::collections::HashSet::new();
+            for att in &attachments {
+                let safe_rel = validate_safe_rel_path(&att.relative_path)?;
+                let src_file = receipt_path(&paths.attachments_dir, &att.relative_path, false)?;
+                let src_meta = fs::symlink_metadata(&src_file).map_err(|e| {
+                    AppError::Storage(format!("Cannot back up attachment {}: {e}", att.id))
+                })?;
+                if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+                    return Err(AppError::Storage(format!(
+                        "Refusing to back up symlink or non-regular attachment: {}",
+                        att.relative_path
+                    )));
                 }
-                fs::copy(&src_file, &dst_file)?;
-            }
-            if sha256_file(&dst_file)? != att.sha256 {
-                return Err(AppError::Storage(format!(
-                    "Attachment checksum mismatch during backup copy: {}",
-                    att.relative_path
-                )));
+                let dst_file = temp_dir.join("attachments").join(safe_rel);
+                if copied_paths.insert(&att.relative_path) {
+                    if let Some(parent) = dst_file.parent() {
+                        crate::db::ensure_real_dir(parent)?;
+                    }
+                    fs::copy(&src_file, &dst_file)?;
+                }
+                if sha256_file(&dst_file)? != att.sha256 {
+                    return Err(AppError::Storage(format!(
+                        "Attachment checksum mismatch during backup copy: {}",
+                        att.relative_path
+                    )));
+                }
             }
         }
 
@@ -198,6 +216,7 @@ pub fn create_backup(
             db_size_bytes,
             cleanup_generation,
             attachments,
+            attachments_included: include_attachments,
         };
         let manifest_path = temp_dir.join("manifest.json");
         fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).map_err(|e| AppError::Internal(e.to_string()))?)?;
@@ -436,6 +455,7 @@ pub fn stage_pre_restore_backup(
         db_size_bytes,
         cleanup_generation: 0,
         attachments,
+        attachments_included: true,
     };
     fs::write(
         verified_dir.join("manifest.json"),
@@ -1079,15 +1099,17 @@ fn restore_verified_backup(
         manifest.db_size_bytes = regular_file(&db)?.len();
         manifest.db_sha256 = sha256_file(&db)?;
         verify_snapshot(&db, &manifest)?;
-        let attachments = preparing.join("attachments");
-        fs::create_dir(&attachments)?;
-        for att in &manifest.attachments {
-            let src = receipt_path(&folder.join("attachments"), &att.relative_path, false)?;
-            let dest = receipt_path(&attachments, &att.relative_path, true)?;
-            if !dest.try_exists()? {
-                copy_flushed(&src, &dest)?;
+        if manifest.attachments_included {
+            let attachments = preparing.join("attachments");
+            fs::create_dir(&attachments)?;
+            for att in &manifest.attachments {
+                let src = receipt_path(&folder.join("attachments"), &att.relative_path, false)?;
+                let dest = receipt_path(&attachments, &att.relative_path, true)?;
+                if !dest.try_exists()? {
+                    copy_flushed(&src, &dest)?;
+                }
+                check_receipt(&dest, att)?;
             }
-            check_receipt(&dest, att)?;
         }
         let file = File::create_new(preparing.join("manifest.json"))?;
         serde_json::to_writer(&file, &manifest).map_err(|err| AppError::Storage(err.to_string()))?;
@@ -1120,9 +1142,11 @@ pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
         let manifest = read_manifest(&pending)?;
         let db = pending.join("hisab.db");
         verify_snapshot(&db, &manifest)?;
-        let attachments = pending.join("attachments");
-        for att in &manifest.attachments {
-            check_receipt(&receipt_path(&attachments, &att.relative_path, false)?, att)?;
+        if manifest.attachments_included {
+            let attachments = pending.join("attachments");
+            for att in &manifest.attachments {
+                check_receipt(&receipt_path(&attachments, &att.relative_path, false)?, att)?;
+            }
         }
         restore_transition("after-recovery-validation");
 
@@ -1135,19 +1159,22 @@ pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
         let new_db = install.join("hisab.db");
         copy_flushed(&db, &new_db)?;
         restore_transition("after-staging-database");
-        for (index, att) in manifest.attachments.iter().enumerate() {
-            let destination = receipt_path(&paths.attachments_dir, &att.relative_path, true)?;
-            if destination.try_exists()? && check_receipt(&destination, att).is_ok() {
-                continue;
+        if manifest.attachments_included {
+            let attachments = pending.join("attachments");
+            for (index, att) in manifest.attachments.iter().enumerate() {
+                let destination = receipt_path(&paths.attachments_dir, &att.relative_path, true)?;
+                if destination.try_exists()? && check_receipt(&destination, att).is_ok() {
+                    continue;
+                }
+                if destination.try_exists()? {
+                    regular_file(&destination)?;
+                }
+                let scratch = install.join(format!("receipt-{index}"));
+                copy_flushed(&receipt_path(&attachments, &att.relative_path, false)?, &scratch)?;
+                restore_transition("before-receipt-replacement");
+                flushed_rename(&scratch, &destination)?;
+                restore_transition("after-receipt-replacement");
             }
-            if destination.try_exists()? {
-                regular_file(&destination)?;
-            }
-            let scratch = install.join(format!("receipt-{index}"));
-            copy_flushed(&receipt_path(&attachments, &att.relative_path, false)?, &scratch)?;
-            restore_transition("before-receipt-replacement");
-            flushed_rename(&scratch, &destination)?;
-            restore_transition("after-receipt-replacement");
         }
         for sidecar in ["hisab.db-wal", "hisab.db-shm", "hisab.db-journal"] {
             let active = paths.db_dir.join(sidecar);
@@ -1161,8 +1188,10 @@ pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
         flushed_rename(&new_db, &paths.db_path)?;
         restore_transition("after-database-replacement");
         verify_snapshot(&paths.db_path, &manifest)?;
-        for att in &manifest.attachments {
-            check_receipt(&receipt_path(&paths.attachments_dir, &att.relative_path, false)?, att)?;
+        if manifest.attachments_included {
+            for att in &manifest.attachments {
+                check_receipt(&receipt_path(&paths.attachments_dir, &att.relative_path, false)?, att)?;
+            }
         }
         restore_transition("before-commit");
         let completed = paths.data_dir.join(format!(".hisab-restore-complete-{}", uuid::Uuid::new_v4()));

@@ -1202,6 +1202,23 @@ fn cmd_get_cloud_overview(
 }
 
 #[tauri::command]
+async fn cmd_get_cloud_storage_usage(
+    token: String,
+    refresh_remote: Option<bool>,
+    app: tauri::AppHandle,
+) -> Result<cloud::CloudStorageUsageView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        st.with_conn(|conn| auth::require_session(conn, &token))
+            .map_err(|e| e.to_ipc_string())?;
+        cloud::sync::get_cloud_storage_usage(&st, refresh_remote.unwrap_or(false))
+            .map_err(|e| e.to_ipc_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
 fn cmd_update_cloud_settings(
     token: String,
     input: cloud::UpdateCloudSettingsInput,
@@ -1860,6 +1877,7 @@ pub fn run() {
             cmd_export_analysis_xlsx,
             cmd_export_analysis_pdf,
             cmd_get_cloud_overview,
+            cmd_get_cloud_storage_usage,
             cmd_update_cloud_settings,
             cmd_set_cloud_recovery_password,
             cmd_verify_cloud_recovery_password,

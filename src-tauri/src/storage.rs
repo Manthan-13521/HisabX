@@ -356,9 +356,21 @@ pub fn get_attachment_preview(
     };
 
     if !read_path.exists() {
-        return Err(AppError::NotFound(
-            "Attachment file is missing from managed storage".into(),
-        ));
+        return Ok(AttachmentPreviewResponse {
+            info: AttachmentInfo {
+                id,
+                sha256,
+                original_filename,
+                mime_type,
+                size_bytes,
+                has_thumbnail: thumb_rel.is_some(),
+                status,
+                file_exists: false,
+                created_at,
+            },
+            data_url: String::new(),
+            is_thumbnail: false,
+        });
     }
 
     let bytes = fs::read(&read_path)?;

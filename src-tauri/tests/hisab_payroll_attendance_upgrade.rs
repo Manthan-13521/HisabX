@@ -894,6 +894,7 @@ fn historical_v2_backup_folder_restores_and_migrates_to_current_schema() {
         db_size_bytes: db_len,
         cleanup_generation: 0,
         attachments: vec![],
+        attachments_included: true,
     };
     std::fs::write(
         ext_bkp.path().join("manifest.json"),

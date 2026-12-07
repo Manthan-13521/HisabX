@@ -253,6 +253,7 @@ fn interrupted_and_corrupted_cloud_downloads_leave_no_part_files_and_retry_clean
         manifest_sha256: String::new(),
         dataset_fingerprint: String::new(),
         verified: true,
+        attachments_included: true,
     };
 
     assert!(r2::download_verified_backup(&cfg, &backup, &dest).is_err());

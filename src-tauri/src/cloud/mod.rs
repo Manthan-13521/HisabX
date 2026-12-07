@@ -78,6 +78,10 @@ impl CloudProviderKind {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudRemoteBackup {
@@ -94,6 +98,8 @@ pub struct CloudRemoteBackup {
     pub manifest_sha256: String,
     pub dataset_fingerprint: String,
     pub verified: bool,
+    #[serde(default = "default_true")]
+    pub attachments_included: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,7 +131,9 @@ pub struct CloudProviderStatusView {
 #[serde(rename_all = "camelCase")]
 pub struct CloudBackupOverview {
     pub auto_cloud_enabled: bool,
+    pub include_attachments: bool,
     pub interval_hours: i64,
+    pub schedule_cadence_label: String,
     pub recovery_key_configured: bool,
     pub current_data_fingerprint: String,
     pub data_changed_since_last_cloud: bool,
@@ -135,14 +143,39 @@ pub struct CloudBackupOverview {
     pub r2_account_id: String,
     pub r2_bucket_name: String,
     pub r2_endpoint_override: String,
+    pub latest_cloud_archive_size_bytes: Option<u64>,
+    pub latest_cloud_archive_attachments_included: Option<bool>,
+    pub last_successful_backup_at: Option<String>,
     pub google_drive: CloudProviderStatusView,
     pub cloudflare_r2: CloudProviderStatusView,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudStorageUsageView {
+    pub database_bytes: u64,
+    pub attachments_bytes: u64,
+    pub thumbnails_bytes: u64,
+    pub total_with_attachments_bytes: u64,
+    pub total_without_attachments_bytes: u64,
+    pub latest_compressed_backup_bytes: Option<u64>,
+    pub latest_backup_attachments_included: Option<bool>,
+    pub google_drive_usage_bytes: u64,
+    pub google_drive_backup_count: usize,
+    pub google_drive_connected: bool,
+    pub cloudflare_r2_usage_bytes: u64,
+    pub cloudflare_r2_backup_count: usize,
+    pub cloudflare_r2_connected: bool,
+    pub last_successful_backup_at: Option<String>,
+    pub refreshed_from_remote: bool,
+    pub measured_at: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCloudSettingsInput {
     pub auto_cloud_enabled: Option<bool>,
+    pub include_attachments: Option<bool>,
     pub interval_hours: Option<i64>,
     pub google_client_id: Option<String>,
     pub google_client_secret: Option<String>,
@@ -205,6 +238,7 @@ pub fn compute_dataset_fingerprint(conn: &Connection) -> AppResult<String> {
         ("adv", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM labour_advance_entries"),
         ("pay", "SELECT COUNT(*), COALESCE(MAX(COALESCE(reversed_at, created_at)), '') FROM labour_payments"),
         ("doc", "SELECT COUNT(*), COALESCE(MAX(created_at), '') FROM attachments WHERE status='COMMITTED'"),
+        ("cloud_cfg", "SELECT COALESCE(include_attachments, 1), '' FROM cloud_backup_settings WHERE id = 1"),
     ];
     let mut h = Sha256::new();
     for (tag, sql) in queries {

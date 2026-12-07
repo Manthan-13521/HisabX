@@ -683,7 +683,9 @@ function installDefaultInvokeMocks() {
       case "cmd_get_cloud_overview":
         return Promise.resolve({
           autoCloudEnabled: true,
-          intervalHours: 6,
+          includeAttachments: true,
+          intervalHours: 24,
+          scheduleCadenceLabel: "Once daily",
           recoveryKeyConfigured: true,
           currentDataFingerprint: "fp_1",
           dataChangedSinceLastCloud: false,
@@ -693,6 +695,9 @@ function installDefaultInvokeMocks() {
           r2AccountId: "",
           r2BucketName: "",
           r2EndpointOverride: "",
+          latestCloudArchiveSizeBytes: 64 * 1024 * 1024,
+          latestCloudArchiveAttachmentsIncluded: true,
+          lastSuccessfulBackupAt: "2026-12-07T10:30:00Z",
           googleDrive: {
             provider: "google_drive",
             enabled: true,
@@ -723,6 +728,25 @@ function installDefaultInvokeMocks() {
             consecutiveFailures: 0,
             backups: [],
           },
+        });
+      case "cmd_get_cloud_storage_usage":
+        return Promise.resolve({
+          databaseBytes: 12 * 1024 * 1024,
+          attachmentsBytes: 40 * 1024 * 1024,
+          thumbnailsBytes: 4 * 1024 * 1024,
+          totalWithAttachmentsBytes: 56 * 1024 * 1024,
+          totalWithoutAttachmentsBytes: 12 * 1024 * 1024,
+          latestCompressedBackupBytes: 44 * 1024 * 1024,
+          latestBackupAttachmentsIncluded: true,
+          googleDriveUsageBytes: 88 * 1024 * 1024,
+          googleDriveBackupCount: 2,
+          googleDriveConnected: true,
+          cloudflareR2UsageBytes: 0,
+          cloudflareR2BackupCount: 0,
+          cloudflareR2Connected: false,
+          lastSuccessfulBackupAt: "2026-12-07T10:30:00Z",
+          refreshedFromRemote: false,
+          measuredAt: "2026-12-07T10:35:00Z",
         });
       case "cmd_get_diagnostics":
         return Promise.resolve({
@@ -1167,4 +1191,75 @@ it("waits for a refreshed invoice number after saving an automatically numbered 
   } finally {
     download.mockRestore();
   }
+});
+
+it("renders Backup Settings toggle, Once daily cadence, live Storage Usage, and AttachmentViewer unavailable fallback", async () => {
+  const { CloudBackupSection } = await import("../src/components/CloudBackupSection");
+  const { AttachmentViewer } = await import("../src/components/AttachmentViewer");
+
+  let currentIncludeAttachments = true;
+  const baseImpl = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (cmd: string, args: unknown) => {
+    if (cmd === "cmd_get_cloud_overview") {
+      const ov = (await baseImpl(cmd, args)) as Record<string, unknown>;
+      return { ...ov, includeAttachments: currentIncludeAttachments };
+    }
+    if (cmd === "cmd_update_cloud_settings") {
+      const payload = (args as { input?: { includeAttachments?: boolean } })?.input;
+      if (typeof payload?.includeAttachments === "boolean") {
+        currentIncludeAttachments = payload.includeAttachments;
+      }
+      const ov = (await baseImpl("cmd_get_cloud_overview", args)) as Record<string, unknown>;
+      return { ...ov, includeAttachments: currentIncludeAttachments };
+    }
+    if (cmd === "cmd_get_attachment_preview") {
+      return {
+        info: {
+          id: "att_missing",
+          sha256: "deadbeef1234",
+          originalFilename: "missing_db_only.pdf",
+          mimeType: "application/pdf",
+          sizeBytes: 20480,
+          hasThumbnail: false,
+          status: "COMMITTED",
+          fileExists: false,
+          createdAt: "2026-12-07T10:00:00Z",
+        },
+        dataUrl: "",
+        isThumbnail: false,
+      };
+    }
+    return baseImpl(cmd, args);
+  });
+
+  wrap(<CloudBackupSection />);
+  const toggle = await screen.findByRole("switch", { name: "Include Attachments in Cloud Backups" });
+  expect(toggle).toBeChecked();
+  expect(screen.getByText("Once daily")).toBeInTheDocument();
+  expect(screen.getAllByText("2 backups")).toHaveLength(2);
+  expect(screen.getByText("Total data with attachments")).toBeInTheDocument();
+  expect(await screen.findByText("56.0 MB")).toBeInTheDocument();
+  expect(screen.getByText("44.0 MB")).toBeInTheDocument();
+
+  fireEvent.click(toggle);
+  await waitFor(() =>
+    expect(invokeMock).toHaveBeenCalledWith(
+      "cmd_update_cloud_settings",
+      expect.objectContaining({ input: { includeAttachments: false } }),
+    ),
+  );
+  await screen.findByText(/Attachment files and thumbnails will be excluded/i);
+
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() =>
+    expect(invokeMock).toHaveBeenCalledWith(
+      "cmd_get_cloud_storage_usage",
+      expect.objectContaining({ refreshRemote: true }),
+    ),
+  );
+
+  wrap(<AttachmentViewer attachmentId="att_missing" onClose={() => {}} />);
+  expect(await screen.findByText(/Attachment file not available on this device/i)).toBeInTheDocument();
+  expect(screen.getByText(/missing_db_only\.pdf/)).toBeInTheDocument();
+  expect(screen.getByText(/deadbeef1234/)).toBeInTheDocument();
 });

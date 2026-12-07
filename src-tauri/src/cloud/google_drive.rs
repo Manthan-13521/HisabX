@@ -629,6 +629,43 @@ pub fn upload_and_verify_backup(
     expected_plaintext_bytes: u64,
     dataset_fingerprint: &str,
 ) -> AppResult<CloudRemoteBackup> {
+    upload_and_verify_backup_with_mode(
+        secrets,
+        client_id,
+        endpoint_override,
+        folder_id,
+        enc_file_path,
+        remote_name,
+        business_id,
+        business_name,
+        backup_id,
+        created_at,
+        expected_sha256,
+        expected_manifest_sha256,
+        expected_plaintext_bytes,
+        dataset_fingerprint,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upload_and_verify_backup_with_mode(
+    secrets: &dyn SecretStore,
+    client_id: &str,
+    endpoint_override: &str,
+    folder_id: &str,
+    enc_file_path: &Path,
+    remote_name: &str,
+    business_id: &str,
+    business_name: &str,
+    backup_id: &str,
+    created_at: &str,
+    expected_sha256: &str,
+    expected_manifest_sha256: &str,
+    expected_plaintext_bytes: u64,
+    dataset_fingerprint: &str,
+    attachments_included: bool,
+) -> AppResult<CloudRemoteBackup> {
     let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
     let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = http_client()?;
@@ -653,6 +690,10 @@ pub fn upload_and_verify_backup(
     props.insert("hisabManifestSha256", expected_manifest_sha256.to_string());
     props.insert("hisabPlaintextBytes", expected_plaintext_bytes.to_string());
     props.insert("hisabFingerprint", dataset_fingerprint.to_string());
+    props.insert(
+        "hisabAttachmentsIncluded",
+        if attachments_included { "true" } else { "false" }.to_string(),
+    );
 
     let meta = UploadMeta {
         name: remote_name,
@@ -846,6 +887,7 @@ pub fn upload_and_verify_backup(
         manifest_sha256: expected_manifest_sha256.to_string(),
         dataset_fingerprint: dataset_fingerprint.to_string(),
         verified: true,
+        attachments_included,
     })
 }
 
@@ -986,6 +1028,10 @@ fn list_backup_candidates(
             manifest_sha256: props.get("hisabManifestSha256").cloned().unwrap_or_default(),
             dataset_fingerprint: props.get("hisabFingerprint").cloned().unwrap_or_default(),
             verified,
+            attachments_included: props
+                .get("hisabAttachmentsIncluded")
+                .map(|v| v != "false")
+                .unwrap_or(true),
         });
     }
     sort_remote_backups_desc(&mut out);
