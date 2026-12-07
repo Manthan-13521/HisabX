@@ -1280,6 +1280,13 @@ fn cloud_restore_blocks_pre_cleanup_generation_on_origin_and_fresh_profile() {
     assert!(error.to_string().contains("cleanup on this installation"), "{error}");
     assert_eq!(snapshot(&source), (1, false, 2_500));
 
+    // Simulate a legacy/external stale cloud backup remaining alongside a newer backup on Drive
+    source
+        .with_conn(|c| {
+            c.execute("UPDATE cloud_provider_state SET sanitized_cleanup_pending = 0", [])?;
+            Ok(())
+        })
+        .unwrap();
     upload();
     assert_eq!(list(&fresh).len(), 2);
     let error = restore(&fresh, stale.clone()).unwrap_err();

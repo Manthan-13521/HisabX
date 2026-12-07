@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { CloudRecoveryModal } from "./CloudRecoveryModal";
+import { MaintenanceStatusBanner } from "../components/MaintenanceStatusBanner";
 import { ipc, parseIpcError, type CloudProviderStatusView } from "../lib/ipc";
 import { useAuth } from "../lib/auth";
 
@@ -852,6 +853,8 @@ export function CloudBackupSection() {
           counting deduplicated attachment blobs once. Cloud figures reflect verified encrypted{" "}
           <code>.hisab.enc</code> archive sizes stored on each provider.
         </div>
+
+        <MaintenanceStatusBanner showWhenIdle />
       </div>
 
       <CloudRecoveryModal

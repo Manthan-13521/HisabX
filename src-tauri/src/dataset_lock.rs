@@ -1,6 +1,6 @@
 //! Cross-process guard for Hisab desktop. The lock file is never removed.
 use crate::error::{AppError, AppResult};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 pub struct DatasetLock {

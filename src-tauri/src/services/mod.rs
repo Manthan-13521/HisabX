@@ -11,6 +11,7 @@ pub mod health;
 pub mod housekeeping;
 pub mod labour;
 pub mod ledger;
+pub mod maintenance;
 pub mod pdf;
 pub mod product_catalog;
 pub mod report_exports;

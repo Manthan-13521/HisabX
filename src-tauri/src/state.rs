@@ -186,6 +186,7 @@ pub struct AppState {
     pub conn: Mutex<Option<Connection>>,
     pub backup_lock: Mutex<()>,
     pub cloud_sync_lock: Mutex<()>,
+    pub maintenance_lock: Mutex<()>,
     pub secrets: Arc<dyn SecretStore>,
     pub db_integrity_ok: Mutex<bool>,
     pub db_integrity_error: Mutex<Option<String>>,
@@ -313,6 +314,7 @@ impl AppState {
             conn: Mutex::new(active_conn),
             backup_lock: Mutex::new(()),
             cloud_sync_lock: Mutex::new(()),
+            maintenance_lock: Mutex::new(()),
             secrets,
             db_integrity_ok: Mutex::new(db_integrity_ok),
             db_integrity_error: Mutex::new(db_integrity_error),
@@ -323,6 +325,9 @@ impl AppState {
 
     /// Runs automatic daily backup off the UI startup path so multi-GB databases launch instantaneously.
     pub fn run_auto_backup_if_due(&self) {
+        let Ok(_maint_guard) = self.maintenance_lock.try_lock() else {
+            return;
+        };
         let Ok(_bkp_guard) = self.backup_lock.lock() else {
             return;
         };
@@ -464,6 +469,10 @@ impl AppState {
         backup_folder: &Path,
         cloud_business_id: Option<&str>,
     ) -> AppResult<PathBuf> {
+        let _maint_guard = self
+            .maintenance_lock
+            .lock()
+            .map_err(|_| AppError::Internal("Maintenance lock poisoned".into()))?;
         let _bkp_guard = self
             .backup_lock
             .lock()

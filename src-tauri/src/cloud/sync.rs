@@ -68,6 +68,9 @@ struct ProviderStateRow {
     pending_reason: String,
     last_error: Option<String>,
     consecutive_failures: i64,
+    sanitized_cleanup_pending: bool,
+    #[allow(dead_code)]
+    sanitized_target_generation: i64,
 }
 
 pub fn load_cloud_settings(conn: &Connection) -> AppResult<CloudSettingsRow> {
@@ -119,7 +122,8 @@ fn load_provider_state(conn: &Connection, provider: &str) -> AppResult<ProviderS
         "SELECT provider, status, last_sync_at, last_success_at, next_scheduled_at,
                 last_uploaded_fingerprint, total_bytes_used,
                 quota_total_bytes, quota_used_bytes, pending_upload, pending_reason,
-                last_error, consecutive_failures
+                last_error, consecutive_failures,
+                sanitized_cleanup_pending, sanitized_target_generation
          FROM cloud_provider_state WHERE provider = ?1",
         [provider],
         |r| {
@@ -137,6 +141,8 @@ fn load_provider_state(conn: &Connection, provider: &str) -> AppResult<ProviderS
                 pending_reason: r.get(10)?,
                 last_error: r.get(11)?,
                 consecutive_failures: r.get(12)?,
+                sanitized_cleanup_pending: r.get::<_, i64>(13).unwrap_or(0) != 0,
+                sanitized_target_generation: r.get::<_, i64>(14).unwrap_or(0),
             })
         },
     )
@@ -830,6 +836,7 @@ pub fn disconnect_google_drive(state: &AppState) -> AppResult<CloudBackupOvervie
         conn.execute(
             "UPDATE cloud_provider_state
              SET status = 'DISABLED', pending_upload = 0, pending_reason = '',
+                 sanitized_cleanup_pending = 0, sanitized_target_generation = 0,
                  last_error = NULL, active_backup_count = 0, total_bytes_used = 0, updated_at = ?1
              WHERE provider = 'google_drive'",
             [&now],
@@ -837,6 +844,7 @@ pub fn disconnect_google_drive(state: &AppState) -> AppResult<CloudBackupOvervie
         conn.execute("DELETE FROM cloud_backup_records WHERE provider = 'google_drive'", [])?;
         Ok(())
     })?;
+    let _ = refresh_maintenance_after_cloud_cleanup(state, &[]);
     get_cloud_overview(state)
 }
 
@@ -925,6 +933,7 @@ pub fn disconnect_r2(state: &AppState) -> AppResult<CloudBackupOverview> {
         conn.execute(
             "UPDATE cloud_provider_state
              SET status = 'DISABLED', pending_upload = 0, pending_reason = '',
+                 sanitized_cleanup_pending = 0, sanitized_target_generation = 0,
                  last_error = NULL, active_backup_count = 0, total_bytes_used = 0, updated_at = ?1
              WHERE provider = 'cloudflare_r2'",
             [&now],
@@ -932,6 +941,7 @@ pub fn disconnect_r2(state: &AppState) -> AppResult<CloudBackupOverview> {
         conn.execute("DELETE FROM cloud_backup_records WHERE provider = 'cloudflare_r2'", [])?;
         Ok(())
     })?;
+    let _ = refresh_maintenance_after_cloud_cleanup(state, &[]);
     get_cloud_overview(state)
 }
 
@@ -941,7 +951,7 @@ fn provider_needs_sync(
     _interval_hours: i64,
     force_manual: bool,
 ) -> bool {
-    if force_manual || row.pending_upload {
+    if force_manual || row.pending_upload || row.sanitized_cleanup_pending {
         return true;
     }
     let Some(ref last_ok) = row.last_success_at else {
@@ -973,7 +983,35 @@ pub fn run_cloud_sync(
         .lock()
         .map_err(|_| AppError::Internal("Cloud sync lock poisoned".into()))?;
 
-    run_cloud_sync_locked(state, force_manual, providers_filter, trigger_reason)
+    let (gd_san_pending, r2_san_pending) = state
+        .with_conn(|conn| {
+            let s = load_cloud_settings(conn)?;
+            let gd = load_provider_state(conn, "google_drive")?;
+            let r2 = load_provider_state(conn, "cloudflare_r2")?;
+            Ok((
+                s.google_drive_enabled && gd.sanitized_cleanup_pending,
+                s.r2_enabled && r2.sanitized_cleanup_pending,
+            ))
+        })
+        .unwrap_or((false, false));
+
+    let res = run_cloud_sync_locked(state, force_manual, providers_filter.clone(), trigger_reason)?;
+
+    if !res.skipped_unchanged && (gd_san_pending || r2_san_pending) {
+        if let Some(ref bid) = res.backup_id {
+            let mut warnings = Vec::new();
+            let _ = complete_sanitized_cleanup_after_sync(
+                state,
+                bid,
+                gd_san_pending && res.google_result.as_ref().is_some_and(|r| r.success),
+                r2_san_pending && res.r2_result.as_ref().is_some_and(|r| r.success),
+                &mut warnings,
+            );
+            let _ = refresh_maintenance_after_cloud_cleanup(state, &warnings);
+        }
+    }
+
+    Ok(res)
 }
 
 fn run_cloud_sync_locked(
@@ -1007,12 +1045,16 @@ fn run_cloud_sync_locked(
         })?;
 
     if !force_manual && !settings.auto_cloud_enabled {
-        return Ok(CloudSyncRunResult {
-            skipped_unchanged: true,
-            backup_id: None,
-            google_result: None,
-            r2_result: None,
-        });
+        let any_san_pending = (settings.google_drive_enabled && gd_state.sanitized_cleanup_pending)
+            || (settings.r2_enabled && r2_state.sanitized_cleanup_pending);
+        if !any_san_pending {
+            return Ok(CloudSyncRunResult {
+                skipped_unchanged: true,
+                backup_id: None,
+                google_result: None,
+                r2_result: None,
+            });
+        }
     }
 
     let wants_gd = settings.google_drive_enabled
@@ -1765,11 +1807,147 @@ pub struct SanitizedCloudBackupResult {
 /// Uploads a fresh sanitized encrypted backup first, then deletes older remote
 /// Hisab-managed backups from configured Google Drive / Cloudflare R2 destinations.
 pub fn replace_cloud_backups_with_sanitized(state: &AppState) -> AppResult<SanitizedCloudBackupResult> {
+    replace_cloud_backups_with_sanitized_internal(state, None, true)
+}
+
+/// Maintenance variant: returns cleanly if no cloud providers are configured, and
+/// tracks per-provider `sanitized_cleanup_pending` if any provider is offline or incomplete.
+pub fn replace_cloud_backups_with_sanitized_for_maintenance(
+    state: &AppState,
+    only_pending_providers: bool,
+) -> AppResult<SanitizedCloudBackupResult> {
+    replace_cloud_backups_with_sanitized_internal(state, None, !only_pending_providers)
+}
+
+fn replace_cloud_backups_with_sanitized_internal(
+    state: &AppState,
+    providers_filter: Option<Vec<CloudProviderKind>>,
+    require_configured: bool,
+) -> AppResult<SanitizedCloudBackupResult> {
     let _guard = state
         .cloud_sync_lock
         .lock()
         .map_err(|_| AppError::Internal("Cloud sync lock poisoned".into()))?;
-    let sync_res = run_cloud_sync_locked(state, true, None, "sanitized_replace")?;
+
+    let (settings, gd_state, r2_state) = state.with_conn(|conn| {
+        Ok((
+            load_cloud_settings(conn)?,
+            load_provider_state(conn, "google_drive")?,
+            load_provider_state(conn, "cloudflare_r2")?,
+        ))
+    })?;
+
+    let effective_filter = if !require_configured && providers_filter.is_none() {
+        let mut list = Vec::new();
+        if settings.google_drive_enabled {
+            list.push(CloudProviderKind::GoogleDrive);
+        }
+        if settings.r2_enabled {
+            list.push(CloudProviderKind::CloudflareR2);
+        }
+        if list.is_empty() {
+            return Ok(SanitizedCloudBackupResult {
+                backup_id: None,
+                google_deleted: 0,
+                r2_deleted: 0,
+                warnings: Vec::new(),
+            });
+        }
+        Some(list)
+    } else {
+        providers_filter
+    };
+
+    let wants_gd_target = settings.google_drive_enabled
+        && effective_filter
+            .as_ref()
+            .map(|v| v.contains(&CloudProviderKind::GoogleDrive))
+            .unwrap_or(true);
+    let wants_r2_target = settings.r2_enabled
+        && effective_filter
+            .as_ref()
+            .map(|v| v.contains(&CloudProviderKind::CloudflareR2))
+            .unwrap_or(true);
+
+    let has_gd_tokens = state
+        .secrets
+        .get_secret(SECRET_GOOGLE_TOKENS)
+        .ok()
+        .flatten()
+        .is_some();
+    let has_r2_cfg = !settings.r2_account_id.trim().is_empty()
+        && !settings.r2_bucket_name.trim().is_empty()
+        && state
+            .secrets
+            .get_secret(SECRET_R2_ACCESS_KEY_ID)
+            .ok()
+            .flatten()
+            .is_some();
+    let has_recovery_pw = state
+        .secrets
+        .get_secret(SECRET_RECOVERY_PASSWORD)
+        .ok()
+        .flatten()
+        .is_some();
+
+    if !require_configured && (wants_gd_target || wants_r2_target) && !has_recovery_pw {
+        let mut warnings = Vec::new();
+        warnings.push("Cloud backup cleanup pending: configure a Cloud Recovery Password to upload sanitized backups.".into());
+        let _ = state.with_conn(|conn| {
+            let now = Utc::now().to_rfc3339();
+            if wants_gd_target {
+                conn.execute(
+                    "UPDATE cloud_provider_state SET sanitized_cleanup_pending = 1, pending_upload = 1, pending_reason = 'sanitized_cleanup', updated_at = ?1 WHERE provider = 'google_drive'",
+                    [&now],
+                )?;
+            }
+            if wants_r2_target {
+                conn.execute(
+                    "UPDATE cloud_provider_state SET sanitized_cleanup_pending = 1, pending_upload = 1, pending_reason = 'sanitized_cleanup', updated_at = ?1 WHERE provider = 'cloudflare_r2'",
+                    [&now],
+                )?;
+            }
+            Ok(())
+        });
+        return Ok(SanitizedCloudBackupResult {
+            backup_id: None,
+            google_deleted: 0,
+            r2_deleted: 0,
+            warnings,
+        });
+    }
+
+    let gd_ready_to_run = wants_gd_target && has_gd_tokens;
+    let r2_ready_to_run = wants_r2_target && has_r2_cfg;
+    if !require_configured && (wants_gd_target || wants_r2_target) && !gd_ready_to_run && !r2_ready_to_run {
+        let mut msgs = Vec::new();
+        if wants_gd_target && !has_gd_tokens {
+            msgs.push("Google Drive: Reconnect Google Drive to replace older backups with sanitized backup.".to_string());
+        }
+        if wants_r2_target && !has_r2_cfg {
+            msgs.push("Cloudflare R2: Reconnect Cloudflare R2 to replace older backups with sanitized backup.".to_string());
+        }
+        return Ok(SanitizedCloudBackupResult {
+            backup_id: None,
+            google_deleted: 0,
+            r2_deleted: 0,
+            warnings: msgs,
+        });
+    }
+
+    let _ = (&gd_state, &r2_state);
+    let sync_res = match run_cloud_sync_locked(state, true, effective_filter, "sanitized_replace") {
+        Ok(res) => res,
+        Err(err) if !require_configured => {
+            return Ok(SanitizedCloudBackupResult {
+                backup_id: None,
+                google_deleted: 0,
+                r2_deleted: 0,
+                warnings: vec![format!("Cloud sanitized replacement deferred: {err}")],
+            });
+        }
+        Err(err) => return Err(err),
+    };
     let Some(new_backup_id) = sync_res.backup_id else {
         return Ok(SanitizedCloudBackupResult {
             backup_id: None,
@@ -1779,73 +1957,34 @@ pub fn replace_cloud_backups_with_sanitized(state: &AppState) -> AppResult<Sanit
         });
     };
 
-    let (settings, business_id) = state.with_conn(|conn| {
-        Ok((
-            load_cloud_settings(conn)?,
-            crate::db::get_db_instance_id(conn)?,
-        ))
-    })?;
-
     let mut warnings = Vec::new();
-    let mut google_deleted = 0;
-    if settings.google_drive_enabled {
-        if sync_res.google_result.as_ref().is_some_and(|r| r.success) {
-            google_deleted = finish_sanitized_replacement(
-                state,
-                "google_drive",
-                "Google Drive",
-                &new_backup_id,
-                google_drive::list_managed_backups(
-                    state.secrets.as_ref(),
-                    &settings.google_client_id,
-                    &settings.google_endpoint_override,
-                    None,
-                    Some(&business_id),
-                ),
-                |old| {
-                    google_drive::delete_managed_backup_permanently(
-                        state.secrets.as_ref(),
-                        &settings.google_client_id,
-                        &settings.google_endpoint_override,
-                        &old.remote_id,
-                        &business_id,
-                    )
-                },
-                &mut warnings,
-            )?;
-        } else {
-            warnings.push("Google Drive: The sanitized upload was not verified. Check the provider status before relying on cleanup.".into());
-        }
-    }
+    let (google_deleted, r2_deleted) = complete_sanitized_cleanup_after_sync(
+        state,
+        &new_backup_id,
+        settings.google_drive_enabled && sync_res.google_result.as_ref().is_some_and(|r| r.success),
+        settings.r2_enabled && sync_res.r2_result.as_ref().is_some_and(|r| r.success),
+        &mut warnings,
+    )?;
 
-    let mut r2_deleted = 0;
-    if settings.r2_enabled {
-        if sync_res.r2_result.as_ref().is_some_and(|r| r.success) {
-            match R2Config::load_from_secrets(
-                state.secrets.as_ref(),
-                &settings.r2_account_id,
-                &settings.r2_bucket_name,
-                &settings.r2_endpoint_override,
-            ) {
-                Ok(cfg) => {
-                    r2_deleted = finish_sanitized_replacement(
-                        state,
-                        "cloudflare_r2",
-                        "Cloudflare R2",
-                        &new_backup_id,
-                        r2::list_managed_backups(&cfg, Some(&business_id)),
-                        |old| r2::delete_managed_backup(&cfg, &old.remote_id, &business_id),
-                        &mut warnings,
-                    )?;
-                    if r2_deleted > 0 {
-                        warnings.push("Cloudflare R2: If bucket versioning is enabled, noncurrent versions follow the bucket lifecycle policy.".into());
-                    }
-                }
-                Err(_) => warnings.push("Cloudflare R2: Credentials were unavailable for older backup removal.".into()),
-            }
-        } else {
-            warnings.push("Cloudflare R2: The sanitized upload was not verified. Check the provider status before relying on cleanup.".into());
-        }
+    if settings.google_drive_enabled && !sync_res.google_result.as_ref().is_some_and(|r| r.success) {
+        let err_note = sync_res
+            .google_result
+            .as_ref()
+            .and_then(|r| r.error.as_deref())
+            .unwrap_or("Provider offline or not authenticated");
+        warnings.push(format!(
+            "Google Drive: The sanitized upload was not verified ({err_note}). Backup cleanup remains pending."
+        ));
+    }
+    if settings.r2_enabled && !sync_res.r2_result.as_ref().is_some_and(|r| r.success) {
+        let err_note = sync_res
+            .r2_result
+            .as_ref()
+            .and_then(|r| r.error.as_deref())
+            .unwrap_or("Provider offline or not configured");
+        warnings.push(format!(
+            "Cloudflare R2: The sanitized upload was not verified ({err_note}). Backup cleanup remains pending."
+        ));
     }
 
     Ok(SanitizedCloudBackupResult {
@@ -1853,6 +1992,168 @@ pub fn replace_cloud_backups_with_sanitized(state: &AppState) -> AppResult<Sanit
         google_deleted,
         r2_deleted,
         warnings,
+    })
+}
+
+fn complete_sanitized_cleanup_after_sync(
+    state: &AppState,
+    new_backup_id: &str,
+    gd_ready: bool,
+    r2_ready: bool,
+    warnings: &mut Vec<String>,
+) -> AppResult<(usize, usize)> {
+    let (settings, business_id) = state.with_conn(|conn| {
+        Ok((
+            load_cloud_settings(conn)?,
+            crate::db::get_db_instance_id(conn)?,
+        ))
+    })?;
+
+    let mut google_deleted = 0;
+    if settings.google_drive_enabled && gd_ready {
+        let warn_before = warnings.len();
+        google_deleted = finish_sanitized_replacement(
+            state,
+            "google_drive",
+            "Google Drive",
+            new_backup_id,
+            google_drive::list_managed_backups(
+                state.secrets.as_ref(),
+                &settings.google_client_id,
+                &settings.google_endpoint_override,
+                None,
+                Some(&business_id),
+            ),
+            |old| {
+                google_drive::delete_managed_backup_permanently(
+                    state.secrets.as_ref(),
+                    &settings.google_client_id,
+                    &settings.google_endpoint_override,
+                    &old.remote_id,
+                    &business_id,
+                )
+            },
+            warnings,
+        )?;
+        let gd_clean = warnings.len() == warn_before;
+        if gd_clean {
+            let _ = state.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE cloud_provider_state
+                     SET sanitized_cleanup_pending = 0, updated_at = ?1
+                     WHERE provider = 'google_drive'",
+                    [Utc::now().to_rfc3339()],
+                )?;
+                Ok(())
+            });
+        }
+    }
+
+    let mut r2_deleted = 0;
+    if settings.r2_enabled && r2_ready {
+        match R2Config::load_from_secrets(
+            state.secrets.as_ref(),
+            &settings.r2_account_id,
+            &settings.r2_bucket_name,
+            &settings.r2_endpoint_override,
+        ) {
+            Ok(cfg) => {
+                let warn_before = warnings.len();
+                r2_deleted = finish_sanitized_replacement(
+                    state,
+                    "cloudflare_r2",
+                    "Cloudflare R2",
+                    new_backup_id,
+                    r2::list_managed_backups(&cfg, Some(&business_id)),
+                    |old| r2::delete_managed_backup(&cfg, &old.remote_id, &business_id),
+                    warnings,
+                )?;
+                let r2_clean = warnings.len() == warn_before;
+                if r2_clean {
+                    let _ = state.with_conn(|conn| {
+                        conn.execute(
+                            "UPDATE cloud_provider_state
+                             SET sanitized_cleanup_pending = 0, updated_at = ?1
+                             WHERE provider = 'cloudflare_r2'",
+                            [Utc::now().to_rfc3339()],
+                        )?;
+                        Ok(())
+                    });
+                }
+                if r2_deleted > 0 {
+                    warnings.push("Cloudflare R2: If bucket versioning is enabled, noncurrent versions follow the bucket lifecycle policy.".into());
+                }
+            }
+            Err(_) => warnings.push("Cloudflare R2: Credentials were unavailable for older backup removal.".into()),
+        }
+    }
+
+    Ok((google_deleted, r2_deleted))
+}
+
+fn refresh_maintenance_after_cloud_cleanup(state: &AppState, warnings: &[String]) -> AppResult<()> {
+    state.with_conn(|conn| {
+        let (gd_on, r2_on): (i64, i64) = conn
+            .query_row(
+                "SELECT google_drive_enabled, r2_enabled FROM cloud_backup_settings WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        let gd_pending: i64 = if gd_on != 0 {
+            conn.query_row(
+                "SELECT sanitized_cleanup_pending FROM cloud_provider_state WHERE provider = 'google_drive'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        let r2_pending: i64 = if r2_on != 0 {
+            conn.query_row(
+                "SELECT sanitized_cleanup_pending FROM cloud_provider_state WHERE provider = 'cloudflare_r2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        let still_pending = gd_pending != 0 || r2_pending != 0;
+        let now = Utc::now().to_rfc3339();
+        if !still_pending {
+            conn.execute(
+                "UPDATE maintenance_job_state
+                 SET phase = CASE WHEN pending_local_backup = 0 AND pending_attachments = 0 AND pending_optimize = 0 THEN 'COMPLETED' ELSE phase END,
+                     status_label = CASE WHEN pending_local_backup = 0 AND pending_attachments = 0 AND pending_optimize = 0 THEN 'Maintenance completed' ELSE status_label END,
+                     pending_cloud_backup = 0,
+                     cloud_cleanup_pending = 0,
+                     last_error = NULL,
+                     updated_at = ?1,
+                     completed_at = CASE WHEN pending_local_backup = 0 AND pending_attachments = 0 AND pending_optimize = 0 THEN ?1 ELSE completed_at END
+                 WHERE id = 1 AND phase IN ('BACKUP_CLEANUP_PENDING', 'UPDATING_BACKUPS')",
+                [&now],
+            )?;
+        } else {
+            let err_msg = if warnings.is_empty() {
+                None
+            } else {
+                Some(warnings.join(" "))
+            };
+            conn.execute(
+                "UPDATE maintenance_job_state
+                 SET phase = 'BACKUP_CLEANUP_PENDING',
+                     status_label = 'Backup cleanup pending',
+                     pending_cloud_backup = 1,
+                     cloud_cleanup_pending = 1,
+                     last_error = COALESCE(?1, last_error),
+                     updated_at = ?2
+                 WHERE id = 1",
+                params![err_msg, now],
+            )?;
+        }
+        Ok(())
     })
 }
 

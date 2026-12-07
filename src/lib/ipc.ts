@@ -1293,9 +1293,7 @@ export const ipc = {
       allowPreCleanupRestore: options?.allowPreCleanupRestore ?? null,
     }),
 
-  // Smart Data Management & Permanent Cleanup
-  getDataManagementOverview: () =>
-    authedInvoke<DataManagementOverview>("cmd_get_data_management_overview"),
+  // Customer & Worker Ledger Cleanup + Automatic Maintenance
   getCustomerDataStatus: (customerId: string) =>
     authedInvoke<CustomerDataStatus>("cmd_get_customer_data_status", { customerId }),
   toggleCustomerLegalHold: (customerId: string, legalHold: boolean, reason?: string) =>
@@ -1308,15 +1306,10 @@ export const ipc = {
     authedInvoke<CleanupPreviewResult>("cmd_preview_data_cleanup", { request }),
   executeDataCleanup: (request: CleanupExecuteRequest) =>
     authedInvoke<CleanupExecuteResult>("cmd_execute_data_cleanup", { request }),
-  cleanUnnecessaryFiles: () =>
-    authedInvoke<HousekeepingSummary>("cmd_clean_unnecessary_files"),
-  optimizeDatabase: () => authedInvoke<OptimizeDbResult>("cmd_optimize_database"),
-  replaceBackupsWithSanitized: (pin: string, includeCloud = true) =>
-    authedInvoke<ReplaceSanitizedBackupsResult>("cmd_replace_backups_with_sanitized", {
-      pin,
-      includeCloud,
-    }),
-  getRetentionPolicy: () => authedInvoke<RetentionPolicySnapshot>("cmd_get_retention_policy"),
+  getMaintenanceStatus: () =>
+    authedInvoke<MaintenanceStatusView>("cmd_get_maintenance_status"),
+  retryMaintenance: () =>
+    authedInvoke<MaintenanceStatusView>("cmd_retry_maintenance"),
   getWorkerDataStatus: (labourId: string) =>
     authedInvoke<WorkerDataStatus>("cmd_get_worker_data_status", { labourId }),
   toggleWorkerLegalHold: (labourId: string, legalHold: boolean, reason?: string) =>
@@ -1334,8 +1327,6 @@ export const ipc = {
     referenceNo?: string;
     attachmentId?: string;
   }) => authedInvoke<DuplicatePaymentCheckResult>("cmd_check_duplicate_payment", params),
-  runMaintenanceScheduler: () =>
-    authedInvoke<MaintenanceSchedulerReport>("cmd_run_maintenance_scheduler"),
 
   // Dual Cloud Backup & Disaster Recovery
   getCloudOverview: () => authedInvoke<CloudBackupOverview>("cmd_get_cloud_overview"),
@@ -1638,87 +1629,6 @@ export function currentMonthIST(): string {
   return todayIST().slice(0, 7);
 }
 
-export interface ModuleRecordCounts {
-  customers: number;
-  zeroBalanceParties: number;
-  products: number;
-  transactions: number;
-  transactionItems: number;
-  expenses: number;
-  invoices: number;
-  attachments: number;
-  labourStaff: number;
-  labourAttendance: number;
-  labourPayments: number;
-  journalEntries: number;
-  historicalTxSummaries: number;
-  historicalExpenseSummaries: number;
-  closedPeriods: number;
-}
-
-export interface ClosedFinancialPeriodRecord {
-  id: string;
-  periodKey: string;
-  label: string;
-  startDate: string;
-  endDate: string;
-  closedAt: string;
-  cleanupAuditId?: string | null;
-  closingReceivablesPaise: number;
-  closingPayablesPaise: number;
-  closingWagesDuePaise: number;
-  closingWorkerAdvancesPaise: number;
-  totalSalesPaise: number;
-  totalExpensesPaise: number;
-  notes: string;
-}
-
-export interface DataCleanupAuditRecord {
-  id: string;
-  operation: string;
-  scopeLabel: string;
-  targetPartyId?: string | null;
-  cutoffDate?: string | null;
-  periodKey?: string | null;
-  recordsDeleted: number;
-  recordsProtected: number;
-  attachmentsDeleted: number;
-  summaryAmountPaise: number;
-  openingBalanceBeforePaise?: number | null;
-  openingBalanceAfterPaise?: number | null;
-  cleanupGeneration: number;
-  bytesBefore: number;
-  bytesAfter: number;
-  status: string;
-  notes: string;
-  executedAt: string;
-}
-
-export interface DataManagementOverview {
-  dbSizeBytes: number;
-  walSizeBytes: number;
-  reclaimableBytes: number;
-  attachmentsBytes: number;
-  backupsBytes: number;
-  tempBytes: number;
-  totalStorageBytes: number;
-  counts: ModuleRecordCounts;
-  oldestTxDate?: string | null;
-  newestTxDate?: string | null;
-  oldestExpenseDate?: string | null;
-  newestExpenseDate?: string | null;
-  protectedGstInvoicesCount: number;
-  legalHoldPartiesCount: number;
-  estimatedRemovableTxCount: number;
-  estimatedRemovableExpenseCount: number;
-  cleanupGeneration: number;
-  lastCleanupAt?: string | null;
-  lastOptimizedAt?: string | null;
-  lastHousekeepingAt?: string | null;
-  closedPeriods: ClosedFinancialPeriodRecord[];
-  recentAudits: DataCleanupAuditRecord[];
-}
-
 export interface CustomerDataStatus {
   customerId: string;
   customerName: string;
@@ -1735,17 +1645,7 @@ export interface CustomerDataStatus {
 }
 
 export interface CleanupPreviewRequest {
-  operation:
-    | "RESET_CUSTOMER_WITH_BALANCE"
-    | "RESET_CUSTOMER_FRESH_ZERO"
-    | "DELETE_CUSTOMER_BEFORE_DATE"
-    | "PERMANENT_DELETE_CUSTOMER"
-    | "CLEAN_SETTLED_PARTIES"
-    | "DELETE_RECORDS_BEFORE_DATE"
-    | "CLOSE_FINANCIAL_PERIOD"
-    | "RESET_WORKER_LEDGER"
-    | "DELETE_WORKER_BEFORE_DATE"
-    | "PERMANENT_DELETE_WORKER";
+  operation: string;
   customerId?: string;
   cutoffDate?: string;
   periodKey?: string;
@@ -1793,6 +1693,7 @@ export interface CleanupExecuteResult {
   deletedTransactions: number;
   deletedExpenses: number;
   deletedParties: number;
+  protectedRecordsRetained: number;
   attachmentsQueuedForDeletion: number;
   attachmentsFilesRemoved: number;
   bytesReclaimed: number;
@@ -1803,40 +1704,25 @@ export interface CleanupExecuteResult {
   balanceMismatches: number;
 }
 
-export interface HousekeepingSummary {
-  expiredSessionsDeleted: number;
-  expiredPreviewsDeleted: number;
-  staleStagingAttachmentsDeleted: number;
-  pendingFilesDeleted: number;
-  orphanFilesDeleted: number;
-  abandonedTempDirsDeleted: number;
-  bytesReclaimed: number;
-  ranAt: string;
-}
-
-export interface OptimizeDbResult {
-  beforeDbBytes: number;
-  afterDbBytes: number;
-  walBeforeBytes: number;
-  walAfterBytes: number;
-  reclaimedBytes: number;
-  freeDiskBytesBefore?: number | null;
-  optimizedAt: string;
-}
-
-export interface ReplaceSanitizedBackupsResult {
-  local: {
-    newBackupId: string;
-    removedLocalBackups: number;
-    removedPreRestores: number;
-    cleanupGeneration: number;
-  };
-  cloud?: {
-    backupId?: string | null;
-    googleDeleted: number;
-    r2Deleted: number;
-    warnings: string[];
-  } | null;
+export interface MaintenanceStatusView {
+  phase:
+    | "IDLE"
+    | "CLEANING_ATTACHMENTS"
+    | "OPTIMIZING_DATA"
+    | "UPDATING_BACKUPS"
+    | "BACKUP_CLEANUP_PENDING"
+    | "COMPLETED";
+  statusLabel: string;
+  targetCleanupGeneration: number;
+  pendingAttachments: boolean;
+  pendingOptimize: boolean;
+  pendingLocalBackup: boolean;
+  pendingCloudBackup: boolean;
+  cloudCleanupPending: boolean;
+  lastError?: string | null;
+  startedAt?: string | null;
+  updatedAt: string;
+  completedAt?: string | null;
 }
 
 export function formatBytes(bytes: number): string {
@@ -1849,18 +1735,6 @@ export function formatBytes(bytes: number): string {
     idx++;
   }
   return `${val < 10 && idx > 0 ? val.toFixed(1) : Math.round(val)} ${units[idx]}`;
-}
-
-export interface RetentionPolicySnapshot {
-  entityType: string;
-  gstRegistrationType: string;
-  gstEarliestDeletableDate?: string | null;
-  companiesActEarliestDeletableDate?: string | null;
-  effectiveStatutoryCutoffDate?: string | null;
-  localBackupLimitCombined: number;
-  googleDriveBackupLimit: number;
-  r2BackupLimit: number;
-  payrollActiveMonths: number;
 }
 
 export interface WorkerDataStatus {
@@ -1902,13 +1776,4 @@ export interface DuplicatePaymentCheckResult {
   hasExactUtrMatch: boolean;
   historicalFingerprintMatch: boolean;
   candidates: DuplicatePaymentCandidate[];
-}
-
-export interface MaintenanceSchedulerReport {
-  ranTasks: string[];
-  vacuumRecommended: boolean;
-  reclaimableBytes: number;
-  reclaimablePct: number;
-  eligibleCleanupRecommendation?: string | null;
-  ranAt: string;
 }

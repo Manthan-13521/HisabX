@@ -546,3 +546,54 @@ Following user approval, three targeted updates were added to the verified Hisab
     - Restored DB-only backup via `cmd_restore_from_cloud`, removed local `attachments\objects` & `thumbs`, relaunched app: customer net balance preserved at **`₹120.00`** (`150 - 20 - 10`), and opening receipt safely rendered **`Attachment file not available on this device`** without error.
   - All temporary VM smoke data, loopback R2 mock state, and test Credential Manager entries were cleaned after verification.
 
+---
+
+## 17. Simplified Ledger Reset, Cutoff Deletion, FY/Calendar Analysis & Automatic Maintenance (Schema v10)
+
+Executed end-to-end simplification of customer/supplier ledger cleanup, permanent historical summary preservation, and crash-resumable automatic post-deletion maintenance without altering other tested modules.
+
+### 17.1 Key Architectural Changes Implemented
+
+1. **Settings Simplification (`SettingsPage.tsx`, `src/lib/ipc.ts`)**
+   - Removed the six manual data-management action buttons (*Delete Records Before Date*, *Close Financial Year / Period*, *Clean Settled Parties*, *Clean Unnecessary Files*, *Optimize Database (VACUUM)*, *Replace Backups with Sanitized Backup*) along with `DataManagementSection.tsx` and `ManageCustomerRecordsModal.tsx`.
+   - Kept **Storage Usage**, **Include Attachments in Cloud Backups** ON/OFF toggle, cloud provider configuration, once-daily schedule settings, local backups/restore, and diagnostics unchanged while preserving all backend safety/accounting/cleanup infrastructure.
+
+2. **Individual Customer & Supplier Ledger Actions (`PartyLedgerCleanupModal.tsx`, `CustomerDetailPage.tsx`, `services/customers.rs`, `services/data_management.rs`, `services/customer_export.rs`, `lib/ledgerDisplay.ts`)**
+   - Added **Reset Ledger & Carry Forward Balance** (`RESET_CUSTOMER_WITH_BALANCE`) and **Delete Records Before Date** (`DELETE_CUSTOMER_BEFORE_DATE`) alongside **Add Sale** and **Add Payment**, dynamically adapting labels/balance semantics between **Customer** (`Outstanding Receivable`, `Customer Advance / Credit`) and **Supplier** (`Supplier Payable`, `Supplier Advance / Receivable`).
+   - Added Schema v10 (`src-tauri/migrations/010_hisab_simplified_ledger_maintenance.sql`):
+     - `retained_product_sent_paise`, `retained_product_received_paise`, `retained_payment_received_paise`, `retained_payment_given_paise` on `customers`: zeroed on full **Reset Ledger & Carry Forward Balance** (`OPENING_*` labeled `"Balance Carried Forward"`), and accumulated on **Delete Records Before Date** so customer-page sales/payment counters remain unchanged after cutoff deletion.
+     - `historical_party_daily_summaries`: date-wise and party-wise permanent summaries so customer/supplier-wise analysis in `get_analysis` (`analytics.rs`) combines active transactions and historical summaries within any date range without double-counting or counting carry-forward entries as new sales/payments/income/cash movement.
+   - Pre-confirmation disclosure displays selected party, eligible transactions to delete, `protectedRecordsRetained`, before/after outstanding balance, estimated attachment & database storage reduction, statutory/legal hold blockers or partial cleanup notices, and explicit notice that Business Analysis remains unchanged and deleted detailed records/unreferenced attachments cannot be recovered once cleanup and managed backup replacement finish.
+
+3. **Business Analysis Periods & Automatic Rollover (`AnalyticsPage.tsx`, `lib/ledgerDisplay.ts`, `services/analytics.rs`)**
+   - Added automatic local-date presets **Financial Year (FY)** (1 April – 31 March) and **This Year (Jan–Dec)** (1 January – 31 December), plus Previous FY, Previous Calendar Year, specific FY/year selectors, and Custom Range without manual financial year closure.
+
+4. **Automatic Asynchronous Post-Deletion Maintenance (`services/maintenance.rs`, `cloud/sync.rs`, `state.rs`, `lib.rs`, `MaintenanceStatusBanner.tsx`)**
+   - After `cmd_execute_data_cleanup`, asynchronous maintenance serializes under `maintenance_lock -> cloud_sync_lock -> backup_lock -> conn` and persists stage flags in `maintenance_job_state` & `cloud_provider_state.sanitized_cleanup_pending`:
+     1. Unreferenced attachment & thumbnail physical removal + orphan/temp cleanup (preserving shared attachments until their final valid reference is deleted).
+     2. WAL checkpoint (`TRUNCATE`) and conditional `VACUUM` (`reclaimable_bytes >= 100 MiB` or `page_count > 256 && reclaimable_pct >= 20%`).
+     3. Verified local sanitized backup replacement.
+     4. Verified cloud sanitized backup replacement (bypassing the 24h cadence when `sanitized_cleanup_pending` is set, respecting `include_attachments` ON/OFF for cloud while keeping local attachments).
+     5. Trial Balance + balance mismatch verification.
+   - Interrupted jobs resume safely via `run_pending_maintenance` at startup. Offline cloud failures surface **`Backup cleanup pending`** (never false **`Maintenance completed`**) and retain recovery backups until retried cleanly. Stale pre-cleanup backups remain blocked from silent restoration.
+
+### 17.2 Acceptance Verification & Measured Results
+
+- **Backend Rust Suite (`cargo test --release --manifest-path src-tauri/Cargo.toml -- --test-threads=1`):**
+  - **96 passed, 0 failed** (`12` opt-in long-stress/live suites ignored), including 5 dedicated integration suites in `src-tauri/tests/hisab_simplified_ledger_acceptance.rs` covering all 22 mandatory acceptance scenarios (₹5L/₹4L reset + post-reset ₹30k/₹10k -> ₹5.3L/₹4.1L analysis; 7-record `2026-04-01` cutoff -> 4 visible rows, `"Balance Carried Forward"` ₹50,000, preserved customer ₹5L/₹4L/₹1L totals, FY 25-26 ₹3L/₹2.5L, FY 26-27 ₹2L/₹1.5L, CY 26 ₹5L/₹4L; zero/advance/negative/supplier/isolation/repeated operations; shared vs. unreferenced attachments; legal hold & GST protection; automatic `VACUUM` DB shrink; offline R2 `Backup cleanup pending` + retry + restart recovery + toggle ON/OFF + stale backup restore block).
+- **Frontend Suite (`pnpm run typecheck && pnpm test`):**
+  - **0 TypeScript errors (`tsc --noEmit`)**, **31/31 Vitest tests passed** across 3 files (`tests/frontend.test.tsx`, `tests/auth.test.tsx`, `tests/qa-ipc.test.ts`).
+- **Installed Windows x64 MSVC Smoke Verification (`Hisab_1.0.0_x64-setup.exe`):**
+  - Cross-compiled `Hisab_1.0.0_x64-setup.exe`: **`6,146,045` bytes (`5.86 MiB`)**, SHA-256 `d6a78d8c1a5cc83f18326bb1276e64cecbf876b8ea6aea9568b8d3b3a3baff89` (`hisab-desktop.exe`: `24,308,736` bytes, SHA-256 `cf8a2f4535858ec949bfcf8cc8297eedb3d519e5ebde2eddac89fae2f8da3422` pre-bundle / `9fde8e3f1e7e98cc9ce863c004e9256f6f9804e9d5156c23bf1b0240b0ba28fe` installed NSIS binary).
+  - Silently installed (`/S`, `EXIT=0`) onto the Windows 11 ARM VM, verified clean native initialization to **Schema v10** (`MAX(version)=10, COUNT(*)=10`, `PRAGMA integrity_check=ok`), and verified live via WebView2 DevTools CDP + local loopback R2 server:
+    - Simplified **Business Settings** verified (zero removed buttons, **Storage Usage** + checked attachment toggle present).
+    - Customer ₹5L/₹4L **Reset Ledger** -> `sales = 0`, `rx = 0`, `due = 10,000,000` paise (`1` `"Balance Carried Forward"` row), post-reset ₹30k/₹10k -> `3,000,000 / 1,000,000 / 12,000,000` paise.
+    - 7-record `2026-04-01` **Delete Before Date** -> `sales = 50,000,000`, `rx = 40,000,000`, `due = 10,000,000` (`4` visible rows, row 0 `2026-04-01` `"Balance Carried Forward"` `5,000,000` paise in rendered UI).
+    - **Business Analysis** **FY 2025-26** (`82,000,000` sales / `65,000,000` rx across the 3 test parties), **FY 2026-27** (`23,000,000` / `16,000,000`), **CY 2026** (`105,000,000` / `81,000,000`), `trialBalanced = true`.
+    - Async maintenance reached **`COMPLETED`**, purged stale pre-cleanup R2 archive (`preR2Gone = true`), verified R2 toggle **ON** (`34,614` bytes, `attachmentsIncluded = true`) vs **OFF** (`29,500` bytes `_cloud_db.hisab.enc`, `attachmentsIncluded = false`) while keeping local sanitized backup with attachments (`localBackupCount = 1`, `localAttCount = 1`).
+  - Temporary VM QA directories, loopback state, and scheduled tasks removed after verification.
+- **Remaining Constraints / Not Tested Here:**
+  - `Hisab_1.0.0_x64-setup.exe` remains unsigned (Authenticode `NotSigned`).
+  - Bare-metal Intel/AMD Windows x64 host (`192.168.1.13`) was not reachable over the local network; live Windows testing ran inside the Windows 11 ARM VM under x64 translation, and cloud backup sanitization ran against loopback R2 / mock Drive servers rather than live cloud credentials.
+
+

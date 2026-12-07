@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   ArrowUpDown,
+  CalendarX2,
   FileCheck,
   Loader2,
   Paperclip,
@@ -34,7 +35,11 @@ import { AttachmentViewer } from "../components/AttachmentViewer";
 import { Modal } from "../components/Modal";
 import { SaleTransactionModal } from "../components/SaleTransactionModal";
 import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
-import { ManageCustomerRecordsModal } from "../components/ManageCustomerRecordsModal";
+import {
+  PartyLedgerCleanupModal,
+  type PartyCleanupMode,
+} from "../components/PartyLedgerCleanupModal";
+import { MaintenanceStatusBanner } from "../components/MaintenanceStatusBanner";
 import { TxTypeBadge } from "../components/TxTypeBadge";
 
 export function CustomerDetailPage() {
@@ -73,7 +78,7 @@ export function CustomerDetailPage() {
   // Reverse modal
   const [reverseTxId, setReverseTxId] = useState<string | null>(null);
   const [reverseReason, setReverseReason] = useState("");
-  const [manageRecordsOpen, setManageRecordsOpen] = useState(false);
+  const [cleanupMode, setCleanupMode] = useState<PartyCleanupMode | null>(null);
 
   const { data: detail, isLoading: detailLoading } = useQuery({
     queryKey: ["customer-detail", customerId],
@@ -254,10 +259,19 @@ export function CustomerDetailPage() {
           </button>
           <button
             type="button"
-            onClick={() => setManageRecordsOpen(true)}
+            onClick={() => setCleanupMode("reset")}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-xs font-medium text-foreground"
           >
-            Manage Records
+            <RotateCcw className="w-3.5 h-3.5 text-amber-500" />
+            Reset Ledger &amp; Carry Forward Balance
+          </button>
+          <button
+            type="button"
+            onClick={() => setCleanupMode("cutoff")}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-xs font-medium text-foreground"
+          >
+            <CalendarX2 className="w-3.5 h-3.5 text-rose-500" />
+            Delete Records Before Date
           </button>
           <ExportActionButtons
             onExport={(kind) => {
@@ -275,6 +289,8 @@ export function CustomerDetailPage() {
           />
         </div>
       </div>
+
+      <MaintenanceStatusBanner />
 
       {/* Summary KPIs */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
@@ -720,11 +736,13 @@ export function CustomerDetailPage() {
         />
       )}
 
-      <ManageCustomerRecordsModal
-        open={manageRecordsOpen}
-        onClose={() => setManageRecordsOpen(false)}
+      <PartyLedgerCleanupModal
+        open={Boolean(cleanupMode)}
+        mode={cleanupMode ?? "reset"}
+        onClose={() => setCleanupMode(null)}
         customerId={customer.id}
         customerName={customer.name}
+        financials={financials}
         onChanged={invalidateAll}
       />
     </div>

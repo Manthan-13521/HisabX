@@ -6,10 +6,18 @@ interface ModalProps {
   onClose: () => void;
   title: string;
   maxWidthClass?: string;
+  skipDirtyCheck?: boolean;
   children: ReactNode;
 }
 
-export function Modal({ open, onClose, title, maxWidthClass = "max-w-lg", children }: ModalProps) {
+export function Modal({
+  open,
+  onClose,
+  title,
+  maxWidthClass = "max-w-lg",
+  skipDirtyCheck = false,
+  children,
+}: ModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const warnId = useId();
@@ -19,7 +27,7 @@ export function Modal({ open, onClose, title, maxWidthClass = "max-w-lg", childr
   onCloseRef.current = onClose;
 
   const attemptClose = () => {
-    if (dirtyRef.current) {
+    if (!skipDirtyCheck && dirtyRef.current) {
       setConfirmDiscard(true);
       return;
     }

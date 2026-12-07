@@ -20,7 +20,9 @@ const HISAB_MIGRATION_008_SQL: &str =
     include_str!("../migrations/008_hisab_attachment_fingerprints.sql");
 const HISAB_MIGRATION_009_SQL: &str =
     include_str!("../migrations/009_hisab_cloud_attachment_toggle.sql");
-pub const SCHEMA_VERSION: i64 = 9;
+const HISAB_MIGRATION_010_SQL: &str =
+    include_str!("../migrations/010_hisab_simplified_ledger_maintenance.sql");
+pub const SCHEMA_VERSION: i64 = 10;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -377,6 +379,61 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 )?;
                 let _ = HISAB_MIGRATION_009_SQL;
             }
+            if current_version < 10 {
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute_batch(HISAB_MIGRATION_010_SQL)?;
+                let ensure_col = |table: &str, col: &str, alter_sql: &str| -> AppResult<()> {
+                    let mut st = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+                    let exists = st
+                        .query_map([], |r| r.get::<_, String>(1))?
+                        .flatten()
+                        .any(|c| c == col);
+                    drop(st);
+                    if !exists {
+                        tx.execute_batch(alter_sql)?;
+                    }
+                    Ok(())
+                };
+                ensure_col(
+                    "customers",
+                    "retained_product_sent_paise",
+                    "ALTER TABLE customers ADD COLUMN retained_product_sent_paise INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                ensure_col(
+                    "customers",
+                    "retained_product_received_paise",
+                    "ALTER TABLE customers ADD COLUMN retained_product_received_paise INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                ensure_col(
+                    "customers",
+                    "retained_payment_received_paise",
+                    "ALTER TABLE customers ADD COLUMN retained_payment_received_paise INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                ensure_col(
+                    "customers",
+                    "retained_payment_given_paise",
+                    "ALTER TABLE customers ADD COLUMN retained_payment_given_paise INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                ensure_col(
+                    "cloud_provider_state",
+                    "sanitized_cleanup_pending",
+                    "ALTER TABLE cloud_provider_state ADD COLUMN sanitized_cleanup_pending INTEGER NOT NULL DEFAULT 0 CHECK (sanitized_cleanup_pending IN (0, 1));",
+                )?;
+                ensure_col(
+                    "cloud_provider_state",
+                    "sanitized_target_generation",
+                    "ALTER TABLE cloud_provider_state ADD COLUMN sanitized_target_generation INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO maintenance_job_state (id, phase, status_label, updated_at)
+                     VALUES (1, 'IDLE', 'Maintenance completed', ?1)",
+                    rusqlite::params![now_str],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![10, "010_hisab_simplified_ledger_maintenance", now_str],
+                )?;
+            }
             tx.commit()?;
             Ok(())
         })();
@@ -462,6 +519,12 @@ pub fn seed_defaults(conn: &Connection, initial_password_hash: &str) -> AppResul
             rusqlite::params![prov, now],
         )?;
     }
+
+    conn.execute(
+        "INSERT OR IGNORE INTO maintenance_job_state (id, phase, status_label, updated_at)
+         VALUES (1, 'IDLE', 'Maintenance completed', ?1)",
+        [&now],
+    )?;
 
     Ok(())
 }

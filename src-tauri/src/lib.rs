@@ -924,6 +924,22 @@ fn cmd_validate_and_restore_backup(
             .join(format!(".hisab-pre-restore-stage-{}", uuid::Uuid::new_v4()));
         let res = (|| -> error::AppResult<PathBuf> {
             let verified = backup::stage_pre_restore_backup(&state.paths, &folder, &stage_dir)?;
+            if active_gen > 0 && !allow_pre_cleanup_restore.unwrap_or(false) {
+                let staged_db = verified.join("hisab.db");
+                if staged_db.exists() {
+                    let conn = rusqlite::Connection::open_with_flags(
+                        &staged_db,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )?;
+                    let pre_gen = services::data_management::get_cleanup_generation(&conn);
+                    if pre_gen < active_gen {
+                        return Err(error::AppError::Conflict(format!(
+                            "This pre-restore snapshot belongs to an older pre-cleanup generation (snapshot gen {}, active gen {}). Restoring it would reintroduce permanently deleted records.",
+                            pre_gen, active_gen
+                        )));
+                    }
+                }
+            }
             state.restore_from_backup_folder(&verified)
         })();
         let _ = std::fs::remove_dir_all(&stage_dir);
@@ -1548,18 +1564,63 @@ fn cmd_preview_data_cleanup(
         .map_err(|e| e.to_ipc_string())
 }
 
+fn execute_data_cleanup_inner(
+    state: &AppState,
+    token: &str,
+    request: services::data_management::CleanupExecuteRequest,
+) -> Result<services::data_management::CleanupExecuteResult, String> {
+    state
+        .with_conn(|conn| {
+            let account_id = auth::require_session(conn, token)?;
+            services::data_management::execute_cleanup(conn, &state.paths, &account_id, request)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
 #[tauri::command]
 fn cmd_execute_data_cleanup(
     token: String,
     request: services::data_management::CleanupExecuteRequest,
-    state: tauri::State<AppState>,
+    app: tauri::AppHandle,
 ) -> Result<services::data_management::CleanupExecuteResult, String> {
+    let state = app.state::<AppState>();
+    let result = execute_data_cleanup_inner(&state, &token, request)?;
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_clone.state::<AppState>();
+        if let Err(err) = services::maintenance::run_pending_maintenance(&st) {
+            tracing::warn!("Background automatic maintenance warning: {err}");
+        }
+    });
+    Ok(result)
+}
+
+#[tauri::command]
+fn cmd_get_maintenance_status(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<services::maintenance::MaintenanceStatusView, String> {
     state
         .with_conn(|conn| {
-            let account_id = auth::require_session(conn, &token)?;
-            services::data_management::execute_cleanup(conn, &state.paths, &account_id, request)
+            auth::require_session(conn, &token)?;
+            services::maintenance::get_maintenance_status(conn)
         })
         .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+async fn cmd_retry_maintenance(
+    token: String,
+    app: tauri::AppHandle,
+) -> Result<services::maintenance::MaintenanceStatusView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        st.with_conn(|conn| auth::require_session(conn, &token))
+            .map_err(|e| e.to_ipc_string())?;
+        services::maintenance::run_pending_maintenance(&st).map_err(|e| e.to_ipc_string())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -1761,6 +1822,16 @@ pub fn run() {
                 .map_err(|e| format!("Failed to initialize backend state: {e}"))?;
             app.manage(state);
 
+            let maint_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                use tauri::Manager;
+                let st = maint_handle.state::<AppState>();
+                if let Err(err) = services::maintenance::run_pending_maintenance(&st) {
+                    tracing::warn!("Startup resumable maintenance warning: {err}");
+                }
+            });
+
             let app_handle = app.handle().clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(3));
@@ -1905,6 +1976,8 @@ pub fn run() {
             cmd_check_attachment_duplicates,
             cmd_check_duplicate_payment,
             cmd_run_maintenance_scheduler,
+            cmd_get_maintenance_status,
+            cmd_retry_maintenance,
             ];
             handler(invoke)
         })
@@ -1939,10 +2012,10 @@ mod privileged_command_tests {
         ).unwrap();
         let app = tauri::test::mock_app();
         app.manage(state);
-        let cleanup = cmd_execute_data_cleanup(String::new(), CleanupExecuteRequest {
+        let cleanup = execute_data_cleanup_inner(app.state::<AppState>().inner(), "", CleanupExecuteRequest {
             preview_id: "unused-test-preview".into(), pin: "unused-test-pin".into(),
             confirmation_phrase: CONFIRMATION_PHRASE.into(), acknowledge_backup_copies: true,
-        }, app.state()).unwrap_err();
+        }).unwrap_err();
         let payment = cmd_create_payment(String::new(), CreatePaymentInput {
             customer_id: "unused-test-party".into(), payment_type: "received".into(),
             payment_method: "cash".into(), amount_paise: 100, reference_no: "".into(),

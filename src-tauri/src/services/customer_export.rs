@@ -483,13 +483,21 @@ fn build_customer_history_report(
             _ => {}
         }
 
+        let friendly_label = if matches!(doc_kind.as_str(), "OPENING_RECEIVABLE" | "OPENING_PAYABLE")
+            && notes.contains("Balance Carried Forward")
+        {
+            "Balance Carried Forward".to_string()
+        } else {
+            friendly_tx_label(&category, &tx_type, &doc_kind).to_string()
+        };
+
         ledger_entries.push(CustomerLedgerEntry {
             tx_id,
             tx_date,
             category: category.clone(),
             transaction_type: tx_type.clone(),
             doc_kind: doc_kind.clone(),
-            friendly_label: friendly_tx_label(&category, &tx_type, &doc_kind).to_string(),
+            friendly_label,
             invoice_number,
             payment_method,
             reference_no,

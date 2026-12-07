@@ -21,11 +21,14 @@ import * as invoiceExports from "../src/lib/ipc";
 import { AnalyticsPage } from "../src/pages/AnalyticsPage";
 import { SettingsPage } from "../src/pages/SettingsPage";
 import { LoginPage } from "../src/pages/LoginPage";
+import { MaintenanceStatusBanner } from "../src/components/MaintenanceStatusBanner";
 import { ShortcutsProvider } from "../src/lib/shortcuts";
 import {
   buildLedgerDisplayRows,
   friendlyTxTypeLabel,
   resolveDatePreset,
+  resolveSpecificCalendarYear,
+  resolveSpecificFinancialYear,
   txTypeVisuals,
 } from "../src/lib/ledgerDisplay";
 import {
@@ -634,6 +637,96 @@ function installDefaultInvokeMocks() {
         return Promise.resolve([]);
       case "cmd_list_pre_restores":
         return Promise.resolve([]);
+      case "cmd_get_maintenance_status":
+        return Promise.resolve({
+          phase: "IDLE",
+          statusLabel: "Idle",
+          targetCleanupGeneration: 0,
+          pendingAttachments: false,
+          pendingOptimize: false,
+          pendingLocalBackup: false,
+          pendingCloudBackup: false,
+          cloudCleanupPending: false,
+          lastError: null,
+          startedAt: null,
+          updatedAt: "2026-12-07T10:35:00Z",
+          completedAt: null,
+        });
+      case "cmd_retry_maintenance":
+        return Promise.resolve({
+          phase: "COMPLETED",
+          statusLabel: "Maintenance completed",
+          targetCleanupGeneration: 1,
+          pendingAttachments: false,
+          pendingOptimize: false,
+          pendingLocalBackup: false,
+          pendingCloudBackup: false,
+          cloudCleanupPending: false,
+          lastError: null,
+          startedAt: "2026-12-07T10:35:00Z",
+          updatedAt: "2026-12-07T10:36:00Z",
+          completedAt: "2026-12-07T10:36:00Z",
+        });
+      case "cmd_get_customer_data_status":
+        return Promise.resolve({
+          customerId: "cust_1",
+          customerName: "Rajeshwari Traders",
+          currentDuePaise: 386000,
+          legalHold: false,
+          legalHoldReason: "",
+          activeTxCount: 2,
+          oldestTxDate: "2026-01-05",
+          newestTxDate: "2026-12-03",
+          protectedGstTxCount: 0,
+          canFreshZeroReset: true,
+          canPermanentDelete: true,
+          blockers: [],
+        });
+      case "cmd_preview_data_cleanup": {
+        const req = (args as { request?: { operation?: string; cutoffDate?: string } })?.request;
+        const isCutoff = req?.operation === "DELETE_CUSTOMER_BEFORE_DATE";
+        return Promise.resolve({
+          previewId: "prev_1",
+          snapshotHash: "snap_1",
+          expiresAt: "2099-01-01T00:00:00Z",
+          operation: req?.operation ?? "RESET_CUSTOMER_LEDGER",
+          scopeLabel: isCutoff ? `Rajeshwari Traders (before ${req?.cutoffDate ?? "2026-04-01"})` : "Rajeshwari Traders",
+          canExecute: true,
+          blockers: [],
+          warnings: [],
+          targetCustomerName: "Rajeshwari Traders",
+          beforeBalancePaise: 386000,
+          afterBalancePaise: 386000,
+          transactionsToDelete: 2,
+          transactionItemsToDelete: 2,
+          expensesToDelete: 0,
+          attachmentsToUnreference: 1,
+          partiesToDelete: 0,
+          protectedTxSkipped: 0,
+          summaryAmountPaise: 386000,
+          estimatedDbBytesReclaimable: 4096,
+          estimatedAttachmentBytesReclaimable: 16384,
+          reportImpactNote: "Business financial totals will remain unchanged.",
+        });
+      }
+      case "cmd_execute_data_cleanup":
+        return Promise.resolve({
+          auditId: "aud_1",
+          operation: "RESET_CUSTOMER_LEDGER",
+          cleanupGeneration: 1,
+          deletedTransactions: 2,
+          deletedExpenses: 0,
+          deletedParties: 0,
+          protectedRecordsRetained: 0,
+          attachmentsQueuedForDeletion: 1,
+          attachmentsFilesRemoved: 0,
+          bytesReclaimed: 0,
+          beforeBalancePaise: 386000,
+          afterBalancePaise: 386000,
+          integrityVerified: true,
+          trialBalanceOk: true,
+          balanceMismatches: 0,
+        });
       case "cmd_get_data_management_overview":
         return Promise.resolve({
           dbSizeBytes: 102400,
@@ -1262,4 +1355,255 @@ it("renders Backup Settings toggle, Once daily cadence, live Storage Usage, and 
   expect(await screen.findByText(/Attachment file not available on this device/i)).toBeInTheDocument();
   expect(screen.getByText(/missing_db_only\.pdf/)).toBeInTheDocument();
   expect(screen.getByText(/deadbeef1234/)).toBeInTheDocument();
+});
+
+describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & maintenance status", () => {
+  it("computes Financial Year and Calendar Year date boundaries accurately", () => {
+    // 31 March belongs to FY ending 31 March; 1 April rolls into next FY
+    expect(resolveDatePreset("this_fy", 4, "2026-03-31")).toEqual({
+      startDate: "2025-04-01",
+      endDate: "2026-03-31",
+    });
+    expect(resolveDatePreset("this_fy", 4, "2026-04-01")).toEqual({
+      startDate: "2026-04-01",
+      endDate: "2027-03-31",
+    });
+    expect(resolveDatePreset("prev_fy", 4, "2026-04-01")).toEqual({
+      startDate: "2025-04-01",
+      endDate: "2026-03-31",
+    });
+
+    // Calendar year boundaries 31 Dec vs 1 Jan
+    expect(resolveDatePreset("this_year", 4, "2026-12-31")).toEqual({
+      startDate: "2026-01-01",
+      endDate: "2026-12-31",
+    });
+    expect(resolveDatePreset("this_year", 4, "2027-01-01")).toEqual({
+      startDate: "2027-01-01",
+      endDate: "2027-12-31",
+    });
+    expect(resolveDatePreset("prev_year", 4, "2027-01-01")).toEqual({
+      startDate: "2026-01-01",
+      endDate: "2026-12-31",
+    });
+
+    expect(resolveSpecificFinancialYear(2025, 4)).toEqual({
+      startDate: "2025-04-01",
+      endDate: "2026-03-31",
+    });
+    expect(resolveSpecificCalendarYear(2026)).toEqual({
+      startDate: "2026-01-01",
+      endDate: "2026-12-31",
+    });
+
+    // Carry-forward label displays distinctly from Opening Balance
+    expect(
+      txTypeVisuals({
+        category: "OPENING",
+        transactionType: "sent",
+        docKind: "OPENING_RECEIVABLE",
+        isReversed: false,
+        notes: "Balance Carried Forward",
+      }).label,
+    ).toBe("Balance Carried Forward");
+    expect(
+      txTypeVisuals({
+        category: "OPENING",
+        transactionType: "sent",
+        docKind: "OPENING_RECEIVABLE",
+        isReversed: false,
+        notes: "Opening Balance",
+      }).label,
+    ).toBe("Opening Balance");
+  });
+
+  it("removes the six manual maintenance buttons from Settings while keeping Storage Usage & cloud toggle", async () => {
+    wrap(<SettingsPage />);
+    expect(await screen.findByText(/Cloud Backup & Recovery/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Storage Usage/i).length).toBeGreaterThan(0);
+    expect(screen.getByRole("switch", { name: "Include Attachments in Cloud Backups" })).toBeInTheDocument();
+
+    const removedButtons = [
+      "Delete Records Before Date",
+      "Close Financial Year / Period",
+      "Clean Settled Parties",
+      "Clean Unnecessary Files",
+      "Optimize Database (VACUUM)",
+      "Replace Backups with Sanitized Backup",
+    ];
+    for (const label of removedButtons) {
+      expect(screen.queryByRole("button", { name: new RegExp(label, "i") })).toBeNull();
+    }
+  });
+
+  it("renders Reset Ledger & Delete Records Before Date on Customer/Supplier page with preview disclosures", async () => {
+    const baseImpl = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "cmd_get_customer_detail") {
+        return {
+          customer: {
+            id: "sup_1",
+            name: "Apex Copper Mills",
+            phone: "9900112233",
+            businessName: "Apex Copper",
+            gstNumber: "",
+            address: "Industrial Estate",
+            notes: "",
+            openingBalancePaise: 0,
+            totalPurchasePaise: 50000000,
+            totalPaidPaise: 40000000,
+            currentDuePaise: -10000000,
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-05-05T00:00:00Z",
+          },
+          financials: {
+            productSentPaise: 0,
+            productReceivedPaise: 50000000,
+            paymentReceivedPaise: 0,
+            paymentGivenPaise: 40000000,
+            openingBalancePaise: 0,
+            adjustmentsNetPaise: 0,
+            currentBalancePaise: -10000000,
+          },
+        };
+      }
+      if (cmd === "cmd_list_transactions") {
+        return {
+          data: [
+            {
+              id: "tx_cf_1",
+              customerId: "sup_1",
+              txDate: "2026-04-01",
+              transactionType: "received",
+              category: "OPENING",
+              docKind: "OPENING_PAYABLE",
+              amountPaise: 10000000,
+              freightPaise: 0,
+              paidAmountPaise: 0,
+              paymentMethod: "credit",
+              referenceNo: "RESET-01",
+              notes: "Balance Carried Forward",
+              attachmentCount: 0,
+              primaryAttachmentId: null,
+              isReversed: false,
+              reversalOfTxId: null,
+              totalDirectCostPaise: 0,
+              grossProfitPaise: 0,
+              costStatus: "NONE",
+              linkedInvoiceNumber: null,
+              items: [],
+              createdAt: "2026-04-01T00:00:00Z",
+            },
+          ],
+          total: 1,
+          page: 1,
+          limit: 50,
+          totalPages: 1,
+        };
+      }
+      if (cmd === "cmd_preview_data_cleanup") {
+        const req = (args?.request ?? {}) as { operation?: string; cutoffDate?: string };
+        return {
+          previewId: "prev_sup",
+          snapshotHash: "snap_sup",
+          expiresAt: "2099-01-01T00:00:00Z",
+          operation: req.operation ?? "RESET_CUSTOMER_LEDGER",
+          scopeLabel: "Apex Copper Mills",
+          canExecute: false,
+          blockers: ["2 GST-protected transaction(s) cannot be deleted under statutory retention rules."],
+          warnings: [],
+          targetCustomerName: "Apex Copper Mills",
+          beforeBalancePaise: -10000000,
+          afterBalancePaise: -10000000,
+          transactionsToDelete: 0,
+          transactionItemsToDelete: 0,
+          expensesToDelete: 0,
+          attachmentsToUnreference: 0,
+          partiesToDelete: 0,
+          protectedTxSkipped: 2,
+          summaryAmountPaise: 10000000,
+          estimatedDbBytesReclaimable: 0,
+          estimatedAttachmentBytesReclaimable: 0,
+          reportImpactNote: "Business financial totals will remain unchanged.",
+        };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    wrap(
+      <Routes>
+        <Route path="/customers/:customerId" element={<CustomerDetailPage />} />
+      </Routes>,
+      "/customers/sup_1",
+    );
+
+    expect(await screen.findByText("Apex Copper Mills")).toBeInTheDocument();
+    expect(screen.getAllByText("Balance Carried Forward").length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Payable/i).length).toBeGreaterThan(0);
+
+    const resetBtn = screen.getByRole("button", { name: /Reset Ledger & Carry Forward Balance/i });
+    const cutoffBtn = screen.getByRole("button", { name: /Delete Records Before Date/i });
+    expect(resetBtn).toBeInTheDocument();
+    expect(cutoffBtn).toBeInTheDocument();
+
+    // Open Reset modal and verify restriction + disclosures
+    fireEvent.click(resetBtn);
+    expect(await screen.findByText(/Deletion Blocked/i)).toBeInTheDocument();
+    expect(screen.getByText(/2 GST-protected transaction/i)).toBeInTheDocument();
+    expect(screen.getByText(/Selected Supplier/i)).toBeInTheDocument();
+    expect(screen.getByText(/Protected Records Retained/i)).toBeInTheDocument();
+    expect(screen.getByText(/Financial Totals Unchanged:/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Permanently Reset Ledger/i })).toBeNull();
+  });
+
+  it("renders Financial Year (FY) and This Year presets on AnalyticsPage and passes FY/CY boundaries", async () => {
+    wrap(<AnalyticsPage />);
+    const periodSelect = await screen.findByLabelText("Analysis period");
+    expect(screen.getByRole("option", { name: /Financial Year \(FY\)/i })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /This Year \(Jan–Dec\)/i })).toBeInTheDocument();
+
+    fireEvent.change(periodSelect, { target: { value: "this_year" } });
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(
+        "cmd_get_analysis",
+        expect.objectContaining({
+          filter: expect.objectContaining({
+            startDate: expect.stringMatching(/^\d{4}-01-01$/),
+            endDate: expect.stringMatching(/^\d{4}-12-31$/),
+          }),
+        }),
+      ),
+    );
+  });
+
+  it("surfaces Backup cleanup pending in MaintenanceStatusBanner rather than false completion", async () => {
+    const baseImpl = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, args: unknown) => {
+      if (cmd === "cmd_get_maintenance_status") {
+        return {
+          phase: "BACKUP_CLEANUP_PENDING",
+          statusLabel: "Backup cleanup pending",
+          targetCleanupGeneration: 3,
+          pendingAttachments: false,
+          pendingOptimize: false,
+          pendingLocalBackup: false,
+          pendingCloudBackup: true,
+          cloudCleanupPending: true,
+          lastError: "Cloud offline during cleanup retry",
+          startedAt: "2026-12-07T10:35:00Z",
+          updatedAt: "2026-12-07T10:36:00Z",
+          completedAt: null,
+        };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    wrap(<MaintenanceStatusBanner />);
+    expect(await screen.findByText("Backup cleanup pending")).toBeInTheDocument();
+    expect(screen.queryByText("Maintenance completed")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Retry Backup Cleanup/i }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("cmd_retry_maintenance", expect.anything()),
+    );
+  });
 });

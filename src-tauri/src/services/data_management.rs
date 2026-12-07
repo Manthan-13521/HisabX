@@ -209,6 +209,7 @@ pub struct CleanupExecuteResult {
     pub deleted_transactions: i64,
     pub deleted_expenses: i64,
     pub deleted_parties: i64,
+    pub protected_records_retained: i64,
     pub attachments_queued_for_deletion: i64,
     pub attachments_files_removed: i64,
     pub bytes_reclaimed: u64,
@@ -992,11 +993,16 @@ pub fn preview_cleanup(
                     "{} protected transaction(s) cannot be deleted.",
                     protected_tx_skipped
                 ));
+            } else if transactions_to_delete == 0 && protected_tx_skipped > 0 {
+                blockers.push(format!(
+                    "All {} transaction(s) for '{}' are protected by statutory retention or legal hold and cannot be deleted.",
+                    protected_tx_skipped, status.customer_name
+                ));
             }
-            if protected_tx_skipped > 0 {
+            if protected_tx_skipped > 0 && transactions_to_delete > 0 {
                 warnings.push(format!(
-                    "{} transaction(s) within the configured retention period will be preserved.",
-                    protected_tx_skipped
+                    "{} protected transaction(s) within the configured retention period will be retained (only {} eligible record(s) will be deleted).",
+                    protected_tx_skipped, transactions_to_delete
                 ));
             }
 
@@ -1284,14 +1290,16 @@ pub fn preview_cleanup(
 }
 
 /// Summarizes eligible non-reversed, non-opening transactions into `historical_tx_daily_summaries`
+/// and `historical_party_daily_summaries`, returns per-customer deleted counter deltas
+/// `(product_sent, product_received, payment_received, payment_given)`,
 /// and deletes all `tx_ids` safely (clearing `reversal_of_tx_id` self-FKs first).
 fn summarize_and_delete_transactions(
     tx: &Connection,
     tx_ids: &[String],
     now_str: &str,
-) -> AppResult<(i64, Vec<String>)> {
+) -> AppResult<(i64, Vec<String>, BTreeMap<String, (i64, i64, i64, i64)>)> {
     if tx_ids.is_empty() {
-        return Ok((0, Vec::new()));
+        return Ok((0, Vec::new(), BTreeMap::new()));
     }
 
     #[derive(Default)]
@@ -1316,17 +1324,32 @@ fn summarize_and_delete_transactions(
         igst_paise: i64,
     }
 
+    #[derive(Default)]
+    struct PartyDayBucket {
+        customer_name: String,
+        sales_sent_amount_paise: i64,
+        products_received_amount_paise: i64,
+        payments_received_paise: i64,
+        payments_given_paise: i64,
+        adj_receivable_paise: i64,
+        adj_payable_paise: i64,
+    }
+
     let mut buckets: BTreeMap<(String, String), DayBucket> = BTreeMap::new();
+    let mut party_buckets: BTreeMap<(String, String), PartyDayBucket> = BTreeMap::new();
+    let mut party_deltas: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new();
     let mut attachment_ids = Vec::new();
     let mut total_summary_amount = 0i64;
 
     let mut st_tx = tx.prepare_cached(
-        "SELECT tx_date, category, transaction_type, doc_kind,
-                amount_paise, paid_amount_paise, outward_freight_paise,
-                cgst_paise, sgst_paise, igst_paise, subtotal_paise,
-                payment_method, receipt_attachment_id, is_reversed,
-                total_direct_cost_paise
-         FROM transactions WHERE id = ?1",
+        "SELECT t.customer_id, c.name, t.tx_date, t.category, t.transaction_type, t.doc_kind,
+                t.amount_paise, t.paid_amount_paise, t.outward_freight_paise,
+                t.cgst_paise, t.sgst_paise, t.igst_paise, t.subtotal_paise,
+                t.payment_method, t.receipt_attachment_id, t.is_reversed,
+                t.total_direct_cost_paise, t.reference_no
+         FROM transactions t
+         JOIN customers c ON c.id = t.customer_id
+         WHERE t.id = ?1",
     )?;
     let mut st_items = tx.prepare_cached(
         "SELECT
@@ -1341,6 +1364,8 @@ fn summarize_and_delete_transactions(
             String,
             String,
             String,
+            String,
+            String,
             i64,
             i64,
             i64,
@@ -1352,6 +1377,7 @@ fn summarize_and_delete_transactions(
             Option<String>,
             i64,
             i64,
+            String,
         )> = st_tx
             .query_row(
                 [tid],
@@ -1372,11 +1398,16 @@ fn summarize_and_delete_transactions(
                         r.get(12)?,
                         r.get(13)?,
                         r.get(14)?,
+                        r.get(15)?,
+                        r.get(16)?,
+                        r.get(17)?,
                     ))
                 },
             )
             .optional()?;
         let Some((
+            cid,
+            cname,
             tx_date,
             cat,
             ttype,
@@ -1392,6 +1423,7 @@ fn summarize_and_delete_transactions(
             att_id,
             is_rev,
             direct_cost,
+            ref_no,
         )) = row
         else {
             continue;
@@ -1405,6 +1437,13 @@ fn summarize_and_delete_transactions(
         total_summary_amount = total_summary_amount.saturating_add(amt);
         let pm_key = pm.unwrap_or_default().trim().to_lowercase();
         let fp_date = tx_date.clone();
+        let pb = party_buckets
+            .entry((cid.clone(), tx_date.clone()))
+            .or_insert_with(|| PartyDayBucket {
+                customer_name: cname.clone(),
+                ..Default::default()
+            });
+        let pd = party_deltas.entry(cid.clone()).or_insert((0, 0, 0, 0));
         let b = buckets.entry((tx_date, pm_key)).or_default();
         match (cat.as_str(), ttype.as_str(), doc_kind.as_str()) {
             ("SALE", "sent", _) => {
@@ -1417,6 +1456,10 @@ fn summarize_and_delete_transactions(
                 b.cgst_paise += cgst;
                 b.sgst_paise += sgst;
                 b.igst_paise += igst;
+                pb.sales_sent_amount_paise += amt;
+                pb.payments_received_paise += paid;
+                pd.0 += amt;
+                pd.2 += paid;
                 let (costed, uncosted): (i64, i64) = st_items.query_row(
                     [tid],
                     |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1428,44 +1471,42 @@ fn summarize_and_delete_transactions(
                 b.products_received_count += 1;
                 b.products_received_amount_paise += amt;
                 b.products_received_paid_paise += paid;
+                pb.products_received_amount_paise += amt;
+                pb.payments_given_paise += paid;
+                pd.1 += amt;
+                pd.3 += paid;
             }
             ("PAYMENT", "received", _) => {
                 b.payments_received_paise += amt;
-                if let Ok((cid, ref_no)) = tx.query_row(
-                    "SELECT customer_id, reference_no FROM transactions WHERE id = ?1",
-                    [tid],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                ) {
-                    let fp = crate::storage::compute_payment_fingerprint(&cid, amt, &fp_date, &ref_no);
-                    let exp_at = (Utc::now() + Duration::days(730)).to_rfc3339();
-                    let _ = tx.execute(
-                        "INSERT INTO historical_payment_fingerprints (id, fingerprint_hash, tx_date, amount_paise, expires_at, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![Uuid::new_v4().to_string(), fp, fp_date, amt, exp_at, now_str],
-                    );
-                }
+                pb.payments_received_paise += amt;
+                pd.2 += amt;
+                let fp = crate::storage::compute_payment_fingerprint(&cid, amt, &fp_date, &ref_no);
+                let exp_at = (Utc::now() + Duration::days(730)).to_rfc3339();
+                let _ = tx.execute(
+                    "INSERT INTO historical_payment_fingerprints (id, fingerprint_hash, tx_date, amount_paise, expires_at, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![Uuid::new_v4().to_string(), fp, fp_date, amt, exp_at, now_str],
+                );
             }
             ("PAYMENT", "paid" | "sent", _) => {
                 b.payments_given_paise += amt;
-                if let Ok((cid, ref_no)) = tx.query_row(
-                    "SELECT customer_id, reference_no FROM transactions WHERE id = ?1",
-                    [tid],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                ) {
-                    let fp = crate::storage::compute_payment_fingerprint(&cid, amt, &fp_date, &ref_no);
-                    let exp_at = (Utc::now() + Duration::days(730)).to_rfc3339();
-                    let _ = tx.execute(
-                        "INSERT INTO historical_payment_fingerprints (id, fingerprint_hash, tx_date, amount_paise, expires_at, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![Uuid::new_v4().to_string(), fp, fp_date, amt, exp_at, now_str],
-                    );
-                }
+                pb.payments_given_paise += amt;
+                pd.3 += amt;
+                let fp = crate::storage::compute_payment_fingerprint(&cid, amt, &fp_date, &ref_no);
+                let exp_at = (Utc::now() + Duration::days(730)).to_rfc3339();
+                let _ = tx.execute(
+                    "INSERT INTO historical_payment_fingerprints (id, fingerprint_hash, tx_date, amount_paise, expires_at, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![Uuid::new_v4().to_string(), fp, fp_date, amt, exp_at, now_str],
+                );
             }
             (_, _, "ADJ_RECEIVABLE") => {
                 b.adj_receivable_paise += amt;
+                pb.adj_receivable_paise += amt;
             }
             (_, _, "ADJ_PAYABLE") => {
                 b.adj_payable_paise += amt;
+                pb.adj_payable_paise += amt;
             }
             _ => {}
         }
@@ -1538,6 +1579,43 @@ fn summarize_and_delete_transactions(
         )?;
     }
 
+    for ((cid, sdate), pb) in party_buckets {
+        let epoch = ist_start_of_day_epoch_ms(&sdate)?;
+        let pid = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO historical_party_daily_summaries (
+                id, customer_id, customer_name, summary_date, summary_date_epoch_ms,
+                sales_sent_amount_paise, products_received_amount_paise,
+                payments_received_paise, payments_given_paise,
+                adj_receivable_paise, adj_payable_paise,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+             ON CONFLICT(customer_id, summary_date) DO UPDATE SET
+                customer_name = excluded.customer_name,
+                sales_sent_amount_paise = sales_sent_amount_paise + excluded.sales_sent_amount_paise,
+                products_received_amount_paise = products_received_amount_paise + excluded.products_received_amount_paise,
+                payments_received_paise = payments_received_paise + excluded.payments_received_paise,
+                payments_given_paise = payments_given_paise + excluded.payments_given_paise,
+                adj_receivable_paise = adj_receivable_paise + excluded.adj_receivable_paise,
+                adj_payable_paise = adj_payable_paise + excluded.adj_payable_paise,
+                updated_at = excluded.updated_at",
+            params![
+                pid,
+                cid,
+                pb.customer_name,
+                sdate,
+                epoch,
+                pb.sales_sent_amount_paise,
+                pb.products_received_amount_paise,
+                pb.payments_received_paise,
+                pb.payments_given_paise,
+                pb.adj_receivable_paise,
+                pb.adj_payable_paise,
+                now_str
+            ],
+        )?;
+    }
+
     // Consolidate linked accounting journals BEFORE deleting operational rows
     let _jcons = consolidate_journals_for_sources_in_tx(tx, tx_ids, now_str)?;
 
@@ -1564,7 +1642,7 @@ fn summarize_and_delete_transactions(
          DELETE FROM _cleanup_tx_ids;",
     )?;
 
-    Ok((total_summary_amount, attachment_ids))
+    Ok((total_summary_amount, attachment_ids, party_deltas))
 }
 
 fn summarize_and_delete_expenses(
@@ -1683,7 +1761,7 @@ fn reconcile_customer_carry_forward(
                 'OPENING', 'opening', ?5, 0,
                 0, 0, 0,
                 0, 0, 0, 0,
-                NULL, '', 'Carried-forward opening balance after ledger cleanup', NULL,
+                NULL, '', 'Balance Carried Forward', NULL,
                 ?6, ?7, 0, NULL,
                 0, 0, 'NOT_APPLICABLE',
                 ?8, ?8
@@ -1700,6 +1778,13 @@ fn reconcile_customer_carry_forward(
             ],
         )?;
     }
+
+    let (retained_purchase, retained_paid): (i64, i64) = tx.query_row(
+        "SELECT retained_product_sent_paise, retained_payment_received_paise
+         FROM customers WHERE id = ?1",
+        [customer_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
 
     let (tot_purchase, tot_paid): (i64, i64) = tx.query_row(
         "SELECT
@@ -1721,7 +1806,13 @@ fn reconcile_customer_carry_forward(
              total_paid_paise = ?3,
              updated_at = ?4
          WHERE id = ?5",
-        params![needed_opening, tot_purchase, tot_paid, now_str, customer_id],
+        params![
+            needed_opening,
+            retained_purchase + tot_purchase,
+            retained_paid + tot_paid,
+            now_str,
+            customer_id
+        ],
     )?;
 
     let post_fin = compute_customer_financials(tx, customer_id)?.current_balance_paise;
@@ -1819,6 +1910,7 @@ pub fn execute_cleanup(
         deleted_transactions,
         deleted_expenses,
         deleted_parties,
+        protected_records_retained,
         attachments_queued_for_deletion,
         before_balance_paise,
         after_balance_paise,
@@ -1900,10 +1992,34 @@ pub fn execute_cleanup(
                 let eval = evaluate_tx_scope(&tx, Some(cid), None, cutoff, None, false)?;
                 prot_count = eval.protected_skipped;
                 del_tx_count = eval.eligible_tx_ids.len() as i64;
-                let (sa, atts) =
+                let (sa, atts, party_deltas) =
                     summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
                 sum_amt = sa;
                 all_att_ids.extend(atts);
+                if op == "DELETE_CUSTOMER_BEFORE_DATE" {
+                    let (ds, dr, dpi, dpo) = party_deltas.get(cid).copied().unwrap_or((0, 0, 0, 0));
+                    tx.execute(
+                        "UPDATE customers
+                         SET retained_product_sent_paise = retained_product_sent_paise + ?1,
+                             retained_product_received_paise = retained_product_received_paise + ?2,
+                             retained_payment_received_paise = retained_payment_received_paise + ?3,
+                             retained_payment_given_paise = retained_payment_given_paise + ?4
+                         WHERE id = ?5",
+                        params![ds, dr, dpi, dpo, cid],
+                    )?;
+                } else {
+                    // Complete ledger reset zeroes customer page counters while Business Analysis
+                    // retains full totals via historical_tx_daily_summaries & historical_party_daily_summaries.
+                    tx.execute(
+                        "UPDATE customers
+                         SET retained_product_sent_paise = 0,
+                             retained_product_received_paise = 0,
+                             retained_payment_received_paise = 0,
+                             retained_payment_given_paise = 0
+                         WHERE id = ?1",
+                        [cid],
+                    )?;
+                }
                 reconcile_customer_carry_forward(&tx, cid, &carry_date, &now_str)?;
                 after_bal = tx.query_row(
                     "SELECT current_due_paise FROM customers WHERE id = ?1",
@@ -1915,7 +2031,7 @@ pub fn execute_cleanup(
                 let cid = parsed_req.customer_id.as_deref().unwrap();
                 let eval = evaluate_tx_scope(&tx, Some(cid), None, None, None, false)?;
                 del_tx_count = eval.eligible_tx_ids.len() as i64;
-                let (sa, atts) =
+                let (sa, atts, _) =
                     summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
                 sum_amt = sa;
                 all_att_ids.extend(atts);
@@ -1940,7 +2056,7 @@ pub fn execute_cleanup(
                 for cid in party_ids {
                     let eval = evaluate_tx_scope(&tx, Some(&cid), None, None, None, false)?;
                     del_tx_count += eval.eligible_tx_ids.len() as i64;
-                    let (sa, atts) =
+                    let (sa, atts, _) =
                         summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
                     sum_amt = sum_amt.saturating_add(sa);
                     all_att_ids.extend(atts);
@@ -1966,7 +2082,7 @@ pub fn execute_cleanup(
                     }
                 }
                 del_tx_count = eval.eligible_tx_ids.len() as i64;
-                let (sa, atts) =
+                let (sa, atts, party_deltas) =
                     summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
                 sum_amt = sum_amt.saturating_add(sa);
                 all_att_ids.extend(atts);
@@ -1978,6 +2094,16 @@ pub fn execute_cleanup(
                 all_att_ids.extend(eatts);
 
                 for cid in &affected_customers {
+                    let (ds, dr, dpi, dpo) = party_deltas.get(cid).copied().unwrap_or((0, 0, 0, 0));
+                    tx.execute(
+                        "UPDATE customers
+                         SET retained_product_sent_paise = retained_product_sent_paise + ?1,
+                             retained_product_received_paise = retained_product_received_paise + ?2,
+                             retained_payment_received_paise = retained_payment_received_paise + ?3,
+                             retained_payment_given_paise = retained_payment_given_paise + ?4
+                         WHERE id = ?5",
+                        params![ds, dr, dpi, dpo, cid],
+                    )?;
                     reconcile_customer_carry_forward(&tx, cid, cutoff, &now_str)?;
                 }
             }
@@ -2004,7 +2130,7 @@ pub fn execute_cleanup(
                     }
                 }
                 del_tx_count = eval.eligible_tx_ids.len() as i64;
-                let (sa, atts) =
+                let (sa, atts, party_deltas) =
                     summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
                 sum_amt = sum_amt.saturating_add(sa);
                 all_att_ids.extend(atts);
@@ -2017,6 +2143,16 @@ pub fn execute_cleanup(
                 all_att_ids.extend(eatts);
 
                 for cid in &affected_customers {
+                    let (ds, dr, dpi, dpo) = party_deltas.get(cid).copied().unwrap_or((0, 0, 0, 0));
+                    tx.execute(
+                        "UPDATE customers
+                         SET retained_product_sent_paise = retained_product_sent_paise + ?1,
+                             retained_product_received_paise = retained_product_received_paise + ?2,
+                             retained_payment_received_paise = retained_payment_received_paise + ?3,
+                             retained_payment_given_paise = retained_payment_given_paise + ?4
+                         WHERE id = ?5",
+                        params![ds, dr, dpi, dpo, cid],
+                    )?;
                     reconcile_customer_carry_forward(&tx, cid, end, &now_str)?;
                 }
 
@@ -2349,6 +2485,67 @@ pub fn execute_cleanup(
             params![req.preview_id, preview_check.preview_id],
         )?;
 
+        // Persist automatic maintenance state atomically with the deletion commit so
+        // interrupted attachment cleanup, DB optimization, or backup replacement resumes on restart.
+        let (gd_enabled, r2_enabled): (i64, i64) = tx
+            .query_row(
+                "SELECT google_drive_enabled, r2_enabled FROM cloud_backup_settings WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0));
+        let any_cloud_enabled = gd_enabled != 0 || r2_enabled != 0;
+        if gd_enabled != 0 {
+            tx.execute(
+                "UPDATE cloud_provider_state
+                 SET sanitized_cleanup_pending = 1,
+                     sanitized_target_generation = ?1,
+                     pending_upload = 1,
+                     pending_reason = 'sanitized_cleanup',
+                     updated_at = ?2
+                 WHERE provider = 'google_drive'",
+                params![new_gen, now_str],
+            )?;
+        }
+        if r2_enabled != 0 {
+            tx.execute(
+                "UPDATE cloud_provider_state
+                 SET sanitized_cleanup_pending = 1,
+                     sanitized_target_generation = ?1,
+                     pending_upload = 1,
+                     pending_reason = 'sanitized_cleanup',
+                     updated_at = ?2
+                 WHERE provider = 'cloudflare_r2'",
+                params![new_gen, now_str],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO maintenance_job_state (
+                id, phase, status_label, target_cleanup_generation,
+                pending_attachments, pending_optimize, pending_local_backup,
+                pending_cloud_backup, cloud_cleanup_pending, last_error,
+                started_at, updated_at, completed_at
+             ) VALUES (
+                1, 'CLEANING_ATTACHMENTS', 'Cleaning unused attachments', ?1,
+                1, 1, 1, ?2, ?2, NULL, ?3, ?3, NULL
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                phase = 'CLEANING_ATTACHMENTS',
+                status_label = 'Cleaning unused attachments',
+                target_cleanup_generation = excluded.target_cleanup_generation,
+                pending_attachments = 1,
+                pending_optimize = 1,
+                pending_local_backup = 1,
+                pending_cloud_backup = excluded.pending_cloud_backup,
+                cloud_cleanup_pending = excluded.cloud_cleanup_pending,
+                last_error = NULL,
+                started_at = excluded.started_at,
+                updated_at = excluded.updated_at,
+                completed_at = NULL",
+            params![new_gen, i64::from(any_cloud_enabled), now_str],
+        )?;
+
         tx.commit()?;
         (
             audit_id,
@@ -2357,6 +2554,7 @@ pub fn execute_cleanup(
             del_tx_count,
             del_exp_count,
             del_party_count,
+            prot_count,
             att_queued,
             before_bal,
             after_bal,
@@ -2392,6 +2590,7 @@ pub fn execute_cleanup(
         deleted_transactions,
         deleted_expenses,
         deleted_parties,
+        protected_records_retained,
         attachments_queued_for_deletion,
         attachments_files_removed: hk.pending_files_deleted,
         bytes_reclaimed: hk.bytes_reclaimed,

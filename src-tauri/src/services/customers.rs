@@ -470,8 +470,24 @@ pub fn get_customer_by_id(conn: &Connection, id: &str) -> AppResult<CustomerReco
 
 pub fn compute_customer_financials(conn: &Connection, customer_id: &str) -> AppResult<CustomerFinancials> {
     let (
-        product_sent_paise,
-        product_received_paise,
+        retained_sent,
+        retained_recv,
+        retained_pay_in,
+        retained_pay_out,
+    ): (i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT retained_product_sent_paise, retained_product_received_paise,
+                    retained_payment_received_paise, retained_payment_given_paise
+             FROM customers WHERE id = ?1",
+            [customer_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .unwrap_or((0, 0, 0, 0));
+
+    let (
+        active_sent,
+        active_recv,
         standalone_received,
         inline_received,
         standalone_given,
@@ -496,16 +512,16 @@ pub fn compute_customer_financials(conn: &Connection, customer_id: &str) -> AppR
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
     )?;
 
-    let payment_received_paise = standalone_received + inline_received;
-    let payment_given_paise = standalone_given + inline_given;
+    let active_pay_in = standalone_received + inline_received;
+    let active_pay_out = standalone_given + inline_given;
     let current_balance_paise =
-        opening_net + adjustments_net_paise + (product_sent_paise - payment_received_paise) - (product_received_paise - payment_given_paise);
+        opening_net + adjustments_net_paise + (active_sent - active_pay_in) - (active_recv - active_pay_out);
 
     Ok(CustomerFinancials {
-        product_sent_paise,
-        product_received_paise,
-        payment_received_paise,
-        payment_given_paise,
+        product_sent_paise: retained_sent + active_sent,
+        product_received_paise: retained_recv + active_recv,
+        payment_received_paise: retained_pay_in + active_pay_in,
+        payment_given_paise: retained_pay_out + active_pay_out,
         opening_balance_paise: opening_net,
         adjustments_net_paise,
         current_balance_paise,

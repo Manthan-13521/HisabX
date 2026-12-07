@@ -3,7 +3,13 @@ import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Loader2 } from "lucide-react";
 import { formatMilli, formatRupees, ipc } from "../lib/ipc";
-import { resolveDatePreset, type DatePresetKey } from "../lib/ledgerDisplay";
+import {
+  localTodayDate,
+  resolveDatePreset,
+  resolveSpecificCalendarYear,
+  resolveSpecificFinancialYear,
+  type DatePresetKey,
+} from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
 import { ExportActionButtons } from "../components/ExportActionButtons";
 
@@ -33,8 +39,19 @@ export function AnalyticsPage() {
 
   const [activeTab, setActiveTab] = useState<TabId>("overview");
   const [datePreset, setDatePreset] = useState<DatePresetKey>("this_fy");
+  const localToday = localTodayDate();
+  const currentCalYear = Number(localToday.slice(0, 4));
+  const currentMonth = Number(localToday.slice(5, 7));
+  const currentFyStartYear = currentMonth >= fyStart ? currentCalYear : currentCalYear - 1;
+  const [selectedFyYear, setSelectedFyYear] = useState<number>(currentFyStartYear);
+  const [selectedCalYear, setSelectedCalYear] = useState<number>(currentCalYear);
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
+
+  const yearOptions = useMemo(
+    () => Array.from({ length: 12 }, (_, idx) => currentCalYear - idx),
+    [currentCalYear]
+  );
 
   const dateRange = useMemo(() => {
     if (datePreset === "custom") {
@@ -43,12 +60,18 @@ export function AnalyticsPage() {
         endDate: customEnd || undefined,
       };
     }
-    const r = resolveDatePreset(datePreset, fyStart);
+    if (datePreset === "pick_fy") {
+      return resolveSpecificFinancialYear(selectedFyYear, fyStart);
+    }
+    if (datePreset === "pick_year") {
+      return resolveSpecificCalendarYear(selectedCalYear);
+    }
+    const r = resolveDatePreset(datePreset, fyStart, localToday);
     return {
       startDate: r.startDate || undefined,
       endDate: r.endDate || undefined,
     };
-  }, [datePreset, customStart, customEnd, fyStart]);
+  }, [datePreset, customStart, customEnd, fyStart, selectedFyYear, selectedCalYear, localToday]);
 
   const { data, isLoading } = useQuery({
     queryKey: ["hisab-analysis", dateRange],
@@ -77,13 +100,54 @@ export function AnalyticsPage() {
             onChange={(e) => setDatePreset(e.target.value as DatePresetKey)}
             className="px-3 py-2 rounded-xl bg-surface border border-border text-xs text-foreground"
           >
+            <option value="this_fy">Financial Year (FY)</option>
+            <option value="this_year">This Year (Jan–Dec)</option>
+            <option value="prev_fy">Previous Financial Year</option>
+            <option value="prev_year">Previous Calendar Year</option>
+            <option value="pick_fy">Select Financial Year...</option>
+            <option value="pick_year">Select Calendar Year...</option>
             <option value="today">Today</option>
             <option value="this_week">This Week</option>
             <option value="this_month">This Month</option>
-            <option value="this_fy">This Financial Year</option>
             <option value="all">All Time</option>
             <option value="custom">Custom Range</option>
           </select>
+
+          {datePreset === "pick_fy" && (
+            <select
+              aria-label="Select Financial Year"
+              value={selectedFyYear}
+              onChange={(e) => setSelectedFyYear(Number(e.target.value))}
+              className="px-3 py-2 rounded-xl bg-surface border border-border text-xs text-foreground"
+            >
+              {yearOptions.map((yr) => (
+                <option key={yr} value={yr}>
+                  FY {yr}–{String((yr + 1) % 100).padStart(2, "0")}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {datePreset === "pick_year" && (
+            <select
+              aria-label="Select Calendar Year"
+              value={selectedCalYear}
+              onChange={(e) => setSelectedCalYear(Number(e.target.value))}
+              className="px-3 py-2 rounded-xl bg-surface border border-border text-xs text-foreground"
+            >
+              {yearOptions.map((yr) => (
+                <option key={yr} value={yr}>
+                  {yr} (1 Jan – 31 Dec)
+                </option>
+              ))}
+            </select>
+          )}
+
+          {dateRange.startDate && dateRange.endDate && (
+            <span className="px-2.5 py-1.5 rounded-xl bg-background border border-border text-[11px] text-muted tabular-nums">
+              {dateRange.startDate} → {dateRange.endDate}
+            </span>
+          )}
 
           <ExportActionButtons
             onExport={(kind) =>

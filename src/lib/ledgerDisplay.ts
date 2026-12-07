@@ -25,6 +25,11 @@ export type DatePresetKey =
   | "this_week"
   | "this_month"
   | "this_fy"
+  | "this_year"
+  | "prev_fy"
+  | "prev_year"
+  | "pick_fy"
+  | "pick_year"
   | "all"
   | "custom";
 
@@ -34,11 +39,42 @@ function addDaysIST(baseIso: string, deltaDays: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
-export function resolveDatePreset(
-  preset: DatePresetKey,
+export function localTodayDate(): string {
+  try {
+    return new Date().toLocaleDateString("sv-SE");
+  } catch {
+    return todayIST();
+  }
+}
+
+export function resolveSpecificFinancialYear(
+  fyStartYear: number,
   fyStartMonth = 4
 ): { startDate: string; endDate: string } {
-  const today = todayIST();
+  const m = Math.max(1, Math.min(12, Math.trunc(fyStartMonth || 4)));
+  const startDate = `${fyStartYear}-${String(m).padStart(2, "0")}-01`;
+  const endMonth = m === 1 ? 12 : m - 1;
+  const endYear = m === 1 ? fyStartYear : fyStartYear + 1;
+  const endDate = new Date(Date.UTC(endYear, endMonth, 0)).toISOString().slice(0, 10);
+  return { startDate, endDate };
+}
+
+export function resolveSpecificCalendarYear(year: number): {
+  startDate: string;
+  endDate: string;
+} {
+  return {
+    startDate: `${year}-01-01`,
+    endDate: `${year}-12-31`,
+  };
+}
+
+export function resolveDatePreset(
+  preset: DatePresetKey,
+  fyStartMonth = 4,
+  referenceDate?: string
+): { startDate: string; endDate: string } {
+  const today = referenceDate || localTodayDate();
   const y = Number(today.slice(0, 4));
   const m = Number(today.slice(5, 7));
 
@@ -59,11 +95,16 @@ export function resolveDatePreset(
       return { startDate: `${today.slice(0, 7)}-01`, endDate: today };
     case "this_fy": {
       const fyYear = m >= fyStartMonth ? y : y - 1;
-      return {
-        startDate: `${fyYear}-${String(fyStartMonth).padStart(2, "0")}-01`,
-        endDate: today,
-      };
+      return resolveSpecificFinancialYear(fyYear, fyStartMonth);
     }
+    case "prev_fy": {
+      const fyYear = (m >= fyStartMonth ? y : y - 1) - 1;
+      return resolveSpecificFinancialYear(fyYear, fyStartMonth);
+    }
+    case "this_year":
+      return resolveSpecificCalendarYear(y);
+    case "prev_year":
+      return resolveSpecificCalendarYear(y - 1);
     case "all":
     default:
       return { startDate: "", endDate: "" };
@@ -82,7 +123,11 @@ export interface TxTypeVisual {
  * Product Sent, Product Received, Payment Received, Payment Given,
  * Opening Balance, Adjustment, and Reversal stand out immediately.
  */
-export function txTypeVisuals(tx: Pick<TransactionRecord, "docKind" | "category" | "transactionType" | "isReversed">): TxTypeVisual {
+export function txTypeVisuals(
+  tx: Pick<TransactionRecord, "docKind" | "category" | "transactionType" | "isReversed"> & {
+    notes?: string | null;
+  }
+): TxTypeVisual {
   if (tx.isReversed || tx.docKind === "REVERSAL") {
     return {
       label: "Reversal",
@@ -93,13 +138,15 @@ export function txTypeVisuals(tx: Pick<TransactionRecord, "docKind" | "category"
   }
   switch (tx.docKind) {
     case "OPENING_RECEIVABLE":
-    case "OPENING_PAYABLE":
+    case "OPENING_PAYABLE": {
+      const isCarryForward = (tx.notes || "").toLowerCase().includes("carried");
       return {
-        label: "Opening Balance",
+        label: isCarryForward ? "Balance Carried Forward" : "Opening Balance",
         badgeClass: "border-cyan-500/40 bg-cyan-500/15 text-cyan-500 font-semibold",
         dotClass: "bg-cyan-500",
         amountClass: "text-cyan-500",
       };
+    }
     case "ADJ_RECEIVABLE":
       return {
         label: "Adjustment",
@@ -240,8 +287,13 @@ export function buildLedgerDisplayRows(
     if (items.length === 0) {
       const methodLabel = tx.paymentMethod ? tx.paymentMethod.toUpperCase() : "";
       let particulars = methodLabel || tx.notes?.trim() || label;
-      if (tx.docKind === "OPENING_RECEIVABLE") particulars = "Opening receivable balance";
-      if (tx.docKind === "OPENING_PAYABLE") particulars = "Opening payable balance";
+      const isCarryForward = (tx.notes || "").toLowerCase().includes("carried");
+      if (tx.docKind === "OPENING_RECEIVABLE") {
+        particulars = isCarryForward ? "Balance Carried Forward" : "Opening receivable balance";
+      }
+      if (tx.docKind === "OPENING_PAYABLE") {
+        particulars = isCarryForward ? "Balance Carried Forward" : "Opening payable balance";
+      }
 
       rows.push({
         key: `${tx.id}-0`,
@@ -252,7 +304,9 @@ export function buildLedgerDisplayRows(
         txTypeLabel: label,
         particulars,
         subDetails: tx.docKind.startsWith("OPENING")
-          ? commonDetails
+          ? isCarryForward
+            ? [tx.docKind === "OPENING_RECEIVABLE" ? "Receivable" : "Payable"]
+            : commonDetails
           : methodLabel && commonDetails.length > 0
           ? commonDetails
           : tx.notes?.trim() && particulars !== tx.notes.trim()

@@ -164,8 +164,30 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
     )?;
 
     // Stream transaction rows once to avoid random table reads for each customer's index range.
-    // This section retains lifetime balances even when the other analysis sections are filtered.
-    let mut cust_stmt = conn.prepare(
+    // Combines active transactions with permanent party-wise historical summaries scoped to
+    // the requested analysis period so FY / Calendar Year / custom customer & supplier totals remain exact.
+    let mut cb_binds: Vec<i64> = Vec::new();
+    let mut cb_tx_clauses = vec![
+        "is_reversed = 0".to_string(),
+        "category IN ('SALE', 'PAYMENT')".to_string(),
+    ];
+    let mut cb_hist_clauses = vec!["1=1".to_string()];
+    if let Some(s) = sms {
+        cb_binds.push(s);
+        let idx = cb_binds.len();
+        cb_tx_clauses.push(format!("tx_date_epoch_ms >= ?{idx}"));
+        cb_hist_clauses.push(format!("summary_date_epoch_ms >= ?{idx}"));
+    }
+    if let Some(e) = ems {
+        cb_binds.push(e);
+        let idx = cb_binds.len();
+        cb_tx_clauses.push(format!("tx_date_epoch_ms < ?{idx}"));
+        cb_hist_clauses.push(format!("summary_date_epoch_ms < ?{idx}"));
+    }
+    let cb_tx_where = cb_tx_clauses.join(" AND ");
+    let cb_hist_where = cb_hist_clauses.join(" AND ");
+
+    let mut cust_stmt = conn.prepare(&format!(
         "WITH totals AS (
             SELECT customer_id,
                 SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN amount_paise ELSE 0 END) AS sent,
@@ -175,16 +197,31 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
                 SUM(CASE WHEN category = 'PAYMENT' AND transaction_type IN ('paid', 'sent') THEN amount_paise
                          WHEN category = 'SALE' AND transaction_type = 'received' THEN paid_amount_paise ELSE 0 END) AS paid_out
             FROM transactions NOT INDEXED
-            WHERE is_reversed = 0 AND category IN ('SALE', 'PAYMENT')
+            WHERE {cb_tx_where}
+            GROUP BY customer_id
+         ),
+         hist_totals AS (
+            SELECT customer_id,
+                SUM(sales_sent_amount_paise) AS sent,
+                SUM(products_received_amount_paise) AS received,
+                SUM(payments_received_paise) AS paid_in,
+                SUM(payments_given_paise) AS paid_out
+            FROM historical_party_daily_summaries
+            WHERE {cb_hist_where}
             GROUP BY customer_id
          )
          SELECT c.id, c.name, c.business_name, c.phone, c.current_due_paise,
-                COALESCE(t.sent, 0), COALESCE(t.received, 0), COALESCE(t.paid_in, 0), COALESCE(t.paid_out, 0)
-         FROM customers c LEFT JOIN totals t ON t.customer_id = c.id
-         ORDER BY ABS(c.current_due_paise) DESC, c.name_lower ASC",
-    )?;
+                COALESCE(t.sent, 0) + COALESCE(h.sent, 0),
+                COALESCE(t.received, 0) + COALESCE(h.received, 0),
+                COALESCE(t.paid_in, 0) + COALESCE(h.paid_in, 0),
+                COALESCE(t.paid_out, 0) + COALESCE(h.paid_out, 0)
+         FROM customers c
+         LEFT JOIN totals t ON t.customer_id = c.id
+         LEFT JOIN hist_totals h ON h.customer_id = c.id
+         ORDER BY ABS(c.current_due_paise) DESC, c.name_lower ASC"
+    ))?;
     let customer_balances: Vec<CustomerBalancePoint> = cust_stmt
-        .query_map([], |r| {
+        .query_map(rusqlite::params_from_iter(cb_binds.iter()), |r| {
             Ok(CustomerBalancePoint {
                 id: r.get(0)?,
                 name: r.get(1)?,
