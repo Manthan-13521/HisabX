@@ -426,3 +426,79 @@ Tested against the rebuilt Windows x64 MSVC build (`Hisab_1.0.0_x64-setup.exe`, 
 - **Fresh-Device Disaster Recovery (Drive & R2, ARM VM x64 emulation):** **GO** (with `0` paise drift across 38 tables and `173–222 ms` R2 object downloads)
 - **Controlled Real-Business Pilot:** **CONDITIONAL GO** — ready for a controlled pilot under regular cutoff cleanup or 10% attachment density; approve & implement the proposed **Database-Only Cloud Backup Mode** (Section 13) before heavy daily attachment workloads (100% attachments @ 300/day hits the 1 GiB ceiling in 1.46–3.19 months).
 - **Unrestricted Public Production Distribution:** **NO-GO** — **BLOCKED** on (1) Authenticode code signing and (2) bare-metal smoke verification of `Hisab_1.0.0_x64-setup.exe` (`01bad64a9711b160f5154e7d78507ccea721e34251b586492e422f2f000af283`) on your native Intel/AMD Windows PC.
+
+---
+
+## 15. Final 10-Year Adaptive Stress Test (2.79M Cumulative / 1.136M Remaining Records, 1,000 Unique Images & Dual-Cloud Recovery) — 7 December 2026 IST
+
+Executed the ten-financial-year (`FY 2009-10` through `FY 2018-19`) adaptive durability campaign (`hisab-10yr-biz` / SQLite `db_instance_id` `c530e545-5c15-492f-92a6-5a8094caaaf4`) via `src-tauri/tests/hisab_10yr_adaptive_campaign.rs` and `src-tauri/tests/hisab_10yr_cloud_bridge.rs` under strict storage controls (`<= 900 MiB` preferred encrypted archive soft ceiling, `< 1 GiB` hard compressed limit, latest **2** active archives retained per provider, combined cloud storage budget `< 10 GB`).
+
+### Pre-Campaign Calibration: 1,000 Unique Synthetic Images & Shared Attachment Durability
+
+- **1,000 Unique Valid Images**: Generated **900 PNG** documents (`640×860` receipts/invoices/expenses) + **100 JPEG** site photos = **1,000** files totaling `103,809,607` raw bytes (`99.00 MiB`); compressed WebP/JPEG vault storage (`attachments/objects`) totaled **`56,406,475` bytes** (`53.79 MiB`, averaging `56,406` bytes/image) with `attachments/thumbs` at **`44,815,747` bytes** (`42.74 MiB`).
+- **Shared Attachment & Deduplication Durability (`campaign_03_shared_attachment_durability`)**: **PASS** (`0.63 s`, exit `0`) — verified identical-byte dedup to a single `attachments` row & blob on disk, 4-thread concurrent upload race safety, reference-counted preservation when one referencing transaction is deleted while another remains, expired `STAGING` orphan purging, and final blob+thumbnail cleanup once the last reference is removed.
+
+### Adaptive 10-Year Simulation Results (`0` Paise Drift Across All 10 Years)
+
+Starting from `300,000` new operational records/year (`500` parties + `2` legal-hold parties, `10` products, `24` workers, reusing only the `1,000` unique images), adaptive scaling throttled batch volume (`100% -> 75%` in Year 9 -> `55%` in Year 10) once Year 8 (`648.21 MiB`) indicated steady trajectory growth, preserving the full 10-year timeline while keeping the final Year 10 encrypted archive at **`771.98 MiB`** (`809,474,952` bytes / `809.5 MB`, below both the `900 MiB` soft target and `1 GiB` hard cap).
+
+| Year | FY | Batch Scale | New Ops | Cum. Created | Deleted (Year) | Cleanup Mode | Remaining Ops | DB (`MiB`) | WAL (`MiB`) | Enc. Archive (`MiB`) | VACUUM Reclaimed (`MiB`) | Dash (`ms`) | Tx (`ms`) | P&L (`ms`) | TB (`ms`) | XLSX (`ms`) | PDF (`ms`) |
+| :---: | --- | :---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | FY 2009-10 | 100% | 300,000 | 300,000 | 140,750 | `DELETE_RECORDS_BEFORE_DATE` | 159,549 | 554.8 | 373.6 | 149.54 | — | 344.9 | 58.3 | 330.3 | 161.8 | 10.0 | 5.5 |
+| 2 | FY 2010-11 | 100% | 300,000 | 600,000 | 140,752 | `CLOSE_FINANCIAL_PERIOD` | 304,997 | 559.7 | 0.0 | 228.93 | 761.0 | 569.1 | 23.4 | 417.2 | 401.2 | 17.4 | 11.4 |
+| 3 | FY 2011-12 | 100% | 300,000 | 900,000 | 421,412 | `DELETE_RECORDS_BEFORE_DATE` | 183,107 | 1,170.6 | 944.7 | 193.32 | — | 263.5 | 18.1 | 253.6 | 228.5 | 9.2 | 5.4 |
+| 4 | FY 2012-13 | 100% | 300,000 | 1,200,000 | 140,738 | `CLOSE_FINANCIAL_PERIOD` | 328,869 | 668.3 | 0.0 | 268.77 | 1,447.0 | 496.7 | 39.3 | 642.9 | 442.8 | 16.5 | 11.3 |
+| 5 | FY 2013-14 | 100% | 300,000 | 1,500,000 | 140,724 | `CLOSE_FINANCIAL_PERIOD` | 488,145 | 1,250.7 | 582.6 | 387.40 | — | 2,026.3 | 325.0 | 948.1 | 1,313.8 | 24.0 | 15.2 |
+| 6 | FY 2014-15 | 100% | 300,000 | 1,800,000 | 140,761 | `CLOSE_FINANCIAL_PERIOD` | 633,584 | 1,228.2 | 0.0 | 458.32 | 996.1 | 1,586.9 | 83.4 | 1,307.6 | 1,591.4 | 34.9 | 23.1 |
+| 7 | FY 2015-16 | 100% | 300,000 | 2,100,000 | 140,743 | `CLOSE_FINANCIAL_PERIOD` | 792,303 | 1,829.2 | 750.2 | 580.25 | — | 2,308.0 | 432.7 | 1,944.0 | 2,394.8 | 41.7 | 27.8 |
+| 8 | FY 2016-17 | 100% | 300,000 | 2,400,000 | 140,703 | `CLOSE_FINANCIAL_PERIOD` | 938,100 | 1,788.3 | 0.0 | 648.21 | 1,179.7 | 2,481.8 | 95.2 | 2,126.9 | 2,419.1 | 50.3 | 34.1 |
+| 9 | FY 2017-18 | 75% | 225,000 | 2,625,000 | 105,630 | `CLOSE_FINANCIAL_PERIOD` | 1,057,470 | 2,269.5 | 816.3 | 742.19 | — | 6,118.6 | 668.4 | 4,279.1 | 4,008.0 | 119.9 | 76.2 |
+| 10 | FY 2018-19 | 55% | 165,000 | 2,790,000 | 77,523 | `CLOSE_FINANCIAL_PERIOD` | 1,135,977 | 2,154.2 | 0.0 | 771.98 | 1,048.1 | 3,151.0 | 110.7 | 2,631.5 | 2,896.6 | 61.2 | 41.6 |
+
+- **Totals Verified**: `2,790,000` cumulative operational records created (`2,723,041` op sequences), `1,589,736` records cleanly deleted (plus Y3 & Y7 `PERMANENT_DELETE_CUSTOMER`, `RESET_CUSTOMER_WITH_BALANCE`, `RESET_WORKER_LEDGER`, `DELETE_WORKER_BEFORE_DATE`), **`1,135,977`** remaining operational records, `1,000` unique committed attachments preserved, `0` paise ledger/trial-balance drift (`₹0.00`), `GST_STATUTORY_RETENTION_2025_11_15_VERIFIED` (`protected_skipped=9148`), legal-hold party & worker protections intact, and `2,258,870,272` B (`2.10 GiB`) compacted SQLite DB with `0` B residual WAL at Year 10.
+- **Confirmed Production Defect Found & Fixed During Campaign (`src-tauri/src/cloud/google_drive.rs`, `src-tauri/src/cloud/r2.rs`)**:
+  - **Root Cause**: During live Windows VM upload of the Year 7 backup (`608,432,752` B), Google Drive failed around ~120s because `google_drive.rs` used a hardcoded `120s` request timeout and uploaded the entire archive via `fs::read` in a single `PUT`; `r2.rs` likewise used a `120s` timeout on large `download_verified_backup` GETs and read whole archives into RAM.
+  - **Fix & Regression**: Added `transfer_http_client()` (`connect_timeout(30s)`, `timeout(1800s)`), implemented streaming `8 MiB` `Content-Range` resumable chunked uploads (`308 Resume Incomplete`, up to `3` retries per chunk) in `google_drive.rs`, streamed `5 MiB` multipart disk reads (`File::open`) in `r2.rs`, added regression test `large_backup_streams_in_8mib_resumable_chunks_and_verifies_sha256`, and rebuilt `Hisab_1.0.0_x64-setup.exe` (`6,073,672` bytes / `5.79 MiB` / `6.07 MB`, SHA-256 `648e098258961433d2dc72d56cc3c2c36081710fee62165d055660fd1fe5b4ba`; installed PE `hisab-desktop.exe` `24,077,824` bytes, SHA-256 `f31da7ed07383ab54c96b3345da0cca3eaa0c059408a9b2500de39be428c4b5e`).
+
+### Live Dual-Cloud Uploads, Rotation & Year-10 Storage Budget (Windows VM)
+
+| Year | Enc. Archive (`B`) | Google Drive Upload (`s`) | Cloudflare R2 Upload (`s`) | Retained per Provider (Latest 2) | Total Combined (Drive + R2) |
+| :---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 156,799,967 | 19.71 | 84.31 | 156,799,967 B (1) | 0.31 GB |
+| 2 | 240,051,045 | 28.27 | 57.57 | 396,851,012 B (2) | 0.79 GB |
+| 3 | 202,713,721 | 27.67 | 44.53 | 442,764,766 B (2) | 0.89 GB |
+| 4 | 281,823,033 | 49.13 | 78.60 | 484,536,754 B (2) | 0.97 GB |
+| 5 | 406,220,025 | 77.11 | 77.55 | 688,043,058 B (2) | 1.38 GB |
+| 6 | 480,584,892 | 124.24 | 120.59 | 886,804,917 B (2) | 1.77 GB |
+| 7 | 608,432,752 | 101.75 *(post-fix)* | 155.04 | 1,089,017,644 B (2) | 2.18 GB |
+| 8 | 679,697,926 | 198.25 | 169.39 | 1,288,130,678 B (2) | 2.58 GB |
+| 9 | 778,243,622 | 229.23 | 205.33 | 1,457,941,548 B (2) | 2.92 GB |
+| 10 | 809,474,952 | 232.49 | 206.56 | **1,587,718,574 B** (**1.48 GiB / 1.59 GB**) | **3.18 GB / 10 GB** (Peak 3-archive rotation ~`2.27 GB` / provider) |
+
+### Live Cloud Recovery, Windows GUI Acceptance & Crash Audit (`HisabRecoveryQA` VM)
+
+| Verification Gate | Status | Observed Live Evidence |
+| --- | :---: | --- |
+| Live Failure Isolation & Wrong Passphrase (`cloud_03`) | **PASS** | Broken R2 config left Google Drive listing operational; `WrongPassphrase99!` rejected cleanly on `809,474,952` B Year-10 archive (`35.09 s`). |
+| Google Drive Y9+Y10 Recovery (`dr_y10_drv`) | **PASS** | `gdrive_v0` (`yr10`, DL `83.58 s`, `906,545` tx, `1,000` att, TB DR `758,684,300,460` paise) & `gdrive_v1` (`yr09`, DL `36.48 s`, `838,461` tx, `1,000` att, TB DR `713,932,368,740` paise) verified with `0` drift (`3,491.16 s`). |
+| Cloudflare R2 Y9+Y10 Recovery (`dr_y10_r2`) | **PASS** | `r2_v0` (`yr10`, DL `52.91 s`, `906,545` tx, `1,000` att, TB DR `758,684,300,460` paise) & `r2_v1` (`yr09`, DL `56.57 s`, `838,461` tx, `1,000` att, TB DR `713,932,368,740` paise) verified with `0` drift (`3,651.03 s`). |
+| Fresh-Profile Login UI Disaster Recovery (`HisabRecoveryQA`) | **PASS** | Uploaded `year_10_ui.hisab.enc` (`809,474,965` B, `69.98 s`), discovered generations in Login Modal, rejected wrong recovery password, and restored `2,258,870,272` B `hisab.db` (`502` customers, `906,545` tx, `1,000` attachments) cleanly via UI. *(Also caught `db_instance_id` guard working as designed.)* |
+| Recovery Password Badge, Post-Recovery Transactions & `Back Up Now` | **PASS** | Verified `Required` badge -> `Save Key` (`recovery_key_configured=1`) -> `Configured`; posted Sale + unique Payment (`906,550` tx) + `.xlsx` export + GST Invoice PDF (`9,302` invoices); connected Cloudflare R2 (`r2_enabled=1`, `hisabx-qa-backup`); uploaded post-recovery `hisab_backup_20261207T131928Z_cloud` (`809,487,322` B, `status=IDLE`, `verified=1`), then removed temporary test objects leaving `hisabx-qa-backup` with strictly `yr09` + `yr10` (`1,587,718,574` B). |
+| Windows GUI Benchmarks, Attachment Preview & Crash Relaunch (`1.136M` DB) | **PASS** | Force-killed `hisab-desktop.exe` with `4,099,432` B WAL pending; relaunched & unlocked in `51,265 ms`; route timings (`Dashboard` `19 ms`, `Customers` `2,331 ms`, `Sales` `6,406 ms`, `Payments` `11,665 ms`, `Expenses` `98 ms`, `Labour` `525 ms`, `Analysis` `3,716 ms`); `View Receipt` opened compressed receipt in `226 ms` (`640` px width); post-crash audit confirmed `PRAGMA integrity_check = ok`, `foreign_key_check = 0`, `balance_mismatches = 0`, balanced journal `1,138,569,682,560` paise/side. |
+
+### Final 12-Gate Production Readiness Decision (After Section 15)
+
+| # | Gate | Decision | Notes |
+| :---: | --- | :---: | --- |
+| 1 | 10-Year Scale & Zero Financial Drift (`2.79M` created / `1.136M` remaining) | **GO** | `₹0.00` ledger & Trial Balance drift across all 10 FYs |
+| 2 | 1,000 Unique Images, Compression, Dedup & Refcounting | **GO** | `53.79 MiB` stored objects, shared-ref safe cleanup |
+| 3 | Safe Historical Cleanup & GST Statutory/Legal Hold Protection | **GO** | `protected_skipped=9148`, `VACUUM` space reclamation verified |
+| 4 | Local Recovery Points & Retention (`3` backups / pre-restore) | **GO** | Local restore verified across all checkpoint years |
+| 5 | Google Drive Live 10-Year Upload, 2-Copy Rotation & Both-Version Recovery | **GO** | Fixed 120s timeout via `8 MiB` resumable chunks (`1800s` transfer client) |
+| 6 | Cloudflare R2 Live 10-Year Upload, 2-Copy Rotation & Both-Version Recovery | **GO** | `1,587,718,574` B retained (`< 10 GB` combined Drive + R2 budget) |
+| 7 | Failure Isolation, Stale Cleanup Guard & Wrong/Corrupt Rejection | **GO** | Independent provider failure isolation verified at Year 10 |
+| 8 | Fresh-Profile Windows GUI Disaster Recovery & Post-Recovery Backup | **GO** | Verified on `HisabRecoveryQA` with `1.136M`-record DB |
+| 9 | Real Windows GUI Usability & Unclean Crash WAL Integrity | **GO** | `PRAGMA integrity_check = ok`, `0` drift post-crash |
+| 10 | Controlled Real-Business Pilot (`<= 1 GiB` compressed archive profile) | **CONDITIONAL GO** | Ready under regular cleanup or 10% attachment density; DB-only cloud mode remains recommended for heavy attachment users |
+| 11 | Native Intel/AMD Bare-Metal Windows x64 Verification | **NO-GO (BLOCKED)** | Rebuilt `Hisab_1.0.0_x64-setup.exe` (`648e0982...`) pending local bare-metal smoke verification (`192.168.1.13` unreachable) |
+| 12 | Unrestricted Public Distribution & Authenticode Signing | **NO-GO (EXTERNAL)** | NSIS installer remains unsigned (external certificate step) |

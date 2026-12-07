@@ -140,9 +140,30 @@ fn host_header_value(url: &Url) -> String {
 
 fn http_client() -> AppResult<Client> {
     Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| AppError::Storage(format!("HTTP client initialization failed: {e}")))
+}
+
+fn transfer_http_client() -> AppResult<Client> {
+    Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(1800))
+        .build()
+        .map_err(|e| AppError::Storage(format!("HTTP transfer client initialization failed: {e}")))
+}
+
+fn read_chunk_exact_or_eof(file: &mut File, buf: &mut [u8]) -> AppResult<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = file.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
 }
 
 fn signed_r2_request(
@@ -472,8 +493,8 @@ pub fn upload_and_verify_backup(
     dataset_fingerprint: &str,
 ) -> AppResult<CloudRemoteBackup> {
     let client = http_client()?;
-    let payload_bytes = fs::read(enc_file_path)?;
-    let expected_size = payload_bytes.len() as u64;
+    let transfer_client = transfer_http_client()?;
+    let expected_size = fs::metadata(enc_file_path)?.len();
     let object_key = backup_object_key(business_id, backup_id);
     let path = format!("/{}/{}", cfg.bucket_name.trim(), object_key);
 
@@ -501,9 +522,10 @@ pub fn upload_and_verify_backup(
         dataset_fingerprint.into(),
     );
 
-    if payload_bytes.len() <= MULTIPART_THRESHOLD_BYTES {
+    if expected_size <= MULTIPART_THRESHOLD_BYTES as u64 {
+        let payload_bytes = fs::read(enc_file_path)?;
         let resp = signed_r2_request(
-            &client,
+            &transfer_client,
             cfg,
             "PUT",
             &path,
@@ -519,7 +541,7 @@ pub fn upload_and_verify_backup(
             return Err(map_r2_error(s, &b));
         }
     } else {
-        // Large archive multipart upload with automatic AbortMultipartUpload on failure
+        // Large archive multipart upload streaming 5 MiB chunks from disk with automatic AbortMultipartUpload on failure
         let mut init_q = BTreeMap::new();
         init_q.insert("uploads".into(), String::new());
         let init_resp = signed_r2_request(&client, cfg, "POST", &path, &init_q, &meta_headers, &[])?
@@ -535,12 +557,18 @@ pub fn upload_and_verify_backup(
 
         let mut etags: Vec<(usize, String)> = Vec::new();
         let upload_res: AppResult<()> = (|| {
-            for (idx, chunk) in payload_bytes.chunks(MULTIPART_CHUNK_BYTES).enumerate() {
-                let part_num = idx + 1;
+            let mut file = File::open(enc_file_path)?;
+            let mut chunk_buf = vec![0u8; MULTIPART_CHUNK_BYTES];
+            let mut part_num = 1usize;
+            loop {
+                let n = read_chunk_exact_or_eof(&mut file, &mut chunk_buf)?;
+                if n == 0 {
+                    break;
+                }
                 let mut pq = BTreeMap::new();
                 pq.insert("partNumber".into(), part_num.to_string());
                 pq.insert("uploadId".into(), upload_id.clone());
-                let pr = signed_r2_request(&client, cfg, "PUT", &path, &pq, &BTreeMap::new(), chunk)?
+                let pr = signed_r2_request(&transfer_client, cfg, "PUT", &path, &pq, &BTreeMap::new(), &chunk_buf[..n])?
                     .send()
                     .map_err(|e| AppError::Storage(format!("R2 UploadPart {part_num} failed: {e}")))?;
                 if !pr.status().is_success() {
@@ -555,6 +583,7 @@ pub fn upload_and_verify_backup(
                     .unwrap_or("\"part\"")
                     .to_string();
                 etags.push((part_num, etag));
+                part_num += 1;
             }
             let parts_xml: String = etags
                 .iter()
@@ -744,7 +773,7 @@ pub fn download_verified_backup(
     backup: &CloudRemoteBackup,
     dest_enc_path: &Path,
 ) -> AppResult<()> {
-    let client = http_client()?;
+    let client = transfer_http_client()?;
     let path = format!("/{}/{}", cfg.bucket_name.trim(), backup.remote_id);
     let mut resp = signed_r2_request(&client, cfg, "GET", &path, &BTreeMap::new(), &BTreeMap::new(), &[])?
         .send()

@@ -129,9 +129,32 @@ struct DriveStorageQuota {
 
 fn http_client() -> AppResult<Client> {
     Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| AppError::Storage(format!("HTTP client initialization failed: {e}")))
+}
+
+fn transfer_http_client() -> AppResult<Client> {
+    Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(1800))
+        .build()
+        .map_err(|e| AppError::Storage(format!("HTTP transfer client initialization failed: {e}")))
+}
+
+const DRIVE_RESUMABLE_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MiB (multiple of 256 KiB)
+
+fn read_chunk_exact_or_eof(file: &mut File, buf: &mut [u8]) -> AppResult<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = file.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
 }
 
 fn open_system_browser(target_url: &str) -> AppResult<()> {
@@ -609,8 +632,8 @@ pub fn upload_and_verify_backup(
     let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
     let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = http_client()?;
-    let payload_bytes = fs::read(enc_file_path)?;
-    let expected_size = payload_bytes.len() as u64;
+    let transfer_client = transfer_http_client()?;
+    let expected_size = fs::metadata(enc_file_path)?.len();
 
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -669,21 +692,97 @@ pub fn upload_and_verify_backup(
         })
         .ok_or_else(|| AppError::Storage("Drive upload response omitted Location header".into()))?;
 
-    let put_resp = client
-        .put(&session_uri)
-        .header("Content-Type", "application/octet-stream")
-        .body(payload_bytes)
-        .send()
-        .map_err(|e| AppError::Storage(format!("Drive upload transfer interrupted: {e}")))?;
+    let uploaded: DriveFileItem = if expected_size <= DRIVE_RESUMABLE_CHUNK_BYTES as u64 {
+        let mut file = File::open(enc_file_path)?;
+        let mut small_buf = Vec::with_capacity(expected_size as usize);
+        file.read_to_end(&mut small_buf)?;
+        let put_resp = transfer_client
+            .put(&session_uri)
+            .header("Content-Type", "application/octet-stream")
+            .body(small_buf)
+            .send()
+            .map_err(|e| AppError::Storage(format!("Drive upload transfer interrupted: {e}")))?;
 
-    if !put_resp.status().is_success() {
-        let s = put_resp.status();
-        let b = put_resp.text().unwrap_or_default();
-        return Err(map_drive_http_error(s, &b));
-    }
-    let uploaded: DriveFileItem = put_resp
-        .json()
-        .map_err(|e| AppError::Storage(format!("Invalid Drive upload response JSON: {e}")))?;
+        if !put_resp.status().is_success() {
+            let s = put_resp.status();
+            let b = put_resp.text().unwrap_or_default();
+            return Err(map_drive_http_error(s, &b));
+        }
+        put_resp
+            .json()
+            .map_err(|e| AppError::Storage(format!("Invalid Drive upload response JSON: {e}")))?
+    } else {
+        // Stream in 8 MiB resumable chunks so large 100 MB-1 GiB archives never exceed per-request timeouts or RAM.
+        let mut file = File::open(enc_file_path)?;
+        let mut chunk_buf = vec![0u8; DRIVE_RESUMABLE_CHUNK_BYTES];
+        let mut offset = 0u64;
+        let mut final_item: Option<DriveFileItem> = None;
+
+        while offset < expected_size {
+            let n = read_chunk_exact_or_eof(&mut file, &mut chunk_buf)?;
+            if n == 0 {
+                return Err(AppError::Storage(
+                    "Unexpected EOF while streaming backup archive to Google Drive".into(),
+                ));
+            }
+            let end = offset + (n as u64) - 1;
+            let content_range = format!("bytes {offset}-{end}/{expected_size}");
+            let is_last = end + 1 == expected_size;
+            let chunk_slice = chunk_buf[..n].to_vec();
+
+            let mut last_err: Option<AppError> = None;
+            for attempt in 0..3 {
+                let send_res = transfer_client
+                    .put(&session_uri)
+                    .header("Content-Type", "application/octet-stream")
+                    .header("Content-Range", &content_range)
+                    .body(chunk_slice.clone())
+                    .send();
+
+                match send_res {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.as_u16() == 308 && !is_last {
+                            last_err = None;
+                            break;
+                        }
+                        if status.is_success() {
+                            let item: DriveFileItem = resp.json().map_err(|e| {
+                                AppError::Storage(format!("Invalid Drive upload response JSON: {e}"))
+                            })?;
+                            final_item = Some(item);
+                            last_err = None;
+                            break;
+                        }
+                        if (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS)
+                            && attempt < 2
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(500 * (attempt + 1) as u64));
+                            continue;
+                        }
+                        let b = resp.text().unwrap_or_default();
+                        return Err(map_drive_http_error(status, &b));
+                    }
+                    Err(e) => {
+                        last_err = Some(AppError::Storage(format!(
+                            "Drive upload chunk {offset}-{end} interrupted: {e}"
+                        )));
+                        if attempt < 2 {
+                            std::thread::sleep(std::time::Duration::from_millis(500 * (attempt + 1) as u64));
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+            offset = end + 1;
+        }
+        final_item.ok_or_else(|| {
+            AppError::Storage("Drive chunked resumable upload completed without file metadata".into())
+        })?
+    };
 
     // Mandatory remote verification GET check before rotation may proceed
     let verify_url = format!(
@@ -902,7 +1001,7 @@ pub fn download_verified_backup(
 ) -> AppResult<()> {
     let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
     let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
-    let client = http_client()?;
+    let client = transfer_http_client()?;
     let dl_url = format!(
         "{}/drive/v3/files/{}?alt=media",
         endpoints.api_base, backup.remote_id
@@ -1033,5 +1132,181 @@ impl AppError {
     #[allow(non_snake_case)]
     fn Unauthorized_msg(_msg: String) -> Self {
         AppError::Unauthorized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::secrets::MemorySecretStore;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn large_backup_streams_in_8mib_resumable_chunks_and_verifies_sha256() {
+        let total_bytes = (8 * 1024 * 1024) + (1024 * 1024); // 9 MiB -> 2 chunks (8 MiB + 1 MiB)
+        let payload: Vec<u8> = (0..total_bytes).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let enc_path = tmp.path().join("large_mock.hisab.enc");
+        fs::write(&enc_path, &payload).unwrap();
+
+        let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let ranges = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rec_clone = Arc::clone(&received);
+        let rng_clone = Arc::clone(&ranges);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_sha_srv = expected_sha.clone();
+        let server_handle = std::thread::spawn(move || {
+            let mut handled = 0usize;
+            while handled < 4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 64 * 1024];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr_str = String::from_utf8_lossy(&raw[..pos]).to_string();
+                            for line in hdr_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                    if k.eq_ignore_ascii_case("content-range") {
+                                        rng_clone.lock().unwrap().push(v.trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if raw.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let he = header_end.unwrap();
+                let req_head = String::from_utf8_lossy(&raw[..he]).to_string();
+                let body = &raw[he..he + content_len];
+                handled += 1;
+
+                if req_head.starts_with("POST /upload/drive/v3/files?uploadType=resumable") {
+                    let loc = format!("http://{addr}/upload_session/abc");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else if req_head.starts_with("PUT /upload_session/abc") {
+                    let mut rec = rec_clone.lock().unwrap();
+                    rec.extend_from_slice(body);
+                    if rec.len() < total_bytes {
+                        stream.write_all(b"HTTP/1.1 308 Resume Incomplete\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    } else {
+                        let json_body = serde_json::json!({
+                            "id": "file_9mb",
+                            "name": "large.hisab.enc",
+                            "size": total_bytes.to_string(),
+                            "sha256Checksum": hex::encode(Sha256::digest(&*rec)),
+                            "trashed": false,
+                            "appProperties": {
+                                "hisabAppId": "hisab",
+                                "hisabBusinessId": "biz_chunk",
+                                "hisabBusinessName": "Chunk Biz",
+                                "hisabBackupId": "bkp_chunk",
+                                "hisabCreatedAt": "2026-12-07T00:00:00Z",
+                                "hisabSha256": hex::encode(Sha256::digest(&*rec)),
+                                "hisabManifestSha256": "msha",
+                                "hisabPlaintextBytes": "9437184",
+                                "hisabFingerprint": "fp"
+                            }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            json_body.len(),
+                            json_body
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                    }
+                } else if req_head.starts_with("GET /drive/v3/files/file_9mb") {
+                    let json_body = serde_json::json!({
+                        "id": "file_9mb",
+                        "name": "large.hisab.enc",
+                        "size": total_bytes.to_string(),
+                        "sha256Checksum": expected_sha_srv,
+                        "trashed": false,
+                        "appProperties": {
+                            "hisabAppId": "hisab",
+                            "hisabBusinessId": "biz_chunk",
+                            "hisabBusinessName": "Chunk Biz",
+                            "hisabBackupId": "bkp_chunk",
+                            "hisabCreatedAt": "2026-12-07T00:00:00Z",
+                            "hisabSha256": expected_sha_srv,
+                            "hisabManifestSha256": "msha",
+                            "hisabPlaintextBytes": "9437184",
+                            "hisabFingerprint": "fp"
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        json_body.len(),
+                        json_body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let secrets = MemorySecretStore::new();
+        save_tokens(
+            &secrets,
+            &GoogleOAuthTokens {
+                access_token: "mock_tok".into(),
+                refresh_token: Some("mock_ref".into()),
+                expires_at: (Utc::now() + Duration::hours(1)).to_rfc3339(),
+            },
+        )
+        .unwrap();
+
+        let base_url = format!("http://{addr}");
+        let res = upload_and_verify_backup(
+            &secrets,
+            "mock_cid",
+            &base_url,
+            "folder_1",
+            &enc_path,
+            "large.hisab.enc",
+            "biz_chunk",
+            "Chunk Biz",
+            "bkp_chunk",
+            "2026-12-07T00:00:00Z",
+            &expected_sha,
+            "msha",
+            total_bytes as u64,
+            "fp",
+        )
+        .unwrap();
+        server_handle.join().unwrap();
+
+        assert_eq!(res.ciphertext_size_bytes, total_bytes as u64);
+        assert_eq!(
+            *ranges.lock().unwrap(),
+            vec![
+                "bytes 0-8388607/9437184".to_string(),
+                "bytes 8388608-9437183/9437184".to_string(),
+            ]
+        );
+        assert_eq!(received.lock().unwrap().len(), total_bytes);
     }
 }

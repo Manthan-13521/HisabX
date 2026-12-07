@@ -14,12 +14,12 @@
 
   <p>
     <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.0/Hisab_1.0.0_x64-setup.exe">
-      <img src="https://img.shields.io/badge/Download%20Hisab%20for%20Windows-6.06%20MB%20(.exe)-2563eb?style=for-the-badge&logo=windows&logoColor=white" alt="Download Hisab for Windows" />
+      <img src="https://img.shields.io/badge/Download%20Hisab%20for%20Windows-6.07%20MB%20(.exe)-2563eb?style=for-the-badge&logo=windows&logoColor=white" alt="Download Hisab for Windows" />
     </a>
   </p>
   <p>
     <sub>
-      <strong>~5.78 MiB (6,063,554 bytes)</strong> · Controlled-Pilot Prerelease · Windows 10/11 (64-bit) Installer<br />
+      <strong>~5.79 MiB (6,073,672 bytes)</strong> · Controlled-Pilot Prerelease · Windows 10/11 (64-bit) Installer<br />
       No Git, Rust, Node.js, PowerShell, or coding tools required ·
       <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.0/SHA256SUMS.txt">SHA-256 Checksum</a> ·
       <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.0">Release Notes</a>
@@ -80,7 +80,7 @@ No programming tools or technical setup are required:
 - **Supported OS:** Windows 10 or Windows 11 (64-bit / x64). Edge WebView2 Runtime is built into modern Windows.
 - **Installer Checksum (SHA-256):**
   ```text
-  01bad64a9711b160f5154e7d78507ccea721e34251b586492e422f2f000af283  Hisab_1.0.0_x64-setup.exe
+  648e098258961433d2dc72d56cc3c2c36081710fee62165d055660fd1fe5b4ba  Hisab_1.0.0_x64-setup.exe
   ```
 - **Unsigned Installer Warning:** This `v1.0.0` installer is currently unsigned (Authenticode code signing is an external release step). Windows SmartScreen may show *"Windows protected your PC"*. Verify the file SHA-256 matches the checksum above, then click **More info -> Run anyway**.
 - **Controlled-Pilot Prerelease Status:** Full accounting, Google Drive, Cloudflare R2, dual-provider sync, and fresh-profile disaster recovery passed live end-to-end testing under Windows 11 ARM x64 emulation. Native bare-metal Intel/AMD Windows PC installation and Authenticode signing remain pending before general public release.
@@ -132,9 +132,9 @@ In **Business Settings -> Cloud Backup**:
 
 | Area | Verification Summary |
 | --- | --- |
-| Automated Regression | **87** Rust integration/unit tests passed (`4` opt-in long-stress tests) · **25** Vitest frontend tests passed · TypeScript `--noEmit` clean |
-| Scale & Core Accounting | 1,000,000-record stress benchmark passed · Strict integer-paise double-entry parity across sales, purchases, payments, expenses, GST/non-GST invoices, and payroll |
-| Live Google Drive & Cloudflare R2 | Independently verified 5-generation rotation (`2` active retained), 6-hour scheduler, unchanged-data skipping, offline failure queuing & restart retry, simultaneous dual-provider isolation, permanent cutoff cleanup sync, and stale/corrupted archive restore protection |
+| Automated Regression | **88** Rust integration/unit tests passed sequentially (`11` opt-in long-stress/live suites) · **25** Vitest frontend tests passed · TypeScript `--noEmit` clean |
+| Scale & 10-Year Durability | 10-year adaptive campaign passed (**2,790,000** cumulative created, **1,589,736** cleanly deleted, **1,135,977** remaining operational records, **1,000** unique images, `₹0.00` financial drift, `2.10 GiB` compacted DB, `809.5 MB` final encrypted archive) |
+| Live Google Drive & Cloudflare R2 | Independently verified 10-year multi-generation rotation (`2` active retained, **3.18 GB / 10 GB** combined across Drive + R2), streaming resumable/chunked large-archive transfers (`8 MiB` Drive / `5 MiB` R2), 6-hour scheduler, offline failure queuing & retry, simultaneous dual-provider isolation, permanent cutoff cleanup sync, and stale/corrupted archive restore protection |
 | Fresh-Profile Disaster Recovery | Fresh Windows profiles recovered `v1` (login screen) and `v2` (in-app) from both Google Drive and Cloudflare R2 with **0 paise drift** across all **38** SQLite tables, verified attachment SHA-256 fingerprints, post-recovery transactions, and subsequent `v3` backups |
 | Remaining Limitations | Bare-metal Intel/AMD Windows PC smoke test pending (ARM VM x64 emulation verified) · Installer Authenticode signing pending · Read-Only R2 token connects during bucket listing and fails safely at upload |
 
