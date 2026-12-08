@@ -11,7 +11,7 @@ use crate::models::{
 };
 use crate::services::business::get_business_profile;
 use crate::services::customers::{compute_customer_financials, get_customer_detail};
-use crate::services::exports::friendly_tx_label;
+use crate::services::exports::friendly_tx_label_ext;
 use crate::services::pdf::{text_width, wrap_text, PdfFont};
 use crate::services::report_layout::{display_date, period_label, Column, ReportPdf, ReportTable, LEFT};
 use crate::services::{format_inr_plain, ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms};
@@ -403,7 +403,8 @@ fn build_customer_history_report(
                 t.amount_paise, t.paid_amount_paise, t.outward_freight_paise,
                 t.discount_paise, (t.cgst_paise + t.sgst_paise + t.igst_paise) AS tax_paise,
                 t.payment_method, t.reference_no, t.notes,
-                (SELECT i.invoice_number FROM invoices i WHERE i.linked_sale_tx_id = t.id ORDER BY i.created_at DESC LIMIT 1) AS inv_no
+                (SELECT i.invoice_number FROM invoices i WHERE i.linked_sale_tx_id = t.id ORDER BY i.created_at DESC LIMIT 1) AS inv_no,
+                t.received_kind
          FROM transactions t
          {where_sql}
          ORDER BY t.tx_date_epoch_ms ASC, t.created_at ASC, t.id ASC"
@@ -441,6 +442,7 @@ fn build_customer_history_report(
         let reference_no: String = r.get(11)?;
         let notes: String = r.get(12)?;
         let invoice_number: Option<String> = r.get(13)?;
+        let received_kind: Option<String> = r.get(14)?;
 
         let delta = signed_customer_delta(&category, &tx_type, &doc_kind, amount, paid);
         running_balance = running_balance
@@ -488,7 +490,7 @@ fn build_customer_history_report(
         {
             "Balance Carried Forward".to_string()
         } else {
-            friendly_tx_label(&category, &tx_type, &doc_kind).to_string()
+            friendly_tx_label_ext(&category, &tx_type, &doc_kind, received_kind.as_deref()).to_string()
         };
 
         ledger_entries.push(CustomerLedgerEntry {

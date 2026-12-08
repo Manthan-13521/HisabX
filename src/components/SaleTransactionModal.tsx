@@ -208,6 +208,7 @@ export function SaleTransactionModal({
 
   const [txDate, setTxDate] = useState(todayIST());
   const [saleType, setSaleType] = useState<"sent" | "received">(initialDirection);
+  const [receivedKind, setReceivedKind] = useState<"purchase" | "sales_return" | "other">("purchase");
   const [customerId, setCustomerId] = useState(fixedCustomer?.id || "");
   const [lines, setLines] = useState<DraftSaleLine[]>([emptyLine()]);
   const [transport, setTransport] = useState("");
@@ -225,6 +226,7 @@ export function SaleTransactionModal({
     const saved = loadSavedGstRates();
     setTxDate(todayIST());
     setSaleType(initialDirection);
+    setReceivedKind("purchase");
     setCustomerId(fixedCustomer?.id || "");
     setLines([emptyLine()]);
     setTransport("");
@@ -309,9 +311,17 @@ export function SaleTransactionModal({
         directCostPaise: l.directCost.trim() ? rupeesToPaise(l.directCost) : undefined,
       }));
       persistGstRates({ cgstPct, sgstPct, igstPct });
+      const effectiveSaleType =
+        saleType === "sent"
+          ? "sent"
+          : receivedKind === "sales_return"
+          ? "sales_return"
+          : receivedKind === "other"
+          ? "received_other"
+          : "received";
       return ipc.postSale({
         customerId: targetCustomerId,
-        saleType,
+        saleType: effectiveSaleType,
         items: payloadLines,
         transportationCostPaise: transport.trim() ? rupeesToPaise(transport) : 0,
         billDiscountPaise: billDiscount.trim() ? rupeesToPaise(billDiscount) : 0,
@@ -326,13 +336,20 @@ export function SaleTransactionModal({
       });
     },
     onSuccess: () => {
-      toast.success(saleType === "sent" ? "Product Sent recorded" : "Product Received recorded");
+      toast.success(
+        saleType === "sent"
+          ? "Product Sent recorded"
+          : receivedKind === "sales_return"
+          ? "Sales Return recorded"
+          : "Product Received recorded"
+      );
       void qc.invalidateQueries({ queryKey: ["sales-register"] });
       void qc.invalidateQueries({ queryKey: ["product-catalog"] });
       void qc.invalidateQueries({ queryKey: ["customers"] });
       void qc.invalidateQueries({ queryKey: ["customer-detail"] });
       void qc.invalidateQueries({ queryKey: ["customer-ledger"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      void qc.invalidateQueries({ queryKey: ["hisab-analysis"] });
       void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
       void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
       onSaved?.();
@@ -422,6 +439,21 @@ export function SaleTransactionModal({
               <option value="sent">Product Sent (Receivable +)</option>
               <option value="received">Product Received (Payable +)</option>
             </select>
+            {saleType === "received" && (
+              <select
+                id="sale-received-kind"
+                aria-label="Receipt Classification"
+                value={receivedKind}
+                onChange={(e) =>
+                  setReceivedKind(e.target.value as "purchase" | "sales_return" | "other")
+                }
+                className="mt-1.5 w-full px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
+              >
+                <option value="purchase">Purchase / Supplier Goods (Not COGS)</option>
+                <option value="sales_return">Sales Return from Customer (Reduces Net Sales)</option>
+                <option value="other">Other Product Receipt (Not COGS)</option>
+              </select>
+            )}
           </div>
 
           <div>
@@ -548,6 +580,20 @@ export function SaleTransactionModal({
                       className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
                     />
                   </div>
+                  {(saleType === "sent" || receivedKind === "sales_return") && (
+                    <div className="sm:col-span-12 flex items-center justify-end gap-2 pt-1 border-t border-border-subtle/50">
+                      <label className="text-[11px] text-muted">Unit Cost (₹, opt):</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        aria-label={`Unit Cost row ${idx + 1}`}
+                        value={line.directCost}
+                        onChange={(e) => updateLine(idx, { directCost: e.target.value })}
+                        placeholder="Optional COGS"
+                        className="w-28 px-2 py-1 rounded-lg bg-input border border-input-border text-xs text-foreground"
+                      />
+                    </div>
+                  )}
                   <div className="sm:col-span-2 text-right">
                     <div className="text-[11px] text-muted mb-1">Amount</div>
                     <div className="py-2 font-semibold tabular-nums text-sm text-foreground">

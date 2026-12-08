@@ -10,7 +10,7 @@ import {
   type CustomerRecord,
 } from "../lib/ipc";
 import { useAuth } from "../lib/auth";
-import { resolveDatePreset, txTypeVisuals, type DatePresetKey } from "../lib/ledgerDisplay";
+import { friendlyTxTypeLabel, resolveDatePreset, txTypeVisuals, type DatePresetKey } from "../lib/ledgerDisplay";
 import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { ExportActionButtons } from "../components/ExportActionButtons";
 import { SaleTransactionModal } from "../components/SaleTransactionModal";
@@ -254,8 +254,7 @@ export function SalesPage() {
                 </tr>
               ) : (
                 rows.flatMap((tx) => {
-                  const typeLabel =
-                    tx.transactionType === "received" ? "Product Received" : "Product Sent";
+                  const typeLabel = friendlyTxTypeLabel(tx);
                   const items = tx.items?.length ? tx.items : [];
                   if (items.length === 0) {
                     return [

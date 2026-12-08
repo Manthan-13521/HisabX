@@ -267,6 +267,7 @@ export interface TransactionRecord {
   category: "SALE" | "PAYMENT" | "OPENING" | "ADJUSTMENT" | "REVERSAL";
   transactionType: "sent" | "received" | "paid";
   docKind: string;
+  receivedKind?: "PURCHASE" | "SALES_RETURN" | "OTHER" | null;
   amountPaise: number;
   paidAmountPaise: number;
   transportationCostPaise: number;
@@ -303,7 +304,7 @@ export interface SaleItemInput {
 
 export interface PostSaleInput {
   customerId: string;
-  saleType: "sent" | "received";
+  saleType: "sent" | "received" | "sales_return" | "received_other";
   items: SaleItemInput[];
   transportationCostPaise?: number;
   billDiscountPaise?: number;
@@ -781,6 +782,8 @@ export interface CustomerBalancePoint {
 }
 
 export interface ProfitAndLossReport {
+  grossSalesPaise?: number;
+  salesReturnsPaise?: number;
   salesRevenuePaise: number;
   freightRecoveredPaise: number;
   adjustmentsIncomePaise: number;

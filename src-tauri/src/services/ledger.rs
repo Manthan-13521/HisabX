@@ -351,6 +351,7 @@ fn map_tx_row(r: &rusqlite::Row) -> rusqlite::Result<TransactionRecord> {
         category: r.get(4)?,
         transaction_type: r.get(5)?,
         doc_kind: r.get(6)?,
+        received_kind: r.get(26)?,
         amount_paise: r.get(7)?,
         paid_amount_paise: r.get(8)?,
         transportation_cost_paise: r.get(9)?,
@@ -382,7 +383,8 @@ const TX_SELECT_COLS: &str = "
     t.is_reversed, t.reversal_of_tx_id, t.total_direct_cost_paise, t.gross_profit_paise,
     t.cost_status,
     (SELECT i.invoice_number FROM invoices i WHERE i.linked_sale_tx_id = t.id ORDER BY i.created_at DESC LIMIT 1),
-    t.created_at";
+    t.created_at,
+    t.received_kind";
 
 pub fn list_transactions(
     conn: &Connection,
@@ -657,19 +659,22 @@ fn payments_register(
             rusqlite::params_from_iter(h_binds.iter()),
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        match filter.transaction_type.as_deref().map(str::trim) {
-            Some("received") => (hr, 0),
-            Some("paid") | Some("sent") => (0, hd),
+        match filter.transaction_type.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("received") | Some("payment_received") => (hr, 0),
+            Some("paid") | Some("sent") | Some("payment_given") => (0, hd),
             _ => (hr, hd),
         }
     };
+
+    let combined_receipts = total_receipts_paise + historical_receipts_paise;
+    let combined_disbursements = total_disbursements_paise + historical_disbursements_paise;
 
     Ok(PaymentsPageResponse {
         data: paged.data,
         summary: PaymentSummaryStats {
             total_receipts_paise,
             total_disbursements_paise,
-            net_cashflow_paise: total_receipts_paise - total_disbursements_paise,
+            net_cashflow_paise: combined_receipts - combined_disbursements,
             historical_receipts_paise,
             historical_disbursements_paise,
         },

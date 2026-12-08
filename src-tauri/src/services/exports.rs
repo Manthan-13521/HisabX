@@ -33,19 +33,33 @@ fn to_export_result(filename: String, mime_type: &str, bytes: Vec<u8>) -> Export
     }
 }
 
-pub fn friendly_tx_label(category: &str, tx_type: &str, doc_kind: &str) -> &'static str {
+pub fn friendly_tx_label_ext(
+    category: &str,
+    tx_type: &str,
+    doc_kind: &str,
+    received_kind: Option<&str>,
+) -> &'static str {
     match doc_kind {
         "OPENING_RECEIVABLE" | "OPENING_PAYABLE" => "Opening Balance",
         "ADJ_RECEIVABLE" | "ADJ_PAYABLE" => "Adjustment",
         "REVERSAL" => "Reversal",
         _ => match (category, tx_type) {
             ("SALE", "sent") => "Product Sent",
-            ("SALE", "received") => "Product Received",
+            ("SALE", "received") => match received_kind.map(str::trim) {
+                Some("SALES_RETURN") => "Sales Return",
+                Some("OTHER") => "Product Received (Other)",
+                Some("PURCHASE") => "Product Received (Purchase)",
+                _ => "Product Received",
+            },
             ("PAYMENT", "received") => "Payment Received",
             ("PAYMENT", "paid") | ("PAYMENT", "sent") => "Payment Given",
             _ => "Transaction",
         },
     }
+}
+
+pub fn friendly_tx_label(category: &str, tx_type: &str, doc_kind: &str) -> &'static str {
+    friendly_tx_label_ext(category, tx_type, doc_kind, None)
 }
 
 pub fn export_customers_xlsx(
@@ -233,7 +247,7 @@ pub fn export_transactions_xlsx(
     let sql = format!(
         "SELECT t.id, t.tx_date, c.name, t.category, t.transaction_type, t.doc_kind,
                 t.amount_paise, t.outward_freight_paise, t.discount_paise,
-                t.payment_method, t.notes
+                t.payment_method, t.notes, t.received_kind
          FROM transactions t
          JOIN customers c ON c.id = t.customer_id
          {where_sql}
@@ -260,8 +274,9 @@ pub fn export_transactions_xlsx(
         let _discount: i64 = r.get(8)?;
         let method: Option<String> = r.get(9)?;
         let notes: String = r.get(10)?;
+        let received_kind: Option<String> = r.get(11)?;
 
-        let label = friendly_tx_label(&cat, &tx_type, &doc_kind);
+        let label = friendly_tx_label_ext(&cat, &tx_type, &doc_kind, received_kind.as_deref());
         let items: Vec<(String, i64, String, i64, i64)> = item_stmt
             .query_map([&tx_id], |ir| {
                 Ok((ir.get(0)?, ir.get(1)?, ir.get(2)?, ir.get(3)?, ir.get(4)?))
@@ -361,7 +376,7 @@ pub fn export_transactions_pdf(
 
     let sql = format!(
         "SELECT t.id, t.tx_date, c.name, t.category, t.transaction_type, t.doc_kind,
-                t.amount_paise, t.payment_method, t.notes
+                t.amount_paise, t.payment_method, t.notes, t.received_kind
          FROM transactions t
          JOIN customers c ON c.id = t.customer_id
          {where_sql}
@@ -384,8 +399,9 @@ pub fn export_transactions_pdf(
         let amt: i64 = r.get(6)?;
         let method: Option<String> = r.get(7)?;
         let notes: String = r.get(8)?;
+        let received_kind: Option<String> = r.get(9)?;
 
-        let label = friendly_tx_label(&cat, &ttype, &dk);
+        let label = friendly_tx_label_ext(&cat, &ttype, &dk, received_kind.as_deref());
         let item_names: Vec<String> = item_stmt
             .query_map([&tx_id], |ir| {
                 let n: String = ir.get(0)?;

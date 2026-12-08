@@ -261,6 +261,7 @@ pub struct TransactionRecord {
     pub category: String,
     pub transaction_type: String,
     pub doc_kind: String,
+    pub received_kind: Option<String>,
     pub amount_paise: i64,
     pub paid_amount_paise: i64,
     pub transportation_cost_paise: i64,
@@ -959,6 +960,8 @@ pub struct CustomerBalancePoint {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfitAndLossReport {
+    pub gross_sales_paise: i64,
+    pub sales_returns_paise: i64,
     pub sales_revenue_paise: i64,
     pub freight_recovered_paise: i64,
     pub adjustments_income_paise: i64,

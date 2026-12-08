@@ -908,16 +908,20 @@ pub fn get_profit_and_loss(
     }
     let tx_where = tx_clauses.join(" AND ");
 
-    let (active_sales_rev, active_freight, active_adj_income): (i64, i64, i64) = conn.query_row(
+    let (active_gross_sales, active_sales_returns, active_freight, active_adj_income): (i64, i64, i64, i64) = conn.query_row(
         &format!(
             "SELECT
                 COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN subtotal_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN outward_freight_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'received' AND received_kind = 'SALES_RETURN' THEN subtotal_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE
+                    WHEN category = 'SALE' AND transaction_type = 'sent' THEN outward_freight_paise
+                    WHEN category = 'SALE' AND transaction_type = 'received' AND received_kind = 'SALES_RETURN' THEN -outward_freight_paise
+                    ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN doc_kind = 'ADJ_RECEIVABLE' THEN amount_paise WHEN doc_kind = 'ADJ_PAYABLE' THEN -amount_paise ELSE 0 END), 0)
              FROM transactions WHERE {tx_where}"
         ),
         rusqlite::params_from_iter(binds.iter()),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
 
     let mut hist_clauses = vec!["1=1".to_string()];
@@ -932,39 +936,44 @@ pub fn get_profit_and_loss(
     }
     let hist_where = hist_clauses.join(" AND ");
     let (
-        hist_sales_rev,
+        hist_gross_sales,
+        hist_sales_returns,
         hist_freight,
         hist_adj_income,
         hist_direct_cost,
         hist_costed,
         hist_uncosted,
-    ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
+    ): (i64, i64, i64, i64, i64, i64, i64) = conn.query_row(
         &format!(
             "SELECT
                 COALESCE(SUM(sales_sent_subtotal_paise), 0),
-                COALESCE(SUM(sales_sent_freight_paise), 0),
+                COALESCE(SUM(sales_returns_subtotal_paise), 0),
+                COALESCE(SUM(sales_sent_freight_paise - sales_returns_freight_paise), 0),
                 COALESCE(SUM(adj_receivable_paise - adj_payable_paise), 0),
-                COALESCE(SUM(sales_sent_direct_cost_paise), 0),
-                COALESCE(SUM(costed_lines_count), 0),
-                COALESCE(SUM(uncosted_lines_count), 0)
+                COALESCE(SUM(sales_sent_direct_cost_paise - sales_returns_direct_cost_paise), 0),
+                COALESCE(SUM(costed_lines_count + sales_returns_costed_count), 0),
+                COALESCE(SUM(uncosted_lines_count + sales_returns_uncosted_count), 0)
              FROM historical_tx_daily_summaries WHERE {hist_where}"
         ),
         rusqlite::params_from_iter(hist_binds.iter()),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
     )?;
 
-    let sales_revenue_paise = active_sales_rev + hist_sales_rev;
+    let gross_sales_paise = active_gross_sales + hist_gross_sales;
+    let sales_returns_paise = active_sales_returns + hist_sales_returns;
+    let sales_revenue_paise = gross_sales_paise - sales_returns_paise;
     let freight_recovered_paise = active_freight + hist_freight;
     let adjustments_income_paise = active_adj_income + hist_adj_income;
 
     let net_revenue_paise = sales_revenue_paise + freight_recovered_paise;
 
-    // Recorded direct costs only from sales lines with explicit direct_cost_paise
+    // Recorded direct costs from sales sent minus sales returns with explicit direct_cost_paise
+    // (purchases and non-return product receipts never enter COGS).
     let mut line_clauses = vec![
         "t.is_reversed = 0".to_string(),
         "t.doc_kind != 'REVERSAL'".to_string(),
         "t.category = 'SALE'".to_string(),
-        "t.transaction_type = 'sent'".to_string(),
+        "(t.transaction_type = 'sent' OR (t.transaction_type = 'received' AND t.received_kind = 'SALES_RETURN'))".to_string(),
     ];
     if sms.is_some() {
         line_clauses.push("t.tx_date_epoch_ms >= ?1".to_string());
@@ -975,7 +984,11 @@ pub fn get_profit_and_loss(
     let (active_direct_cost, active_costed, active_uncosted): (i64, i64, i64) = conn.query_row(
         &format!(
             "SELECT
-                COALESCE(SUM(CASE WHEN ti.direct_cost_paise IS NOT NULL THEN ((ti.qty_milli * ti.direct_cost_paise) + 500) / 1000 ELSE 0 END), 0),
+                COALESCE(SUM(CASE
+                    WHEN ti.direct_cost_paise IS NULL THEN 0
+                    WHEN t.transaction_type = 'received' THEN -(((ti.qty_milli * ti.direct_cost_paise) + 500) / 1000)
+                    ELSE ((ti.qty_milli * ti.direct_cost_paise) + 500) / 1000
+                END), 0),
                 COALESCE(SUM(CASE WHEN ti.direct_cost_paise IS NOT NULL THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN ti.direct_cost_paise IS NULL THEN 1 ELSE 0 END), 0)
              FROM transaction_items ti
@@ -1013,6 +1026,8 @@ pub fn get_profit_and_loss(
     };
 
     Ok(ProfitAndLossReport {
+        gross_sales_paise,
+        sales_returns_paise,
         sales_revenue_paise,
         freight_recovered_paise,
         adjustments_income_paise,

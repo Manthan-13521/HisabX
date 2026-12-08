@@ -225,13 +225,20 @@ export function AnalyticsPage() {
           {activeTab === "overview" && (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div className="p-4 rounded-2xl bg-surface border border-border">
-                <div className="text-xs text-muted">Net Revenue (Sales + Recoveries)</div>
+                <div className="text-xs text-muted">Net Revenue</div>
                 <div className="text-xl font-bold tabular-nums mt-1">
                   {formatRupees(data.profitAndLoss.netRevenuePaise)}
                 </div>
+                <div className="text-[11px] text-muted mt-0.5">
+                  Net sales + freight (excl. GST &amp; opening)
+                </div>
               </div>
               <div className="p-4 rounded-2xl bg-surface border border-border">
-                <div className="text-xs text-muted">Net Profit (Accrual)</div>
+                <div className="text-xs text-muted">
+                  {data.profitAndLoss.hasCompleteCostData
+                    ? "Net Profit (Accrual)"
+                    : "Net Profit (Incomplete — Missing Cost)"}
+                </div>
                 <div
                   className={`text-xl font-bold tabular-nums mt-1 ${
                     data.profitAndLoss.netProfitPaise >= 0 ? "text-emerald-500" : "text-rose-500"
@@ -239,6 +246,11 @@ export function AnalyticsPage() {
                 >
                   {formatRupees(data.profitAndLoss.netProfitPaise)}
                 </div>
+                {!data.profitAndLoss.hasCompleteCostData && (
+                  <div className="text-[11px] text-amber-400 mt-0.5">
+                    Excludes unrecorded unit costs on {data.profitAndLoss.uncostedLinesCount} item(s)
+                  </div>
+                )}
               </div>
               <div className="p-4 rounded-2xl bg-surface border border-border">
                 <div className="text-xs text-muted">Net Cash Flow (Cash / Bank / UPI)</div>
@@ -284,7 +296,21 @@ export function AnalyticsPage() {
                 </thead>
                 <tbody className="divide-y divide-border-subtle">
                   <tr>
-                    <td className="px-4 py-2.5">Sales Revenue (Product Sent)</td>
+                    <td className="px-4 py-2.5">Gross Sales (After Discounts, Excl. GST)</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums">
+                      {formatRupees(
+                        data.profitAndLoss.grossSalesPaise ?? data.profitAndLoss.salesRevenuePaise
+                      )}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2.5">Less: Sales Returns (Excl. GST)</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums text-rose-500">
+                      -{formatRupees(data.profitAndLoss.salesReturnsPaise ?? 0)}
+                    </td>
+                  </tr>
+                  <tr className="font-medium">
+                    <td className="px-4 py-2.5">Net Sales (Product Revenue)</td>
                     <td className="px-4 py-2.5 text-right tabular-nums">
                       {formatRupees(data.profitAndLoss.salesRevenuePaise)}
                     </td>
@@ -295,12 +321,6 @@ export function AnalyticsPage() {
                       {formatRupees(data.profitAndLoss.freightRecoveredPaise)}
                     </td>
                   </tr>
-                  <tr>
-                    <td className="px-4 py-2.5">Adjustments Net</td>
-                    <td className="px-4 py-2.5 text-right tabular-nums">
-                      {formatRupees(data.profitAndLoss.adjustmentsIncomePaise)}
-                    </td>
-                  </tr>
                   <tr className="font-semibold bg-background/40">
                     <td className="px-4 py-2.5">Net Operating Revenue</td>
                     <td className="px-4 py-2.5 text-right tabular-nums">
@@ -308,17 +328,25 @@ export function AnalyticsPage() {
                     </td>
                   </tr>
                   <tr>
-                    <td className="px-4 py-2.5">Less: Recorded Direct Product Cost</td>
+                    <td className="px-4 py-2.5">Less: Recorded Direct Product Cost (COGS)</td>
                     <td className="px-4 py-2.5 text-right tabular-nums text-rose-500">
                       -{formatRupees(data.profitAndLoss.recordedDirectCostPaise)}
                     </td>
                   </tr>
                   <tr className="font-semibold">
                     <td className="px-4 py-2.5">
-                      Gross Profit ({data.profitAndLoss.grossMarginPct.toFixed(1)}%)
+                      {data.profitAndLoss.hasCompleteCostData
+                        ? `Gross Profit (${data.profitAndLoss.grossMarginPct.toFixed(1)}%)`
+                        : "Gross Profit (Incomplete — Missing Unit Cost)"}
                     </td>
                     <td className="px-4 py-2.5 text-right tabular-nums">
                       {formatRupees(data.profitAndLoss.grossProfitPaise)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2.5">Other Income / Adjustments Net</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums">
+                      {formatRupees(data.profitAndLoss.adjustmentsIncomePaise)}
                     </td>
                   </tr>
                   <tr>
@@ -335,7 +363,9 @@ export function AnalyticsPage() {
                   </tr>
                   <tr className="font-bold text-base bg-surface-hover/70">
                     <td className="px-4 py-3">
-                      Net Profit ({data.profitAndLoss.profitMarginPct.toFixed(1)}%)
+                      {data.profitAndLoss.hasCompleteCostData
+                        ? `Net Profit (${data.profitAndLoss.profitMarginPct.toFixed(1)}%)`
+                        : "Net Profit (Incomplete — Missing Unit Cost)"}
                     </td>
                     <td
                       className={`px-4 py-3 text-right tabular-nums ${

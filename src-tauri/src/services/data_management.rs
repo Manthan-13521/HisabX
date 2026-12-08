@@ -1526,6 +1526,11 @@ fn summarize_and_delete_transactions(
         sales_sent_freight_paise: i64,
         sales_sent_paid_paise: i64,
         sales_sent_direct_cost_paise: i64,
+        sales_returns_subtotal_paise: i64,
+        sales_returns_freight_paise: i64,
+        sales_returns_direct_cost_paise: i64,
+        sales_returns_costed_count: i64,
+        sales_returns_uncosted_count: i64,
         costed_lines_count: i64,
         uncosted_lines_count: i64,
         products_received_count: i64,
@@ -1562,7 +1567,7 @@ fn summarize_and_delete_transactions(
                 t.amount_paise, t.paid_amount_paise, t.outward_freight_paise,
                 t.cgst_paise, t.sgst_paise, t.igst_paise, t.subtotal_paise,
                 t.payment_method, t.receipt_attachment_id, t.is_reversed,
-                t.total_direct_cost_paise, t.reference_no
+                t.total_direct_cost_paise, t.reference_no, t.received_kind
          FROM transactions t
          JOIN customers c ON c.id = t.customer_id
          WHERE t.id = ?1",
@@ -1594,6 +1599,7 @@ fn summarize_and_delete_transactions(
             i64,
             i64,
             String,
+            Option<String>,
         )> = st_tx
             .query_row(
                 [tid],
@@ -1617,6 +1623,7 @@ fn summarize_and_delete_transactions(
                         r.get(15)?,
                         r.get(16)?,
                         r.get(17)?,
+                        r.get(18)?,
                     ))
                 },
             )
@@ -1640,6 +1647,7 @@ fn summarize_and_delete_transactions(
             is_rev,
             direct_cost,
             ref_no,
+            received_kind,
         )) = row
         else {
             continue;
@@ -1687,6 +1695,20 @@ fn summarize_and_delete_transactions(
                 b.products_received_count += 1;
                 b.products_received_amount_paise += amt;
                 b.products_received_paid_paise += paid;
+                if received_kind.as_deref() == Some("SALES_RETURN") {
+                    b.sales_returns_subtotal_paise += subtotal;
+                    b.sales_returns_freight_paise += freight;
+                    b.sales_returns_direct_cost_paise += direct_cost;
+                    b.cgst_paise -= cgst;
+                    b.sgst_paise -= sgst;
+                    b.igst_paise -= igst;
+                    let (costed, uncosted): (i64, i64) = st_items.query_row(
+                        [tid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    b.sales_returns_costed_count += costed;
+                    b.sales_returns_uncosted_count += uncosted;
+                }
                 pb.products_received_amount_paise += amt;
                 pb.payments_given_paise += paid;
                 pd.1 += amt;
@@ -1736,6 +1758,8 @@ fn summarize_and_delete_transactions(
                 id, summary_date, summary_date_epoch_ms, payment_method,
                 sales_sent_count, sales_sent_amount_paise, sales_sent_subtotal_paise,
                 sales_sent_freight_paise, sales_sent_paid_paise, sales_sent_direct_cost_paise,
+                sales_returns_subtotal_paise, sales_returns_freight_paise, sales_returns_direct_cost_paise,
+                sales_returns_costed_count, sales_returns_uncosted_count,
                 costed_lines_count, uncosted_lines_count,
                 products_received_count, products_received_amount_paise, products_received_paid_paise,
                 payments_received_paise, payments_given_paise,
@@ -1744,8 +1768,8 @@ fn summarize_and_delete_transactions(
                 created_at, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4,
-                ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?23
+                ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?28
              )
              ON CONFLICT(summary_date, payment_method) DO UPDATE SET
                 sales_sent_count = sales_sent_count + excluded.sales_sent_count,
@@ -1754,6 +1778,11 @@ fn summarize_and_delete_transactions(
                 sales_sent_freight_paise = sales_sent_freight_paise + excluded.sales_sent_freight_paise,
                 sales_sent_paid_paise = sales_sent_paid_paise + excluded.sales_sent_paid_paise,
                 sales_sent_direct_cost_paise = sales_sent_direct_cost_paise + excluded.sales_sent_direct_cost_paise,
+                sales_returns_subtotal_paise = sales_returns_subtotal_paise + excluded.sales_returns_subtotal_paise,
+                sales_returns_freight_paise = sales_returns_freight_paise + excluded.sales_returns_freight_paise,
+                sales_returns_direct_cost_paise = sales_returns_direct_cost_paise + excluded.sales_returns_direct_cost_paise,
+                sales_returns_costed_count = sales_returns_costed_count + excluded.sales_returns_costed_count,
+                sales_returns_uncosted_count = sales_returns_uncosted_count + excluded.sales_returns_uncosted_count,
                 costed_lines_count = costed_lines_count + excluded.costed_lines_count,
                 uncosted_lines_count = uncosted_lines_count + excluded.uncosted_lines_count,
                 products_received_count = products_received_count + excluded.products_received_count,
@@ -1778,6 +1807,11 @@ fn summarize_and_delete_transactions(
                 b.sales_sent_freight_paise,
                 b.sales_sent_paid_paise,
                 b.sales_sent_direct_cost_paise,
+                b.sales_returns_subtotal_paise,
+                b.sales_returns_freight_paise,
+                b.sales_returns_direct_cost_paise,
+                b.sales_returns_costed_count,
+                b.sales_returns_uncosted_count,
                 b.costed_lines_count,
                 b.uncosted_lines_count,
                 b.products_received_count,
@@ -2138,7 +2172,7 @@ fn archive_statutory_transactions(
     let archived_cnt = tx.execute(
         "INSERT OR REPLACE INTO statutory_archived_transactions (
             id, customer_id, tx_date, tx_date_epoch_ms,
-            category, transaction_type, doc_kind,
+            category, transaction_type, doc_kind, received_kind,
             amount_paise, paid_amount_paise,
             transportation_cost_paise, outward_freight_paise, discount_paise,
             cgst_paise, sgst_paise, igst_paise, subtotal_paise,
@@ -2152,7 +2186,7 @@ fn archive_statutory_transactions(
          )
          SELECT
             t.id, t.customer_id, t.tx_date, t.tx_date_epoch_ms,
-            t.category, t.transaction_type, t.doc_kind,
+            t.category, t.transaction_type, t.doc_kind, t.received_kind,
             t.amount_paise, t.paid_amount_paise,
             t.transportation_cost_paise, t.outward_freight_paise, t.discount_paise,
             t.cgst_paise, t.sgst_paise, t.igst_paise, t.subtotal_paise,

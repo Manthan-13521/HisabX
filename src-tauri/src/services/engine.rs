@@ -104,9 +104,18 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
         return Ok(existing);
     }
 
-    if !matches!(input.sale_type.as_str(), "sent" | "received") {
-        return Err(AppError::Validation("saleType must be 'sent' or 'received'".into()));
-    }
+    let (tx_type, received_kind): (&str, Option<&str>) = match input.sale_type.trim().to_ascii_lowercase().as_str() {
+        "sent" => ("sent", None),
+        "received" | "purchase" | "received_purchase" => ("received", Some("PURCHASE")),
+        "sales_return" | "received_return" => ("received", Some("SALES_RETURN")),
+        "received_other" | "other_receipt" => ("received", Some("OTHER")),
+        _ => {
+            return Err(AppError::Validation(
+                "saleType must be 'sent', 'received' ('purchase'), 'sales_return', or 'received_other'".into(),
+            ));
+        }
+    };
+    let is_sales_return = received_kind == Some("SALES_RETURN");
     if input.items.is_empty() || input.items.len() > 100 {
         return Err(AppError::Validation(
             "Between 1 and 100 line items are required".into(),
@@ -211,7 +220,7 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
     crate::services::ensure_date_not_in_closed_period(tx, &tx_date)?;
     let tx_id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
-    let doc_kind = if input.sale_type == "sent" {
+    let doc_kind = if tx_type == "sent" {
         "SALE"
     } else {
         "PRODUCT_RECEIVED"
@@ -224,7 +233,7 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
             transportation_cost_paise, outward_freight_paise, discount_paise,
             cgst_paise, sgst_paise, igst_paise, subtotal_paise,
             payment_method, reference_no, notes, receipt_attachment_id,
-            idempotency_key, doc_kind, is_reversed, reversal_of_tx_id,
+            idempotency_key, doc_kind, received_kind, is_reversed, reversal_of_tx_id,
             total_direct_cost_paise, gross_profit_paise, cost_status,
             created_at, updated_at
         ) VALUES (
@@ -233,16 +242,16 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
             ?8,?8,?9,
             ?10,?11,?12,?13,
             ?14,?15,?16,?17,
-            ?18,?19,0,NULL,
+            ?18,?19,?20,0,NULL,
             0,0,'NOT_APPLICABLE',
-            ?20,?20
+            ?21,?21
         )",
         params![
             tx_id,
             input.customer_id,
             tx_date,
             tx_date_epoch_ms,
-            input.sale_type,
+            tx_type,
             grand_total,
             input.paid_amount_paise,
             input.transportation_cost_paise,
@@ -257,6 +266,7 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
             input.receipt_attachment_id,
             idem_key,
             doc_kind,
+            received_kind,
             now
         ],
     )?;
@@ -281,7 +291,7 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
             item.product_id.as_deref(),
         )?;
 
-        if input.sale_type == "sent" {
+        if tx_type == "sent" || is_sales_return {
             if let Some(unit_dc) = item.direct_cost_paise {
                 costed_lines += 1;
                 let line_dc = calc_line_amount_paise(item.qty_milli, unit_dc)?;
@@ -312,7 +322,8 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
         )?;
     }
 
-    let cost_status = if input.sale_type != "sent" {
+    let tracks_cogs = tx_type == "sent" || is_sales_return;
+    let cost_status = if !tracks_cogs {
         "NOT_APPLICABLE"
     } else if costed_lines == total_lines {
         "COSTED"
@@ -321,10 +332,12 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
     } else {
         "MISSING_COST"
     };
-    let gross_profit = if input.sale_type == "sent" && costed_lines > 0 {
-        net_subtotal - total_direct_cost
-    } else {
+    let gross_profit = if !tracks_cogs || costed_lines != total_lines {
         0
+    } else if is_sales_return {
+        -(net_subtotal - total_direct_cost)
+    } else {
+        net_subtotal - total_direct_cost
     };
 
     tx.execute(
@@ -336,10 +349,10 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
 
     // Update customer summary totals atomically
     let delta = grand_total - input.paid_amount_paise;
-    let (inc_purchase, inc_paid, inc_due) = if input.sale_type == "sent" {
+    let (inc_purchase, inc_paid, inc_due) = if tx_type == "sent" {
         (grand_total, input.paid_amount_paise, delta)
     } else {
-        // Product received reduces customer due (or makes balance negative = payable)
+        // Product received / sales return reduces customer due (or makes balance negative = payable)
         (0i64, 0i64, -delta)
     };
     tx.execute(
@@ -355,7 +368,7 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
     // Post internal balanced double-entry journal
     let mut gl_lines = Vec::new();
     let cash_acc = cash_or_bank_account(payment_method.as_deref());
-    if input.sale_type == "sent" {
+    if tx_type == "sent" {
         if input.paid_amount_paise > 0 {
             gl_lines.push(JournalLineInput::debit(
                 cash_acc,
@@ -390,6 +403,40 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
             gl_lines.push(JournalLineInput::credit(ACC_OUTPUT_IGST, None, input.igst_paise));
         }
         let _ = ACC_DIRECT_COST; // Direct cost memo tracked on transactions; cash/GL unaffected
+    } else if is_sales_return {
+        if net_subtotal > 0 {
+            gl_lines.push(JournalLineInput::debit(ACC_SALES, None, net_subtotal));
+        }
+        if input.transportation_cost_paise > 0 {
+            gl_lines.push(JournalLineInput::debit(
+                ACC_FREIGHT_RECOVERED,
+                None,
+                input.transportation_cost_paise,
+            ));
+        }
+        if input.cgst_paise > 0 {
+            gl_lines.push(JournalLineInput::debit(ACC_OUTPUT_CGST, None, input.cgst_paise));
+        }
+        if input.sgst_paise > 0 {
+            gl_lines.push(JournalLineInput::debit(ACC_OUTPUT_SGST, None, input.sgst_paise));
+        }
+        if input.igst_paise > 0 {
+            gl_lines.push(JournalLineInput::debit(ACC_OUTPUT_IGST, None, input.igst_paise));
+        }
+        if input.paid_amount_paise > 0 {
+            gl_lines.push(JournalLineInput::credit(
+                cash_acc,
+                Some(input.customer_id.clone()),
+                input.paid_amount_paise,
+            ));
+        }
+        if delta > 0 {
+            gl_lines.push(JournalLineInput::credit(
+                ACC_AR,
+                Some(input.customer_id.clone()),
+                delta,
+            ));
+        }
     } else {
         gl_lines.push(JournalLineInput::debit(ACC_PRODUCTS_RECEIVED, None, grand_total));
         if input.paid_amount_paise > 0 {

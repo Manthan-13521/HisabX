@@ -61,7 +61,10 @@ pub fn get_dashboard_stats(
     ): (i64, i64, i64, i64) = conn.query_row(
         &format!(
             "SELECT
-                COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE
+                    WHEN category = 'SALE' AND transaction_type = 'sent' THEN subtotal_paise
+                    WHEN category = 'SALE' AND transaction_type = 'received' AND received_kind = 'SALES_RETURN' THEN -subtotal_paise
+                    ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'received' THEN amount_paise ELSE 0 END), 0),
                 COALESCE(SUM(CASE
                     WHEN category = 'PAYMENT' AND transaction_type = 'received' THEN amount_paise
@@ -90,7 +93,7 @@ pub fn get_dashboard_stats(
     let (hist_sales_sent, hist_products_received, hist_payments_received, hist_payments_given): (i64, i64, i64, i64) = conn.query_row(
         &format!(
             "SELECT
-                COALESCE(SUM(sales_sent_amount_paise), 0),
+                COALESCE(SUM(sales_sent_subtotal_paise - sales_returns_subtotal_paise), 0),
                 COALESCE(SUM(products_received_amount_paise), 0),
                 COALESCE(SUM(payments_received_paise + sales_sent_paid_paise), 0),
                 COALESCE(SUM(payments_given_paise + products_received_paid_paise), 0)
@@ -169,6 +172,7 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
     let mut cb_binds: Vec<i64> = Vec::new();
     let mut cb_tx_clauses = vec![
         "is_reversed = 0".to_string(),
+        "doc_kind != 'REVERSAL'".to_string(),
         "category IN ('SALE', 'PAYMENT')".to_string(),
     ];
     let mut cb_hist_clauses = vec!["1=1".to_string()];
@@ -281,36 +285,100 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
     )?;
     let products_received_total_paise = active_products_received_total_paise + hist_products_received_total_paise;
 
+    // Net product sales breakdown: active sent minus sales returns, with bill-level discounts
+    // distributed cleanly across each transaction's items so totals reconcile with Net Sales (ex-GST).
     let mut prod_stmt = conn.prepare(&format!(
-        "SELECT ti.name,
-                COALESCE(SUM((((ti.qty_milli * ti.price_paise) + 500) / 1000) - ti.discount_paise), 0) AS rev,
-                COALESCE(SUM(ti.qty_milli), 0) AS qty
+        "SELECT t.id, t.transaction_type, t.subtotal_paise, ti.name,
+                MAX((((ti.qty_milli * ti.price_paise) + 500) / 1000) - ti.discount_paise, 0) AS line_net,
+                ti.qty_milli
          FROM transaction_items ti
          JOIN transactions t ON t.id = ti.transaction_id
-         WHERE {tx_where} AND t.category = 'SALE' AND t.transaction_type = 'sent'
-         GROUP BY LOWER(ti.name)
-         ORDER BY rev DESC
-         LIMIT 12"
+         WHERE {tx_where}
+           AND t.category = 'SALE'
+           AND (t.transaction_type = 'sent' OR (t.transaction_type = 'received' AND t.received_kind = 'SALES_RETURN'))
+         ORDER BY t.id ASC, ti.line_order ASC, ti.id ASC"
     ))?;
-    let top_products: Vec<ProductStatPoint> = prod_stmt
-        .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
-            Ok(ProductStatPoint {
-                name: r.get(0)?,
-                total_revenue_paise: r.get(1)?,
-                total_sold_milli: r.get(2)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    struct TxItemRow {
+        name: String,
+        line_net: i64,
+        qty_milli: i64,
+    }
+    let mut by_tx = std::collections::BTreeMap::<String, (i64, i64, Vec<TxItemRow>)>::new();
+    for r in prod_stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+        ))
+    })? {
+        let (tx_id, ttype, subtotal_paise, name, line_net, qty_milli) = r?;
+        let sign = if ttype == "received" { -1 } else { 1 };
+        let entry = by_tx.entry(tx_id).or_insert((sign, subtotal_paise, Vec::new()));
+        entry.2.push(TxItemRow {
+            name,
+            line_net,
+            qty_milli,
+        });
+    }
+    let mut prod_agg = std::collections::BTreeMap::<String, (String, i64, i64)>::new();
+    for (_tx_id, (sign, tx_subtotal, items)) in by_tx {
+        let lines_sum: i64 = items.iter().map(|i| i.line_net).sum();
+        let mut allocated = 0i64;
+        let len = items.len();
+        for (idx, it) in items.into_iter().enumerate() {
+            let net_rev = if lines_sum <= 0 || tx_subtotal == lines_sum {
+                it.line_net
+            } else if idx + 1 == len {
+                tx_subtotal - allocated
+            } else {
+                let share = ((it.line_net as i128 * tx_subtotal as i128) + (lines_sum as i128 / 2))
+                    / (lines_sum as i128);
+                let share_i64 = share as i64;
+                allocated += share_i64;
+                share_i64
+            };
+            let key = it.name.to_lowercase();
+            let entry = prod_agg
+                .entry(key)
+                .or_insert_with(|| (it.name, 0, 0));
+            entry.1 += sign * net_rev;
+            entry.2 += sign * it.qty_milli;
+        }
+    }
+    let mut top_products: Vec<ProductStatPoint> = prod_agg
+        .into_values()
+        .filter(|(_, rev, qty)| *rev != 0 || *qty != 0)
+        .map(|(name, total_revenue_paise, total_sold_milli)| ProductStatPoint {
+            name,
+            total_revenue_paise,
+            total_sold_milli,
+        })
+        .collect();
+    top_products.sort_by(|a, b| {
+        b.total_revenue_paise
+            .cmp(&a.total_revenue_paise)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    top_products.truncate(12);
 
-    // Daily trend data (sales vs expenses)
+    // Daily trend data (net sales excl. GST & returns, minus recorded COGS and operating expenses)
     let mut trend_stmt = conn.prepare(&format!(
         "SELECT t.tx_date,
-                COALESCE(SUM(CASE WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.amount_paise ELSE 0 END), 0) AS sales
+                COALESCE(SUM(CASE
+                    WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.subtotal_paise
+                    WHEN t.category = 'SALE' AND t.transaction_type = 'received' AND t.received_kind = 'SALES_RETURN' THEN -t.subtotal_paise
+                    ELSE 0 END), 0) AS sales,
+                COALESCE(SUM(CASE
+                    WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.total_direct_cost_paise
+                    WHEN t.category = 'SALE' AND t.transaction_type = 'received' AND t.received_kind = 'SALES_RETURN' THEN -t.total_direct_cost_paise
+                    ELSE 0 END), 0) AS cogs
          FROM transactions t
          WHERE {tx_where}
          GROUP BY t.tx_date
-         ORDER BY t.tx_date ASC
-         LIMIT 60"
+         ORDER BY t.tx_date ASC"
     ))?;
     let mut exp_clauses = vec!["is_reversed = 0".to_string()];
     let mut exp_binds: Vec<i64> = Vec::new();
@@ -344,34 +412,40 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
         *exp_by_day.entry(d).or_insert(0) += a;
     }
 
-    let mut sales_by_day = std::collections::BTreeMap::<String, i64>::new();
+    let mut sales_by_day = std::collections::BTreeMap::<String, (i64, i64)>::new();
     for r in trend_stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
     })? {
-        let (d, s) = r?;
-        *sales_by_day.entry(d).or_insert(0) += s;
+        let (d, s, c) = r?;
+        let e = sales_by_day.entry(d).or_insert((0, 0));
+        e.0 += s;
+        e.1 += c;
     }
     let mut hist_sales_day_stmt = conn.prepare(&format!(
-        "SELECT summary_date, COALESCE(SUM(sales_sent_amount_paise), 0)
+        "SELECT summary_date,
+                COALESCE(SUM(sales_sent_subtotal_paise - sales_returns_subtotal_paise), 0),
+                COALESCE(SUM(sales_sent_direct_cost_paise - sales_returns_direct_cost_paise), 0)
          FROM historical_tx_daily_summaries WHERE {hist_where} GROUP BY summary_date"
     ))?;
     for r in hist_sales_day_stmt.query_map(rusqlite::params_from_iter(hist_binds.iter()), |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
     })? {
-        let (d, s) = r?;
-        *sales_by_day.entry(d).or_insert(0) += s;
+        let (d, s, c) = r?;
+        let e = sales_by_day.entry(d).or_insert((0, 0));
+        e.0 += s;
+        e.1 += c;
     }
 
     let trend_data: Vec<TrendPoint> = sales_by_day
         .into_iter()
         .take(60)
-        .map(|(date, sales_paise)| {
+        .map(|(date, (sales_paise, cogs_paise))| {
             let expenses_paise = exp_by_day.get(&date).copied().unwrap_or(0);
             TrendPoint {
                 date,
                 sales_paise,
                 expenses_paise,
-                net_profit_paise: sales_paise - expenses_paise,
+                net_profit_paise: sales_paise - cogs_paise - expenses_paise,
             }
         })
         .collect();

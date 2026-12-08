@@ -24,7 +24,9 @@ const HISAB_MIGRATION_010_SQL: &str =
     include_str!("../migrations/010_hisab_simplified_ledger_maintenance.sql");
 const HISAB_MIGRATION_011_SQL: &str =
     include_str!("../migrations/011_hisab_statutory_archive_and_carry_forward.sql");
-pub const SCHEMA_VERSION: i64 = 11;
+const HISAB_MIGRATION_012_SQL: &str =
+    include_str!("../migrations/012_hisab_accounting_audit_fixes.sql");
+pub const SCHEMA_VERSION: i64 = 12;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -333,19 +335,19 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                     rusqlite::params![8, "008_hisab_attachment_fingerprints", Utc::now().to_rfc3339()],
                 )?;
             }
+            let ensure_col = |table: &str, col: &str, alter_sql: &str| -> AppResult<()> {
+                let mut st = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+                let exists = st
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .flatten()
+                    .any(|c| c == col);
+                drop(st);
+                if !exists {
+                    tx.execute_batch(alter_sql)?;
+                }
+                Ok(())
+            };
             if current_version < 9 {
-                let ensure_col = |table: &str, col: &str, alter_sql: &str| -> AppResult<()> {
-                    let mut st = tx.prepare(&format!("PRAGMA table_info({table})"))?;
-                    let exists = st
-                        .query_map([], |r| r.get::<_, String>(1))?
-                        .flatten()
-                        .any(|c| c == col);
-                    drop(st);
-                    if !exists {
-                        tx.execute_batch(alter_sql)?;
-                    }
-                    Ok(())
-                };
                 ensure_col(
                     "cloud_backup_settings",
                     "include_attachments",
@@ -384,18 +386,6 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
             if current_version < 10 {
                 let now_str = Utc::now().to_rfc3339();
                 tx.execute_batch(HISAB_MIGRATION_010_SQL)?;
-                let ensure_col = |table: &str, col: &str, alter_sql: &str| -> AppResult<()> {
-                    let mut st = tx.prepare(&format!("PRAGMA table_info({table})"))?;
-                    let exists = st
-                        .query_map([], |r| r.get::<_, String>(1))?
-                        .flatten()
-                        .any(|c| c == col);
-                    drop(st);
-                    if !exists {
-                        tx.execute_batch(alter_sql)?;
-                    }
-                    Ok(())
-                };
                 ensure_col(
                     "customers",
                     "retained_product_sent_paise",
@@ -442,6 +432,49 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![11, "011_hisab_statutory_archive_and_carry_forward", now_str],
+                )?;
+            }
+            if current_version < 12 {
+                let now_str = Utc::now().to_rfc3339();
+                ensure_col(
+                    "transactions",
+                    "received_kind",
+                    "ALTER TABLE transactions ADD COLUMN received_kind TEXT CHECK (received_kind IS NULL OR received_kind IN ('PURCHASE', 'SALES_RETURN', 'OTHER'));",
+                )?;
+                ensure_col(
+                    "statutory_archived_transactions",
+                    "received_kind",
+                    "ALTER TABLE statutory_archived_transactions ADD COLUMN received_kind TEXT CHECK (received_kind IS NULL OR received_kind IN ('PURCHASE', 'SALES_RETURN', 'OTHER'));",
+                )?;
+                ensure_col(
+                    "historical_tx_daily_summaries",
+                    "sales_returns_subtotal_paise",
+                    "ALTER TABLE historical_tx_daily_summaries ADD COLUMN sales_returns_subtotal_paise INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                ensure_col(
+                    "historical_tx_daily_summaries",
+                    "sales_returns_freight_paise",
+                    "ALTER TABLE historical_tx_daily_summaries ADD COLUMN sales_returns_freight_paise INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                ensure_col(
+                    "historical_tx_daily_summaries",
+                    "sales_returns_direct_cost_paise",
+                    "ALTER TABLE historical_tx_daily_summaries ADD COLUMN sales_returns_direct_cost_paise INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                ensure_col(
+                    "historical_tx_daily_summaries",
+                    "sales_returns_costed_count",
+                    "ALTER TABLE historical_tx_daily_summaries ADD COLUMN sales_returns_costed_count INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                ensure_col(
+                    "historical_tx_daily_summaries",
+                    "sales_returns_uncosted_count",
+                    "ALTER TABLE historical_tx_daily_summaries ADD COLUMN sales_returns_uncosted_count INTEGER NOT NULL DEFAULT 0;",
+                )?;
+                tx.execute_batch(HISAB_MIGRATION_012_SQL)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![12, "012_hisab_accounting_audit_fixes", now_str],
                 )?;
             }
             tx.commit()?;

@@ -490,7 +490,12 @@ pub fn export_sales_register_pdf(
     let mut pdf_rows = Vec::new();
     for tx in &reg.data {
         let type_lbl = if tx.transaction_type == "received" {
-            "Product Received"
+            match tx.received_kind.as_deref() {
+                Some("SALES_RETURN") => "Sales Return",
+                Some("OTHER") => "Product Received (Other)",
+                Some("PURCHASE") => "Product Received (Purchase)",
+                _ => "Product Received",
+            }
         } else {
             "Product Sent"
         };
@@ -530,6 +535,8 @@ pub fn export_sales_register_pdf(
         }
     }
 
+    let total_sent_all = reg.sent_total_paise + reg.historical_sent_total_paise;
+    let total_recv_all = reg.received_total_paise + reg.historical_received_total_paise;
     let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     Ok(render_pdf_report(PdfReportSpec {
         filename: format!("hisab_sales_register_{}.pdf", Utc::now().format("%Y%m%d")),
@@ -540,14 +547,14 @@ pub fn export_sales_register_pdf(
         generated_at: Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
         summary_lines: vec![format!(
             "Transactions: {} | Product Sent ({} entries): {} | Product Received ({} entries): {}",
-            reg.total,
-            reg.sent_count,
-            format_inr_plain(reg.sent_total_paise),
-            reg.received_count,
-            format_inr_plain(reg.received_total_paise),
+            reg.total + reg.historical_sent_count + reg.historical_received_count,
+            reg.sent_count + reg.historical_sent_count,
+            format_inr_plain(total_sent_all),
+            reg.received_count + reg.historical_received_count,
+            format_inr_plain(total_recv_all),
         )],
         sections: vec![PdfSection {
-            heading: format!("Sales & Product Entries ({} transactions)", reg.data.len()),
+            heading: format!("Sales & Product Entries ({} active transactions)", reg.data.len()),
             cols: vec![
                 PdfCol { header: "Date", x_mm: 12.0, max_chars: 11, bold: false },
                 PdfCol { header: "Customer", x_mm: 30.0, max_chars: 16, bold: true },
@@ -560,12 +567,12 @@ pub fn export_sales_register_pdf(
             rows: pdf_rows,
             totals: Some(vec![
                 "TOTALS".into(),
-                format!("Sent: {}", format_num_inr(reg.sent_total_paise)),
-                format!("Recv: {}", format_num_inr(reg.received_total_paise)),
+                format!("Sent: {}", format_num_inr(total_sent_all)),
+                format!("Recv: {}", format_num_inr(total_recv_all)),
                 "".into(),
                 "".into(),
-                "Net Sales".into(),
-                format_num_inr(reg.sent_total_paise),
+                "Total Billed Sent".into(),
+                format_num_inr(total_sent_all),
             ]),
             empty_note: "No sales transactions matched the selected filters.",
         }],
@@ -583,7 +590,12 @@ pub fn export_sales_register_xlsx(
     let mut x_rows = Vec::new();
     for tx in &reg.data {
         let type_lbl = if tx.transaction_type == "received" {
-            "Product Received"
+            match tx.received_kind.as_deref() {
+                Some("SALES_RETURN") => "Sales Return",
+                Some("OTHER") => "Product Received (Other)",
+                Some("PURCHASE") => "Product Received (Purchase)",
+                _ => "Product Received",
+            }
         } else {
             "Product Sent"
         };
@@ -620,6 +632,8 @@ pub fn export_sales_register_xlsx(
         }
     }
 
+    let total_sent_all = reg.sent_total_paise + reg.historical_sent_total_paise;
+    let total_recv_all = reg.received_total_paise + reg.historical_received_total_paise;
     let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     render_xlsx_report(
         format!("hisab_sales_register_{}.xlsx", Utc::now().format("%Y%m%d")),
@@ -629,8 +643,8 @@ pub fn export_sales_register_xlsx(
             subtitle: format!(
                 "Period: {} | Product Sent: {} | Product Received: {}",
                 period,
-                format_inr_plain(reg.sent_total_paise),
-                format_inr_plain(reg.received_total_paise)
+                format_inr_plain(total_sent_all),
+                format_inr_plain(total_recv_all)
             ),
             widths: vec![13.0, 24.0, 18.0, 34.0, 14.0, 15.0, 16.0],
             headers: vec![
@@ -645,12 +659,12 @@ pub fn export_sales_register_xlsx(
             rows: x_rows,
             totals: Some(vec![
                 XlsxCell::Text("TOTALS".into()),
-                XlsxCell::Text(format!("Sent: {}", format_inr_plain(reg.sent_total_paise))),
-                XlsxCell::Text(format!("Recv: {}", format_inr_plain(reg.received_total_paise))),
+                XlsxCell::Text(format!("Sent: {}", format_inr_plain(total_sent_all))),
+                XlsxCell::Text(format!("Recv: {}", format_inr_plain(total_recv_all))),
                 XlsxCell::Text("".into()),
                 XlsxCell::Text("".into()),
-                XlsxCell::Text("Sent Total".into()),
-                XlsxCell::InrPaise(reg.sent_total_paise),
+                XlsxCell::Text("Total Billed Sent".into()),
+                XlsxCell::InrPaise(total_sent_all),
             ]),
             empty_note: "No sales transactions matched.",
         }],
@@ -700,6 +714,8 @@ pub fn export_payments_register_pdf(
         ]);
     }
 
+    let total_rx_all = resp.summary.total_receipts_paise + resp.summary.historical_receipts_paise;
+    let total_tx_all = resp.summary.total_disbursements_paise + resp.summary.historical_disbursements_paise;
     let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     Ok(render_pdf_report(PdfReportSpec {
         filename: format!("hisab_payments_register_{}.pdf", Utc::now().format("%Y%m%d")),
@@ -711,12 +727,12 @@ pub fn export_payments_register_pdf(
         summary_lines: vec![format!(
             "Entries: {} | Payments Received: {} | Payments Given: {} | Net Cashflow: {}",
             resp.data.len(),
-            format_inr_plain(resp.summary.total_receipts_paise),
-            format_inr_plain(resp.summary.total_disbursements_paise),
+            format_inr_plain(total_rx_all),
+            format_inr_plain(total_tx_all),
             format_inr_plain(resp.summary.net_cashflow_paise),
         )],
         sections: vec![PdfSection {
-            heading: format!("Payments & Linked Receipts ({} entries)", resp.data.len()),
+            heading: format!("Payments & Linked Receipts ({} active entries)", resp.data.len()),
             cols: vec![
                 PdfCol { header: "Date", x_mm: 12.0, max_chars: 11, bold: false },
                 PdfCol { header: "Customer", x_mm: 30.0, max_chars: 20, bold: true },
@@ -729,9 +745,9 @@ pub fn export_payments_register_pdf(
             totals: Some(vec![
                 "NET".into(),
                 format!("{} entries", resp.data.len()),
-                format!("In: {}", format_num_inr(resp.summary.total_receipts_paise)),
+                format!("In: {}", format_num_inr(total_rx_all)),
                 "".into(),
-                format!("Out: {}", format_num_inr(resp.summary.total_disbursements_paise)),
+                format!("Out: {}", format_num_inr(total_tx_all)),
                 format_num_inr(resp.summary.net_cashflow_paise),
             ]),
             empty_note: "No payment entries matched the selected filters.",
@@ -774,6 +790,8 @@ pub fn export_payments_register_xlsx(
             XlsxCell::InrPaise(amt),
         ]);
     }
+    let total_rx_all = resp.summary.total_receipts_paise + resp.summary.historical_receipts_paise;
+    let total_tx_all = resp.summary.total_disbursements_paise + resp.summary.historical_disbursements_paise;
     let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     render_xlsx_report(
         format!("hisab_payments_register_{}.xlsx", Utc::now().format("%Y%m%d")),
@@ -783,8 +801,8 @@ pub fn export_payments_register_xlsx(
             subtitle: format!(
                 "Period: {} | Received: {} | Given: {} | Net: {}",
                 period,
-                format_inr_plain(resp.summary.total_receipts_paise),
-                format_inr_plain(resp.summary.total_disbursements_paise),
+                format_inr_plain(total_rx_all),
+                format_inr_plain(total_tx_all),
                 format_inr_plain(resp.summary.net_cashflow_paise)
             ),
             widths: vec![13.0, 26.0, 22.0, 12.0, 32.0, 16.0],
@@ -801,11 +819,11 @@ pub fn export_payments_register_xlsx(
                 XlsxCell::Text("NET".into()),
                 XlsxCell::Text(format!(
                     "In: {}",
-                    format_inr_plain(resp.summary.total_receipts_paise)
+                    format_inr_plain(total_rx_all)
                 )),
                 XlsxCell::Text(format!(
                     "Out: {}",
-                    format_inr_plain(resp.summary.total_disbursements_paise)
+                    format_inr_plain(total_tx_all)
                 )),
                 XlsxCell::Text("".into()),
                 XlsxCell::Text("Net Cash Movement".into()),
@@ -1441,11 +1459,12 @@ pub fn export_analysis_pdf(
 
     let mut summary_lines = vec![
         format!(
-            "Sales Revenue: {} | Net Revenue: {} | Operating Exp: {} | Payroll Exp: {} | Net Profit: {}",
+            "Net Sales (Excl. GST): {} | Net Revenue: {} | Operating Exp: {} | Payroll Exp: {} | {}: {}",
             format_inr_plain(pnl.sales_revenue_paise),
             format_inr_plain(pnl.net_revenue_paise),
             format_inr_plain(pnl.operating_expenses_paise),
             format_inr_plain(pnl.payroll_expenses_paise),
+            if pnl.has_complete_cost_data { "Net Profit" } else { "Net Profit (Incomplete Cost)" },
             format_inr_plain(pnl.net_profit_paise),
         ),
         format!(
@@ -1468,22 +1487,28 @@ pub fn export_analysis_pdf(
     let include_all = section.is_empty() || section == "overview";
 
     if include_all || section == "pnl" {
+        let gross_label = if pnl.has_complete_cost_data {
+            format!("Gross Profit ({:.2}%)", pnl.gross_margin_pct)
+        } else {
+            "Gross Profit (Incomplete - Missing Unit Cost)".to_string()
+        };
+        let net_label = if pnl.has_complete_cost_data {
+            format!("NET PROFIT ({:.2}%)", pnl.profit_margin_pct)
+        } else {
+            "NET PROFIT (Incomplete - Missing Unit Cost)".to_string()
+        };
         let mut pnl_rows = vec![
-            vec!["Sales Revenue (Product Sent)".into(), format_num_inr(pnl.sales_revenue_paise)],
+            vec!["Gross Sales (After Discounts, Excl. GST)".into(), format_num_inr(pnl.gross_sales_paise)],
+            vec!["Less: Sales Returns (Excl. GST)".into(), format_num_inr(-pnl.sales_returns_paise)],
+            vec!["Net Sales Revenue".into(), format_num_inr(pnl.sales_revenue_paise)],
             vec!["Transport / Freight Recovered".into(), format_num_inr(pnl.freight_recovered_paise)],
-            vec!["Adjustments Net".into(), format_num_inr(pnl.adjustments_income_paise)],
             vec!["Net Operating Revenue".into(), format_num_inr(pnl.net_revenue_paise)],
-            vec!["Recorded Direct Product Cost".into(), format_num_inr(-pnl.recorded_direct_cost_paise)],
-            vec![
-                format!("Gross Margin ({:.2}%)", pnl.gross_margin_pct),
-                format_num_inr(pnl.gross_profit_paise),
-            ],
+            vec!["Recorded Direct Product Cost (COGS)".into(), format_num_inr(-pnl.recorded_direct_cost_paise)],
+            vec![gross_label, format_num_inr(pnl.gross_profit_paise)],
+            vec!["Other Income / Adjustments Net".into(), format_num_inr(pnl.adjustments_income_paise)],
             vec!["Operating Expenses (Accrual)".into(), format_num_inr(-pnl.operating_expenses_paise)],
             vec!["Payroll Expenses (Accrual Earned)".into(), format_num_inr(-pnl.payroll_expenses_paise)],
-            vec![
-                format!("NET PROFIT ({:.2}%)", pnl.profit_margin_pct),
-                format_num_inr(pnl.net_profit_paise),
-            ],
+            vec![net_label, format_num_inr(pnl.net_profit_paise)],
         ];
         for (cat, amt) in &pnl.expense_breakdown {
             pnl_rows.push(vec![format!("  Exp Breakdown: {cat}"), format_num_inr(*amt)]);
@@ -1675,15 +1700,23 @@ pub fn export_analysis_xlsx(
     let cf = &data.cash_flow;
 
     let mut pnl_rows = vec![
-        vec![XlsxCell::Text("Sales Revenue (Product Sent)".into()), XlsxCell::InrPaise(pnl.sales_revenue_paise)],
+        vec![XlsxCell::Text("Gross Sales (After Discounts, Excl. GST)".into()), XlsxCell::InrPaise(pnl.gross_sales_paise)],
+        vec![XlsxCell::Text("Less: Sales Returns (Excl. GST)".into()), XlsxCell::InrPaise(-pnl.sales_returns_paise)],
+        vec![XlsxCell::Text("Net Sales Revenue".into()), XlsxCell::InrPaise(pnl.sales_revenue_paise)],
         vec![XlsxCell::Text("Transport Recovered".into()), XlsxCell::InrPaise(pnl.freight_recovered_paise)],
-        vec![XlsxCell::Text("Adjustments Net".into()), XlsxCell::InrPaise(pnl.adjustments_income_paise)],
         vec![XlsxCell::Text("Net Operating Revenue".into()), XlsxCell::InrPaise(pnl.net_revenue_paise)],
-        vec![XlsxCell::Text("Recorded Direct Product Cost".into()), XlsxCell::InrPaise(-pnl.recorded_direct_cost_paise)],
-        vec![XlsxCell::Text("Gross Profit".into()), XlsxCell::InrPaise(pnl.gross_profit_paise)],
+        vec![XlsxCell::Text("Recorded Direct Product Cost (COGS)".into()), XlsxCell::InrPaise(-pnl.recorded_direct_cost_paise)],
+        vec![
+            XlsxCell::Text(if pnl.has_complete_cost_data { "Gross Profit" } else { "Gross Profit (Incomplete - Missing Unit Cost)" }.into()),
+            XlsxCell::InrPaise(pnl.gross_profit_paise),
+        ],
+        vec![XlsxCell::Text("Other Income / Adjustments Net".into()), XlsxCell::InrPaise(pnl.adjustments_income_paise)],
         vec![XlsxCell::Text("Operating Expenses".into()), XlsxCell::InrPaise(-pnl.operating_expenses_paise)],
         vec![XlsxCell::Text("Payroll Expenses".into()), XlsxCell::InrPaise(-pnl.payroll_expenses_paise)],
-        vec![XlsxCell::Text("Net Profit".into()), XlsxCell::InrPaise(pnl.net_profit_paise)],
+        vec![
+            XlsxCell::Text(if pnl.has_complete_cost_data { "Net Profit" } else { "Net Profit (Incomplete - Missing Unit Cost)" }.into()),
+            XlsxCell::InrPaise(pnl.net_profit_paise),
+        ],
     ];
     for (cat, amt) in &pnl.expense_breakdown {
         pnl_rows.push(vec![

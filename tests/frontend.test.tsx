@@ -1613,4 +1613,101 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
       expect(invokeMock).toHaveBeenCalledWith("cmd_retry_maintenance", expect.anything()),
     );
   });
+
+  it("AnalyticsPage omits 'Sales + Recoveries', shows Sales Returns breakdown, and marks incomplete profit", async () => {
+    const baseImpl = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, args: unknown) => {
+      if (cmd === "cmd_get_analysis") {
+        return {
+          startDate: "2026-04-01",
+          endDate: "2027-03-31",
+          profitAndLoss: {
+            grossSalesPaise: 55_000_000,
+            salesReturnsPaise: 5_000_000,
+            salesRevenuePaise: 50_000_000,
+            freightRecoveredPaise: 0,
+            adjustmentsIncomePaise: 0,
+            netRevenuePaise: 50_000_000,
+            recordedDirectCostPaise: 0,
+            grossProfitPaise: 50_000_000,
+            grossMarginPct: 100.0,
+            hasCompleteCostData: false,
+            costedLinesCount: 0,
+            uncostedLinesCount: 1,
+            operatingExpensesPaise: 2_000_000,
+            payrollExpensesPaise: 1_000_000,
+            netProfitPaise: 47_000_000,
+            profitMarginPct: 94.0,
+            expenseBreakdown: [],
+          },
+          cashFlow: {
+            customerPaymentsReceivedPaise: 30_000_000,
+            saleInlinePaymentsReceivedPaise: 0,
+            totalCashInPaise: 30_000_000,
+            customerPaymentsGivenPaise: 0,
+            receivedGoodsInlinePaidPaise: 0,
+            expensePaymentsPaise: 2_000_000,
+            payrollPaymentsPaise: 1_000_000,
+            payrollAdvancesPaise: 0,
+            totalCashOutPaise: 3_000_000,
+            netCashFlowPaise: 27_000_000,
+            methodsBreakdown: [],
+          },
+          totalReceivablesPaise: 20_000_000,
+          totalPayablesPaise: 0,
+          netOutstandingPaise: 20_000_000,
+          customerBalances: [],
+          productsReceivedTotalPaise: 5_000_000,
+          trendData: [],
+          topProducts: [],
+          expenseSummary: {
+            expenses: [],
+            totalAmountPaise: 2_000_000,
+            paidAmountPaise: 2_000_000,
+            unpaidAmountPaise: 0,
+            total: 1,
+            page: 1,
+            limit: 500,
+            totalPages: 1,
+          },
+          payrollSummary: {
+            totalStaffCount: 1,
+            activeStaffCount: 1,
+            totalDuePaise: 0,
+            totalAdvancePaise: 0,
+            totalMonthEarnedPaise: 1_000_000,
+            totalMonthPaidPaise: 1_000_000,
+          },
+        };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    wrap(<AnalyticsPage />);
+    expect(await screen.findByText("Net Revenue")).toBeInTheDocument();
+    expect(screen.queryByText(/Sales \+ Recoveries/i)).toBeNull();
+    expect(screen.getByText(/Net Profit \(Incomplete — Missing Cost\)/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Profit & Loss" }));
+    expect(await screen.findByText(/Gross Sales \(After Discounts, Excl\. GST\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Less: Sales Returns \(Excl\. GST\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Gross Profit \(Incomplete — Missing Unit Cost\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Net Profit \(Incomplete — Missing Unit Cost\)/i)).toBeInTheDocument();
+  });
+
+  it("SaleTransactionModal classifies Product Received as Purchase vs Sales Return vs Other", async () => {
+    wrap(<SalesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /New Entry/i }));
+    expect(await screen.findByText("New Product Transaction")).toBeInTheDocument();
+    const dirSelect = screen.getByLabelText(/Direction \*/i);
+    expect(screen.queryByLabelText(/Receipt Classification/i)).toBeNull();
+
+    fireEvent.change(dirSelect, { target: { value: "received" } });
+    const rkSelect = await screen.findByLabelText(/Receipt Classification/i);
+    expect(screen.getByRole("option", { name: /Purchase \/ Supplier Goods/i })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Sales Return from Customer/i })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Other Product Receipt/i })).toBeInTheDocument();
+    fireEvent.change(rkSelect, { target: { value: "sales_return" } });
+    expect((rkSelect as HTMLSelectElement).value).toBe("sales_return");
+  });
 });

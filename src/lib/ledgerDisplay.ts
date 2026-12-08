@@ -126,6 +126,7 @@ export interface TxTypeVisual {
 export function txTypeVisuals(
   tx: Pick<TransactionRecord, "docKind" | "category" | "transactionType" | "isReversed"> & {
     notes?: string | null;
+    receivedKind?: string | null;
   }
 ): TxTypeVisual {
   if (tx.isReversed || tx.docKind === "REVERSAL") {
@@ -164,8 +165,16 @@ export function txTypeVisuals(
     default:
       if (tx.category === "SALE") {
         if (tx.transactionType === "received") {
+          const rk = (tx.receivedKind || "").toUpperCase();
           return {
-            label: "Product Received",
+            label:
+              rk === "SALES_RETURN"
+                ? "Sales Return"
+                : rk === "OTHER"
+                ? "Product Received (Other)"
+                : rk === "PURCHASE"
+                ? "Product Received (Purchase)"
+                : "Product Received",
             badgeClass: "border-violet-500/40 bg-violet-500/15 text-violet-500 font-semibold",
             dotClass: "bg-violet-500",
             amountClass: "text-violet-500",
