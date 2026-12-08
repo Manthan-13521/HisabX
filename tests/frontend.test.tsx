@@ -1993,11 +1993,27 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
       ],
     };
 
+    const multiNoExtraTx: TransactionRecord = {
+      ...multiTx,
+      id: "tx_multi_zero_charges",
+      txDate: "2026-12-06",
+      amountPaise: 9322,
+      transportationCostPaise: 0,
+      discountPaise: 0,
+      cgstPaise: 711,
+      sgstPaise: 711,
+      igstPaise: 0,
+      items: [
+        { ...multiTx.items[0], name: "Alpha Item" },
+        { ...multiTx.items[1], name: "Beta Item" },
+      ],
+    };
+
     invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
       if (cmd === "cmd_list_transactions") {
         return {
-          data: [multiTx, singleTx],
-          total: 2,
+          data: [multiTx, singleTx, multiNoExtraTx],
+          total: 3,
           page: 1,
           limit: 500,
           totalPages: 1,
@@ -2016,24 +2032,25 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     expect(await screen.findByText("Product 1")).toBeInTheDocument();
     expect(screen.getByText("Product 2")).toBeInTheDocument();
     expect(screen.getByText("Single Product")).toBeInTheDocument();
+    expect(screen.getByText("Alpha Item")).toBeInTheDocument();
+    expect(screen.getByText("Beta Item")).toBeInTheDocument();
 
-    // Multi-product pill shows count, NO tiny Bill Total label under Product 2
-    expect(screen.getByText("2 products")).toBeInTheDocument();
+    // NO tiny Bill Total label under product names
     expect(screen.queryByText(/Bill Total:/i)).toBeNull();
 
-    // Summary row below last product renders Subtotal, Transport, Discount, GST, and highlighted Bill Total (only 1 instance for the 1 multi-product tx)
-    const billTotalLabels = screen.getAllByText("Bill Total");
-    expect(billTotalLabels).toHaveLength(1);
+    // Compact summary line shows Subtotal, non-zero charges only, and Total aligned after last product
+    const summaryWithAllCharges = screen.getByText("Subtotal ₹79.00 · Transport ₹10.00 · Discount -₹5.00 · GST ₹14.22");
+    expect(summaryWithAllCharges).toBeInTheDocument();
     const p2El = screen.getByText("Product 2");
-    expect(Boolean(p2El.compareDocumentPosition(billTotalLabels[0]) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
-
-    expect(screen.getByText("₹79.00")).toBeInTheDocument();
-    expect(screen.getByText("₹10.00")).toBeInTheDocument();
-    expect(screen.getByText("-₹5.00")).toBeInTheDocument();
-    expect(screen.getByText("₹14.22")).toBeInTheDocument();
+    expect(Boolean(p2El.compareDocumentPosition(summaryWithAllCharges) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
     expect(screen.getByText("₹98.22")).toBeInTheDocument();
 
-    // Single attachment & reverse action per bill (1 for multiTx + 1 for singleTx = 2 total)
-    expect(screen.getAllByTitle("Reverse transaction")).toHaveLength(2);
+    // Zero-value Transport and Discount are hidden on multiNoExtraTx
+    const summaryZeroExtra = screen.getByText("Subtotal ₹79.00 · GST ₹14.22");
+    expect(summaryZeroExtra).toBeInTheDocument();
+    expect(screen.getByText("₹93.22")).toBeInTheDocument();
+
+    // Single attachment & reverse action per bill (1 for multiTx + 1 for singleTx + 1 for multiNoExtraTx = 3 total)
+    expect(screen.getAllByTitle("Reverse transaction")).toHaveLength(3);
   });
 });

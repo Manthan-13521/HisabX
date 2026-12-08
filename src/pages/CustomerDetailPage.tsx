@@ -669,20 +669,12 @@ export function CustomerDetailPage() {
                 </tr>
               </tbody>
             ) : (
-              ledgerGroups.map((group, groupIdx) => {
-                const prevWasMulti = groupIdx > 0 && ledgerGroups[groupIdx - 1].isMultiItem;
-                const needsGapBefore = groupIdx > 0 && (group.isMultiItem || prevWasMulti);
-
+              ledgerGroups.map((group) => {
                 if (!group.isMultiItem) {
                   const row = group.rows[0];
                   const vis = txTypeVisuals(row.tx);
                   return (
                     <tbody key={group.txId}>
-                      {needsGapBefore && (
-                        <tr aria-hidden="true" className="h-2.5 bg-background/40">
-                          <td colSpan={7} className="p-0 border-b border-border" />
-                        </tr>
-                      )}
                       <tr className="border-b border-border-subtle hover:bg-surface-hover/50 align-top">
                         <td className="px-4 py-2.5 text-muted whitespace-nowrap">
                           {formatDateDDMMYYYY(row.txDate)}
@@ -727,44 +719,44 @@ export function CustomerDetailPage() {
                 const vis = txTypeVisuals(tx);
                 const itemsSubtotalPaise = group.rows.reduce((sum, r) => sum + r.totalPaise, 0);
                 const taxTotal = (tx.cgstPaise || 0) + (tx.sgstPaise || 0) + (tx.igstPaise || 0);
+                const chargeSummary: string[] = [`Subtotal ${formatRupees(itemsSubtotalPaise)}`];
+                if (tx.transportationCostPaise > 0) {
+                  chargeSummary.push(`Transport ${formatRupees(tx.transportationCostPaise)}`);
+                }
+                if (tx.discountPaise > 0) {
+                  chargeSummary.push(`Discount -${formatRupees(tx.discountPaise)}`);
+                }
+                if (taxTotal > 0) {
+                  chargeSummary.push(`GST ${formatRupees(taxTotal)}`);
+                }
 
                 return (
                   <tbody key={group.txId}>
-                    {needsGapBefore && (
-                      <tr aria-hidden="true" className="h-2.5 bg-background/40">
-                        <td colSpan={7} className="p-0 border-b border-border" />
-                      </tr>
-                    )}
                     {group.rows.map((row, itemIdx) => (
                       <tr
                         key={row.key}
-                        className={`bg-surface-hover/25 hover:bg-surface-hover/40 align-top transition-colors ${
-                          itemIdx === 0 ? "border-t border-border" : "border-t border-border-subtle/60"
+                        className={`bg-surface-hover/20 hover:bg-surface-hover/35 align-middle transition-colors ${
+                          itemIdx === 0 ? "border-t border-border" : "border-t border-border-subtle/40"
                         }`}
                       >
-                        <td className="px-4 py-2.5 text-muted whitespace-nowrap border-l-2 border-l-brand/60">
+                        <td className="px-4 py-1.5 text-xs text-muted whitespace-nowrap border-l-2 border-l-border">
                           {row.isFirstRowOfTx ? formatDateDDMMYYYY(row.txDate) : ""}
                         </td>
-                        <td className="px-4 py-2.5 whitespace-nowrap">
+                        <td className="px-4 py-1.5 whitespace-nowrap">
                           {row.isFirstRowOfTx ? (
-                            <div className="flex flex-col items-start gap-1">
-                              <TxTypeBadge tx={row.tx} labelOverride={row.txTypeLabel} />
-                              <span className="text-[11px] font-medium text-muted">
-                                {group.rows.length} products
-                              </span>
-                            </div>
+                            <TxTypeBadge tx={row.tx} labelOverride={row.txTypeLabel} />
                           ) : (
                             ""
                           )}
                         </td>
-                        <td className="px-4 py-2.5">
-                          <div className="font-medium text-foreground">{row.particulars}</div>
+                        <td className="px-4 py-1.5">
+                          <div className="text-xs font-medium text-foreground">{row.particulars}</div>
                           {row.subDetails.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5 mt-1">
+                            <div className="flex flex-wrap gap-1 mt-0.5">
                               {row.subDetails.map((d, i) => (
                                 <span
                                   key={i}
-                                  className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted"
+                                  className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/70 border border-border-subtle text-muted"
                                 >
                                   {d}
                                 </span>
@@ -772,87 +764,54 @@ export function CustomerDetailPage() {
                             </div>
                           )}
                         </td>
-                        <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                        <td className="px-4 py-1.5 text-xs text-right tabular-nums text-muted whitespace-nowrap">
                           {row.qtyDisplay}
                         </td>
-                        <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                        <td className="px-4 py-1.5 text-xs text-right tabular-nums text-muted whitespace-nowrap">
                           {row.unitPriceDisplay}
                         </td>
-                        <td className="px-4 py-2.5 text-right tabular-nums font-medium text-foreground/90 whitespace-nowrap">
+                        <td className="px-4 py-1.5 text-xs text-right tabular-nums font-medium text-foreground whitespace-nowrap">
                           {formatRupees(row.totalPaise)}
                         </td>
-                        <td className="px-4 py-2.5 text-right whitespace-nowrap border-r border-r-border">
+                        <td className="px-4 py-1.5 text-right whitespace-nowrap border-r border-r-border">
                           {row.isFirstRowOfTx && renderReceiptActions(row)}
                         </td>
                       </tr>
                     ))}
-                    <tr className="bg-brand/10 border-t border-brand/30 border-b border-b-border">
-                      <td colSpan={2} className="px-4 py-2.5 border-l-2 border-l-brand/60" />
-                      <td colSpan={3} className="px-4 py-2.5">
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                          <span className="text-muted">
-                            Subtotal{" "}
-                            <span className="font-semibold text-foreground tabular-nums">
-                              {formatRupees(itemsSubtotalPaise)}
-                            </span>
-                          </span>
-                          {tx.transportationCostPaise > 0 && (
-                            <span className="text-muted">
-                              Transport{" "}
-                              <span className="font-semibold text-foreground tabular-nums">
-                                {formatRupees(tx.transportationCostPaise)}
-                              </span>
-                            </span>
-                          )}
-                          {tx.discountPaise > 0 && (
-                            <span className="text-muted">
-                              Discount{" "}
-                              <span className="font-semibold text-emerald-500 tabular-nums">
-                                -{formatRupees(tx.discountPaise)}
-                              </span>
-                            </span>
-                          )}
-                          {taxTotal > 0 && (
-                            <span className="text-muted">
-                              GST{" "}
-                              <span className="font-semibold text-foreground tabular-nums">
-                                {formatRupees(taxTotal)}
-                              </span>
-                            </span>
-                          )}
+                    <tr className="bg-surface-hover/35 border-t border-border-subtle border-b border-border">
+                      <td colSpan={2} className="px-4 py-1.5 border-l-2 border-l-border" />
+                      <td colSpan={3} className="px-4 py-1.5">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
+                          <span>{chargeSummary.join(" · ")}</span>
                           {tx.paidAmountPaise > 0 && tx.category === "SALE" && (
-                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted">
-                              Paid at time ({(tx.paymentMethod || "cash").toUpperCase()}): {formatRupees(tx.paidAmountPaise)}
+                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/70 border border-border-subtle text-muted">
+                              Paid ({(tx.paymentMethod || "cash").toUpperCase()}): {formatRupees(tx.paidAmountPaise)}
                             </span>
                           )}
                           {tx.linkedInvoiceNumber && (
-                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted">
+                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/70 border border-border-subtle text-muted">
                               Invoice: {tx.linkedInvoiceNumber}
                             </span>
                           )}
                           {tx.referenceNo?.trim() && (
-                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted">
+                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/70 border border-border-subtle text-muted">
                               Ref: {tx.referenceNo.trim()}
                             </span>
                           )}
                           {tx.notes?.trim() && (
-                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted">
+                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/70 border border-border-subtle text-muted">
                               {tx.notes.trim()}
                             </span>
                           )}
                         </div>
                       </td>
-                      <td className="px-4 py-2.5 text-right whitespace-nowrap align-middle">
-                        <div className="inline-flex flex-col items-end px-2.5 py-1 rounded-lg bg-brand/15 border border-brand/35">
-                          <span className="text-[10px] font-semibold uppercase tracking-wider text-brand">
-                            Bill Total
-                          </span>
-                          <span className={`text-base font-bold tabular-nums leading-tight ${vis.amountClass}`}>
-                            {formatRupees(tx.amountPaise)}
-                          </span>
-                        </div>
+                      <td className="px-4 py-1.5 text-right whitespace-nowrap">
+                        <span className="text-xs font-medium text-muted mr-1.5">Total</span>
+                        <span className={`text-sm font-bold tabular-nums ${vis.amountClass}`}>
+                          {formatRupees(tx.amountPaise)}
+                        </span>
                       </td>
-                      <td className="px-4 py-2.5 border-r border-r-border" />
+                      <td className="px-4 py-1.5 border-r border-r-border" />
                     </tr>
                   </tbody>
                 );
