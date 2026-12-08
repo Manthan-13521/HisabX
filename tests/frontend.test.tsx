@@ -1550,8 +1550,29 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     expect(screen.getAllByText("Balance Carried Forward").length).toBeGreaterThan(0);
     expect(screen.queryByText(/Filtered Totals/i)).toBeNull();
 
-    const carryForwardBtn = screen.getByRole("button", { name: /^Carry Forward Balance$/i });
-    const cutoffBtn = screen.getByRole("button", { name: /Delete Records Before Date/i });
+    // Verify toolbar dropdowns (Delete + Export) and exact bottom-right order: Adjustment -> Add Payment -> Add Sale
+    const deleteBtn = screen.getByRole("button", { name: /^Delete$/i });
+    const exportBtn = screen.getByRole("button", { name: /^Export$/i });
+    expect(deleteBtn).toBeInTheDocument();
+    expect(exportBtn).toBeInTheDocument();
+
+    const adjBtn = screen.getByRole("button", { name: /^Adjustment$/i });
+    const payBtn = screen.getByRole("button", { name: /^Add Payment$/i });
+    const saleBtn = screen.getByRole("button", { name: /^Add Sale$/i });
+    expect(
+      adjBtn.compareDocumentPosition(payBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      payBtn.compareDocumentPosition(saleBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    fireEvent.click(exportBtn);
+    expect(screen.getByRole("menuitem", { name: /Export Excel/i })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Export PDF/i })).toBeInTheDocument();
+
+    fireEvent.click(deleteBtn);
+    const carryForwardBtn = screen.getByRole("menuitem", { name: /^Carry Forward Balance$/i });
+    expect(screen.getByRole("menuitem", { name: /Delete Records Before Date/i })).toBeInTheDocument();
 
     // Open Carry Forward Balance modal — verify compact layout without clutter or inline Legal Hold controls
     fireEvent.click(carryForwardBtn);
@@ -1565,8 +1586,9 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     expect(screen.queryByRole("button", { name: /^Carry Forward$/i })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
 
-    // Open Delete Records Before Date modal — verify dynamic count update & DELETE RECORDS phrase
-    fireEvent.click(cutoffBtn);
+    // Open Delete Records Before Date modal via Delete dropdown — verify dynamic count update & DELETE RECORDS phrase
+    fireEvent.click(screen.getByRole("button", { name: /^Delete$/i }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Delete Records Before Date/i }));
     expect(await screen.findByText("3 records")).toBeInTheDocument();
     expect(screen.getByPlaceholderText("DELETE RECORDS")).toBeInTheDocument();
     expect(
@@ -1645,7 +1667,8 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     );
 
     expect(await screen.findByText("Rajeshwari Traders")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /^Carry Forward Balance$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Delete$/i }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Carry Forward Balance$/i }));
 
     expect(await screen.findByText("1 record")).toBeInTheDocument();
     expect(screen.getByText(/Balance to carry forward \(Receivable\)/i)).toBeInTheDocument();

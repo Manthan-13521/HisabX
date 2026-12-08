@@ -1,20 +1,26 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   ArrowUpDown,
   CalendarX2,
+  ChevronDown,
+  Download,
   FileCheck,
+  FileSpreadsheet,
+  FileText,
   Loader2,
   Paperclip,
   Plus,
   RotateCcw,
   Scale,
   Search,
+  Trash2,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import {
+  downloadExportResult,
   fileToBase64,
   formatRupees,
   generateIdempotencyKey,
@@ -30,7 +36,6 @@ import {
   type DatePresetKey,
 } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
-import { ExportActionButtons } from "../components/ExportActionButtons";
 import { AttachmentViewer } from "../components/AttachmentViewer";
 import { Modal } from "../components/Modal";
 import { SaleTransactionModal } from "../components/SaleTransactionModal";
@@ -79,6 +84,38 @@ export function CustomerDetailPage() {
   const [reverseTxId, setReverseTxId] = useState<string | null>(null);
   const [reverseReason, setReverseReason] = useState("");
   const [cleanupMode, setCleanupMode] = useState<PartyCleanupMode | null>(null);
+
+  // Header toolbar dropdowns
+  const [deleteMenuOpen, setDeleteMenuOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [exportingKind, setExportingKind] = useState<"xlsx" | "pdf" | null>(null);
+  const deleteMenuRef = useRef<HTMLDivElement>(null);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!deleteMenuOpen && !exportMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (deleteMenuOpen && deleteMenuRef.current && !deleteMenuRef.current.contains(target)) {
+        setDeleteMenuOpen(false);
+      }
+      if (exportMenuOpen && exportMenuRef.current && !exportMenuRef.current.contains(target)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setDeleteMenuOpen(false);
+        setExportMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [deleteMenuOpen, exportMenuOpen]);
 
   const { data: detail, isLoading: detailLoading } = useQuery({
     queryKey: ["customer-detail", customerId],
@@ -187,6 +224,31 @@ export function CustomerDetailPage() {
     }
   };
 
+  const handleExport = async (kind: "xlsx" | "pdf") => {
+    if (exportingKind) return;
+    setExportMenuOpen(false);
+    setExportingKind(kind);
+    try {
+      const filter = {
+        customerId,
+        startDate: dateRange.startDate,
+        endDate: dateRange.endDate,
+        transactionType: txTypeFilter || undefined,
+        paymentMethod: methodFilter || undefined,
+      };
+      const res =
+        kind === "xlsx"
+          ? await ipc.exportCustomerHistoryXlsx(filter)
+          : await ipc.exportCustomerHistoryPdf(filter);
+      downloadExportResult(res);
+      toast.success(`Exported ${res.filename}`);
+    } catch (err) {
+      toast.error(parseIpcError(err));
+    } finally {
+      setExportingKind(null);
+    }
+  };
+
   if (detailLoading || !detail) {
     return (
       <div className="p-12 flex items-center justify-center gap-2 text-sm text-muted">
@@ -212,82 +274,149 @@ export function CustomerDetailPage() {
   return (
     <div className="space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
+      <div className="flex flex-col md:flex-row md:items-stretch justify-between gap-4">
         <div className="flex items-start gap-3">
           <button
             type="button"
             onClick={() => navigate("/customers")}
             aria-label="Back to Customers"
-            className="mt-1 p-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-foreground"
+            className="mt-1 p-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-foreground shrink-0"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
-          <div>
-            <h1 className="text-2xl font-bold text-foreground">{customer.name}</h1>
-            <div className="text-xs text-muted flex flex-wrap items-center gap-3 mt-0.5">
-              {customer.businessName && <span>{customer.businessName}</span>}
-              {customer.phone && <span>Mobile: {customer.phone}</span>}
-              {customer.gstNumber && <span className="font-mono">GSTIN: {customer.gstNumber}</span>}
-              {customer.address && <span>{customer.address}</span>}
+          <div className="space-y-2.5">
+            <div>
+              <h1 className="text-2xl font-bold text-foreground">{customer.name}</h1>
+              <div className="text-xs text-muted flex flex-wrap items-center gap-3 mt-0.5">
+                {customer.businessName && <span>{customer.businessName}</span>}
+                {customer.phone && <span>Mobile: {customer.phone}</span>}
+                {customer.gstNumber && <span className="font-mono">GSTIN: {customer.gstNumber}</span>}
+                {customer.address && <span>{customer.address}</span>}
+              </div>
+            </div>
+
+            <div ref={deleteMenuRef} className="relative inline-block">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={deleteMenuOpen}
+                onClick={() => {
+                  setExportMenuOpen(false);
+                  setDeleteMenuOpen((o) => !o);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-surface border border-border hover:bg-surface-hover text-xs font-medium text-foreground"
+              >
+                <Trash2 className="w-3.5 h-3.5 text-rose-500" />
+                Delete
+                <ChevronDown className="w-3.5 h-3.5 text-muted" />
+              </button>
+              {deleteMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Delete options"
+                  className="absolute left-0 mt-1.5 w-56 rounded-xl bg-surface border border-border shadow-xl py-1 z-30"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setDeleteMenuOpen(false);
+                      setCleanupMode("reset");
+                    }}
+                    className="w-full px-3 py-2 text-left text-xs text-foreground hover:bg-surface-hover flex items-center gap-2"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    <span>Carry Forward Balance</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setDeleteMenuOpen(false);
+                      setCleanupMode("cutoff");
+                    }}
+                    className="w-full px-3 py-2 text-left text-xs text-foreground hover:bg-surface-hover flex items-center gap-2"
+                  >
+                    <CalendarX2 className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                    <span>Delete Records Before Date</span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSaleOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-brand text-white text-xs font-semibold hover:opacity-90"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Add Sale
-          </button>
-          <button
-            type="button"
-            onClick={() => setPaymentOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:opacity-90"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Add Payment
-          </button>
-          <button
-            type="button"
-            onClick={() => setAdjOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-xs font-medium text-foreground"
-          >
-            <Scale className="w-3.5 h-3.5 text-brand" />
-            Adjustment
-          </button>
-          <button
-            type="button"
-            onClick={() => setCleanupMode("reset")}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-xs font-medium text-foreground"
-          >
-            <RotateCcw className="w-3.5 h-3.5 text-amber-500" />
-            Carry Forward Balance
-          </button>
-          <button
-            type="button"
-            onClick={() => setCleanupMode("cutoff")}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-xs font-medium text-foreground"
-          >
-            <CalendarX2 className="w-3.5 h-3.5 text-rose-500" />
-            Delete Records Before Date
-          </button>
-          <ExportActionButtons
-            onExport={(kind) => {
-              const filter = {
-                customerId,
-                startDate: dateRange.startDate,
-                endDate: dateRange.endDate,
-                transactionType: txTypeFilter || undefined,
-                paymentMethod: methodFilter || undefined,
-              };
-              return kind === "xlsx"
-                ? ipc.exportCustomerHistoryXlsx(filter)
-                : ipc.exportCustomerHistoryPdf(filter);
-            }}
-          />
+        <div className="flex flex-col items-start md:items-end justify-between gap-2.5">
+          <div ref={exportMenuRef} className="relative">
+            <button
+              type="button"
+              disabled={exportingKind !== null}
+              aria-haspopup="menu"
+              aria-expanded={exportMenuOpen}
+              onClick={() => {
+                setDeleteMenuOpen(false);
+                setExportMenuOpen((o) => !o);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-surface border border-border hover:bg-surface-hover text-xs font-medium text-foreground disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5 text-brand" />
+              {exportingKind ? "Exporting..." : "Export"}
+              <ChevronDown className="w-3.5 h-3.5 text-muted" />
+            </button>
+            {exportMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Export options"
+                className="absolute left-0 md:left-auto md:right-0 mt-1.5 w-44 rounded-xl bg-surface border border-border shadow-xl py-1 z-30"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => void handleExport("xlsx")}
+                  className="w-full px-3 py-2 text-left text-xs text-foreground hover:bg-surface-hover flex items-center gap-2"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Export Excel</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => void handleExport("pdf")}
+                  className="w-full px-3 py-2 text-left text-xs text-foreground hover:bg-surface-hover flex items-center gap-2"
+                >
+                  <FileText className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  <span>Export PDF</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAdjOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-xs font-medium text-foreground"
+            >
+              <Scale className="w-3.5 h-3.5 text-brand" />
+              Adjustment
+            </button>
+            <button
+              type="button"
+              onClick={() => setPaymentOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:opacity-90"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Payment
+            </button>
+            <button
+              type="button"
+              onClick={() => setSaleOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-brand text-white text-xs font-semibold hover:opacity-90"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Sale
+            </button>
+          </div>
         </div>
       </div>
 
