@@ -1901,7 +1901,13 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     fireEvent.change(within(modalEl).getByLabelText("Unit Price row 2"), { target: { value: "45" } });
 
     expect(within(modalEl).getAllByText("₹45.00").length).toBeGreaterThanOrEqual(2);
-    expect(within(modalEl).getByText("₹90.00")).toBeInTheDocument();
+    const totalLabelEl = within(modalEl).getByText("Total Amount");
+    const totalValueEl = within(modalEl).getByText("₹90.00");
+    expect(totalValueEl).toBeInTheDocument();
+    const igstEl = within(modalEl).getByText(/IGST/i);
+    const notesInputEl = within(modalEl).getByPlaceholderText(/Optional notes/i);
+    expect(Boolean(igstEl.compareDocumentPosition(totalLabelEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(totalLabelEl.compareDocumentPosition(notesInputEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
     // Toggle optional Unit Cost cleanly and enter cost for line 1
     fireEvent.click(within(modalEl).getByRole("button", { name: /Optional: Unit Cost \(COGS\)/i }));

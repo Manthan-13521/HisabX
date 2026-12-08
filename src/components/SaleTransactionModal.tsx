@@ -160,7 +160,7 @@ function TaxRateDropdown({
               onChangePct(v);
             }
           }}
-          className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
+          className="w-full px-3 py-2 rounded-xl bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-sm text-foreground"
         >
           {presets.map((rate) => (
             <option key={rate} value={rate}>
@@ -179,7 +179,7 @@ function TaxRateDropdown({
             value={valuePct}
             onChange={(e) => onChangePct(e.target.value)}
             placeholder="Rate %"
-            className="w-full px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
+            className="w-full px-3 py-1.5 rounded-xl bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-xs text-foreground"
           />
         )}
         <div className="text-[11px] text-muted tabular-nums text-right">
@@ -424,7 +424,7 @@ export function SaleTransactionModal({
               required
               value={txDate}
               onChange={setTxDate}
-              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-sm text-foreground"
             />
           </div>
 
@@ -436,7 +436,7 @@ export function SaleTransactionModal({
               id="sale-dir"
               value={saleType}
               onChange={(e) => setSaleType(e.target.value as "sent" | "received")}
-              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-sm text-foreground"
             >
               <option value="sent">Product Sent (Receivable +)</option>
               <option value="received">Product Received (Payable +)</option>
@@ -449,7 +449,7 @@ export function SaleTransactionModal({
                 onChange={(e) =>
                   setReceivedKind(e.target.value as "purchase" | "sales_return" | "other")
                 }
-                className="mt-1.5 w-full px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
+                className="mt-1.5 w-full px-3 py-1.5 rounded-xl bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-xs text-foreground"
               >
                 <option value="purchase">Purchase / Supplier Goods (Not COGS)</option>
                 <option value="sales_return">Sales Return from Customer (Reduces Net Sales)</option>
@@ -503,8 +503,8 @@ export function SaleTransactionModal({
             </div>
           </div>
 
-          <div className="rounded-xl border border-border bg-background">
-            <div className="hidden sm:grid sm:grid-cols-[minmax(0,2.5fr)_5rem_6rem_7rem_7.25rem_2rem] gap-2 px-2.5 py-1.5 border-b border-border bg-surface-hover/50 rounded-t-xl text-[11px] font-medium text-muted items-center">
+          <div className="rounded-xl border border-border bg-surface/60">
+            <div className="hidden sm:grid sm:grid-cols-[minmax(0,2.5fr)_5rem_6rem_7rem_7.25rem_2rem] gap-2 px-2.5 py-2 border-b border-border bg-surface-hover/70 rounded-t-xl text-[11px] font-semibold text-muted uppercase tracking-wide items-center">
               <div>Product Name</div>
               <div>Qty</div>
               <div>Unit</div>
@@ -513,7 +513,7 @@ export function SaleTransactionModal({
               <div aria-hidden="true" />
             </div>
 
-            <div className="divide-y divide-border-subtle">
+            <div className="divide-y divide-border">
               {lines.map((line, idx) => {
                 const lineAmt = Math.max(
                   0,
@@ -527,14 +527,17 @@ export function SaleTransactionModal({
                   : "__CUSTOM__";
 
                 return (
-                  <div key={line.key} className="px-2.5 py-1.5">
+                  <div
+                    key={line.key}
+                    className="px-2.5 py-2 transition-colors hover:bg-surface-hover/40"
+                  >
                     <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,2.5fr)_5rem_6rem_7rem_7.25rem_2rem] gap-2 items-center">
                       <div>
                         <ProductSearchSelect
                           value={line.name}
                           onChangeName={(name) => updateLine(idx, { name, productId: null })}
                           onSelectProduct={(p) => selectCatalogProduct(idx, p)}
-                          inputClassName="w-full pr-7 pl-2.5 py-1.5 rounded-lg bg-input border border-input-border text-sm text-foreground"
+                          inputClassName="w-full pr-7 pl-2.5 py-1.5 rounded-lg bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-sm text-foreground"
                         />
                       </div>
                       <div>
@@ -545,7 +548,7 @@ export function SaleTransactionModal({
                           aria-label={`Qty row ${idx + 1}`}
                           value={line.qty}
                           onChange={(e) => updateLine(idx, { qty: e.target.value })}
-                          className="w-full px-2 py-1.5 rounded-lg bg-input border border-input-border text-sm text-foreground tabular-nums"
+                          className="w-full px-2 py-1.5 rounded-lg bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-sm text-foreground tabular-nums"
                         />
                       </div>
                       <div>
@@ -565,7 +568,7 @@ export function SaleTransactionModal({
                               updateLine(idx, { isCustomUnit: false, unit: v });
                             }
                           }}
-                          className="w-full px-2 py-1.5 rounded-lg bg-input border border-input-border text-sm text-foreground"
+                          className="w-full px-2 py-1.5 rounded-lg bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-sm text-foreground"
                         >
                           {STANDARD_UNIT_OPTIONS.map((u) => (
                             <option key={u} value={u}>
@@ -585,7 +588,7 @@ export function SaleTransactionModal({
                           value={line.unitPrice}
                           onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
                           placeholder="0.00"
-                          className="w-full pl-5 pr-2 py-1.5 rounded-lg bg-input border border-input-border text-sm text-foreground tabular-nums"
+                          className="w-full pl-5 pr-2 py-1.5 rounded-lg bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-sm text-foreground tabular-nums"
                         />
                       </div>
                       <div className="font-semibold tabular-nums text-sm text-foreground text-right whitespace-nowrap">
@@ -597,7 +600,7 @@ export function SaleTransactionModal({
                             type="button"
                             onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}
                             aria-label="Remove product line"
-                            className="p-1 text-muted hover:text-rose-500"
+                            className="p-1 rounded-md text-muted hover:text-rose-500 hover:bg-rose-500/10 transition-colors"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
@@ -615,7 +618,7 @@ export function SaleTransactionModal({
                             value={line.unit}
                             onChange={(e) => updateLine(idx, { unit: e.target.value, isCustomUnit: true })}
                             placeholder="Enter unit (e.g. Tin)"
-                            className="w-40 px-2 py-1 rounded-lg bg-input border border-input-border text-xs text-foreground"
+                            className="w-40 px-2 py-1 rounded-lg bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-xs text-foreground"
                           />
                         )}
                         {showUnitCost && (saleType === "sent" || receivedKind === "sales_return") && (
@@ -628,7 +631,7 @@ export function SaleTransactionModal({
                               value={line.directCost}
                               onChange={(e) => updateLine(idx, { directCost: e.target.value })}
                               placeholder="Optional COGS"
-                              className="w-28 px-2 py-1 rounded-lg bg-input border border-input-border text-xs text-foreground"
+                              className="w-28 px-2 py-1 rounded-lg bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-xs text-foreground"
                             />
                           </div>
                         )}
@@ -654,7 +657,7 @@ export function SaleTransactionModal({
               value={transport}
               onChange={(e) => setTransport(e.target.value)}
               placeholder="0"
-              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-sm"
             />
           </div>
           <div>
@@ -668,7 +671,7 @@ export function SaleTransactionModal({
               value={billDiscount}
               onChange={(e) => setBillDiscount(e.target.value)}
               placeholder="0"
-              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-sm"
             />
           </div>
           <TaxRateDropdown
@@ -697,15 +700,25 @@ export function SaleTransactionModal({
           />
         </div>
 
+        {/* Prominent Compact Total Amount Box */}
+        <div className="flex items-center justify-between px-4 py-2.5 rounded-xl border border-brand/40 bg-brand/10 shadow-sm">
+          <span className="text-xs font-semibold uppercase tracking-wider text-muted">
+            Total Amount
+          </span>
+          <span className="text-xl font-bold tabular-nums text-brand">
+            {formatRupees(computedPreview.grandTotalPaise)}
+          </span>
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
           <input
             type="text"
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
             placeholder="Optional notes..."
-            className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            className="w-full px-3 py-2 rounded-xl bg-input border border-input-border hover:border-brand/50 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand/25 transition-colors text-sm"
           />
-          <label className="inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-surface hover:bg-surface-hover text-xs cursor-pointer">
+          <label className="inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-surface hover:bg-surface-hover hover:border-brand/50 transition-colors text-xs cursor-pointer">
             <Paperclip className="w-3.5 h-3.5 text-brand" />
             <span className="truncate">{receiptName || "Attach supporting document / bill"}</span>
             <input
@@ -725,26 +738,21 @@ export function SaleTransactionModal({
           </label>
         </div>
 
-        <div className="flex items-center justify-between pt-2 border-t border-border">
-          <div className="text-sm font-bold text-foreground">
-            Total Amount: <span className="text-brand">{formatRupees(computedPreview.grandTotalPaise)}</span>
-          </div>
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 rounded-xl border border-border text-sm"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={postMutation.isPending}
-              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold disabled:opacity-50"
-            >
-              {postMutation.isPending ? "Saving..." : "Save Transaction"}
-            </button>
-          </div>
+        <div className="flex items-center justify-end gap-2 pt-2 border-t border-border">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 rounded-xl border border-border hover:bg-surface-hover transition-colors text-sm"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={postMutation.isPending}
+            className="px-4 py-2 rounded-xl bg-brand hover:opacity-90 transition-opacity text-white text-sm font-semibold disabled:opacity-50"
+          >
+            {postMutation.isPending ? "Saving..." : "Save Transaction"}
+          </button>
         </div>
       </form>
     </Modal>
