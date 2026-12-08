@@ -13,6 +13,7 @@ import {
 import toast from "react-hot-toast";
 import {
   fileToBase64,
+  formatDateDDMMYYYY,
   formatRupees,
   generateIdempotencyKey,
   ipc,
@@ -26,6 +27,7 @@ import { useAuth } from "../lib/auth";
 import { Modal } from "../components/Modal";
 import { ExportActionButtons } from "../components/ExportActionButtons";
 import { AttachmentViewer } from "../components/AttachmentViewer";
+import { DateInput } from "../components/DateInput";
 
 export function ExpensesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -332,16 +334,16 @@ export function ExpensesPage() {
 
         {datePreset === "custom" && (
           <div className="flex flex-wrap gap-3 pt-1">
-            <input
-              type="date"
+            <DateInput
               value={customStart}
-              onChange={(e) => setCustomStart(e.target.value)}
+              onChange={setCustomStart}
+              ariaLabel="From date"
               className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-xs"
             />
-            <input
-              type="date"
+            <DateInput
               value={customEnd}
-              onChange={(e) => setCustomEnd(e.target.value)}
+              onChange={setCustomEnd}
+              ariaLabel="To date"
               className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-xs"
             />
           </div>
@@ -380,7 +382,7 @@ export function ExpensesPage() {
               ) : (
                 rows.map((e) => (
                   <tr key={e.id} className="hover:bg-surface-hover/50">
-                    <td className="px-4 py-2.5 text-muted whitespace-nowrap">{e.expenseDate}</td>
+                    <td className="px-4 py-2.5 text-muted whitespace-nowrap">{formatDateDDMMYYYY(e.expenseDate)}</td>
                     <td className="px-4 py-2.5">
                       <span className="text-xs px-2 py-0.5 rounded-full bg-background border border-border">
                         {e.category}
@@ -449,12 +451,11 @@ export function ExpensesPage() {
               <label htmlFor="exp-date" className="block text-xs text-muted mb-1">
                 Date *
               </label>
-              <input
+              <DateInput
                 id="exp-date"
-                type="date"
                 required
                 value={expenseDate}
-                onChange={(e) => setExpenseDate(e.target.value)}
+                onChange={setExpenseDate}
                 className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
               />
             </div>

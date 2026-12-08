@@ -13,7 +13,7 @@ import {
   UserPlus,
   Wallet,
 } from "lucide-react";
-import { formatRupees, ipc } from "../lib/ipc";
+import { formatDateDDMMYYYY, formatRupees, ipc } from "../lib/ipc";
 import {
   resolveDatePreset,
   txTypeVisuals,
@@ -21,6 +21,7 @@ import {
 } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
 import { TxTypeBadge } from "../components/TxTypeBadge";
+import { DateInput } from "../components/DateInput";
 
 export function DashboardPage() {
   const navigate = useNavigate();
@@ -95,11 +96,10 @@ export function DashboardPage() {
             <label htmlFor="dash-from" className="text-muted">
               From
             </label>
-            <input
+            <DateInput
               id="dash-from"
-              type="date"
               value={customStart}
-              onChange={(e) => setCustomStart(e.target.value)}
+              onChange={setCustomStart}
               className="px-2.5 py-1.5 rounded-lg bg-input border border-input-border text-foreground"
             />
           </div>
@@ -107,11 +107,10 @@ export function DashboardPage() {
             <label htmlFor="dash-to" className="text-muted">
               To
             </label>
-            <input
+            <DateInput
               id="dash-to"
-              type="date"
               value={customEnd}
-              onChange={(e) => setCustomEnd(e.target.value)}
+              onChange={setCustomEnd}
               className="px-2.5 py-1.5 rounded-lg bg-input border border-input-border text-foreground"
             />
           </div>
@@ -297,7 +296,7 @@ export function DashboardPage() {
                     onClick={() => navigate(`/customers/${tx.customerId}`)}
                     className="hover:bg-surface-hover/60 cursor-pointer"
                   >
-                    <td className="px-4 py-2.5 text-muted whitespace-nowrap">{tx.txDate}</td>
+                    <td className="px-4 py-2.5 text-muted whitespace-nowrap">{formatDateDDMMYYYY(tx.txDate)}</td>
                     <td className="px-4 py-2.5 font-medium text-foreground">{tx.customerName}</td>
                     <td className="px-4 py-2.5 text-xs">
                       <TxTypeBadge tx={tx} />

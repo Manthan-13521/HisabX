@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ShieldAlert } from "lucide-react";
 import toast from "react-hot-toast";
 import { Modal } from "./Modal";
+import { DateInput } from "./DateInput";
 import {
   formatRupees,
   ipc,
@@ -164,12 +165,11 @@ export function PartyLedgerCleanupModal({
               <label htmlFor={cutoffInputId} className="text-xs font-medium text-muted">
                 Select cutoff date
               </label>
-              <input
+              <DateInput
                 id={cutoffInputId}
-                type="date"
                 value={cutoffDate}
-                onChange={(e) => setCutoffDate(e.target.value)}
-                className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
+                onChange={setCutoffDate}
+                className="w-36 px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
               />
             </div>
           )}

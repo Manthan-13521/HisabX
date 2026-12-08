@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Lock, ShieldAlert, Trash2, Unlock } from "lucide-react";
 import toast from "react-hot-toast";
 import { Modal } from "./Modal";
+import { DateInput } from "./DateInput";
 import {
   formatRupees,
   ipc,
@@ -221,14 +222,13 @@ export function ManageWorkerRecordsModal({
           </div>
 
           {selectedOp === "DELETE_WORKER_BEFORE_DATE" && (
-            <input
-              type="date"
+            <DateInput
               value={cutoffDate}
-              onChange={(e) => {
-                setCutoffDate(e.target.value);
+              onChange={(iso) => {
+                setCutoffDate(iso);
                 setPreview(null);
               }}
-              className="px-3 py-1.5 rounded-xl bg-input border border-input-border"
+              className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
             />
           )}
 

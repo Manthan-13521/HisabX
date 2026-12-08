@@ -16,7 +16,7 @@ import {
 import toast from "react-hot-toast";
 import { CloudRecoveryModal } from "./CloudRecoveryModal";
 import { MaintenanceStatusBanner } from "../components/MaintenanceStatusBanner";
-import { ipc, parseIpcError, type CloudProviderStatusView } from "../lib/ipc";
+import { formatDateTimeDDMMYYYY, ipc, parseIpcError, type CloudProviderStatusView } from "../lib/ipc";
 import { useAuth } from "../lib/auth";
 
 function formatStorageSize(bytes: number): string {
@@ -28,15 +28,7 @@ function formatStorageSize(bytes: number): string {
 
 function formatCloudTs(iso?: string | null): string {
   if (!iso) return "Never";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 16).replace("T", " ");
-  return d.toLocaleString(undefined, {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
+  return formatDateTimeDDMMYYYY(iso);
 }
 
 function StatusBadge({ view }: { view: CloudProviderStatusView }) {

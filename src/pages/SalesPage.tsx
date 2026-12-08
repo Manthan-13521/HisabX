@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { FileText, Loader2, Plus, Search } from "lucide-react";
 import {
   calcLineAmountPaise,
+  formatDateDDMMYYYY,
   formatMilli,
   formatRupees,
   ipc,
@@ -15,6 +16,7 @@ import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { ExportActionButtons } from "../components/ExportActionButtons";
 import { SaleTransactionModal } from "../components/SaleTransactionModal";
 import { TxTypeBadge } from "../components/TxTypeBadge";
+import { DateInput } from "../components/DateInput";
 
 export function SalesPage() {
   const navigate = useNavigate();
@@ -206,16 +208,16 @@ export function SalesPage() {
 
         {datePreset === "custom" && (
           <div className="flex flex-wrap gap-3 pt-1">
-            <input
-              type="date"
+            <DateInput
               value={customStart}
-              onChange={(e) => setCustomStart(e.target.value)}
+              onChange={setCustomStart}
+              ariaLabel="From date"
               className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-xs text-foreground"
             />
-            <input
-              type="date"
+            <DateInput
               value={customEnd}
-              onChange={(e) => setCustomEnd(e.target.value)}
+              onChange={setCustomEnd}
+              ariaLabel="To date"
               className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-xs text-foreground"
             />
           </div>
@@ -259,7 +261,7 @@ export function SalesPage() {
                   if (items.length === 0) {
                     return [
                       <tr key={tx.id} className="hover:bg-surface-hover/50">
-                        <td className="px-4 py-2.5 text-muted">{tx.txDate}</td>
+                        <td className="px-4 py-2.5 text-muted">{formatDateDDMMYYYY(tx.txDate)}</td>
                         <td
                           onClick={() => navigate(`/customers/${tx.customerId}`)}
                           className="px-4 py-2.5 font-medium text-foreground cursor-pointer hover:underline"
@@ -286,7 +288,7 @@ export function SalesPage() {
                     return (
                       <tr key={`${tx.id}-${idx}`} className="hover:bg-surface-hover/50 align-top">
                         <td className="px-4 py-2.5 text-muted whitespace-nowrap">
-                          {idx === 0 ? tx.txDate : ""}
+                          {idx === 0 ? formatDateDDMMYYYY(tx.txDate) : ""}
                         </td>
                         <td
                           onClick={() => navigate(`/customers/${tx.customerId}`)}

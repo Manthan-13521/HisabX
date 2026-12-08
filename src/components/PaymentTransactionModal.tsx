@@ -4,6 +4,7 @@ import { Paperclip } from "lucide-react";
 import toast from "react-hot-toast";
 import {
   fileToBase64,
+  formatDateDDMMYYYY,
   generateIdempotencyKey,
   ipc,
   parseIpcError,
@@ -16,6 +17,7 @@ import {
 import { useAuth } from "../lib/auth";
 import { Modal } from "./Modal";
 import { CustomerSearchSelect } from "./CustomerSearchSelect";
+import { DateInput } from "./DateInput";
 
 interface PaymentTransactionModalProps {
   open: boolean;
@@ -241,12 +243,11 @@ export function PaymentTransactionModal({
             <label htmlFor="pay-date" className="block text-xs text-muted mb-1">
               Date *
             </label>
-            <input
+            <DateInput
               id="pay-date"
-              type="date"
               required
               value={date}
-              onChange={(e) => setDate(e.target.value)}
+              onChange={setDate}
               className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
             />
           </div>
@@ -319,7 +320,7 @@ export function PaymentTransactionModal({
             )}
             {dupPayWarning.candidates.map((c) => (
               <div key={c.txId} className="text-foreground">
-                • {c.txDate} — {c.customerName} — {c.matchReason}{" "}
+                • {formatDateDDMMYYYY(c.txDate)} — {c.customerName} — {c.matchReason}{" "}
                 {c.referenceNo ? `(Ref: ${c.referenceNo})` : ""}
               </div>
             ))}

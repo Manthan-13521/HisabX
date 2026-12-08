@@ -1632,6 +1632,62 @@ export function currentMonthIST(): string {
   return todayIST().slice(0, 7);
 }
 
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+export function formatDateDDMMYYYY(value?: string | null): string {
+  const raw = (value ?? "").trim();
+  if (!raw) return "";
+  const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|T|\s)/);
+  if (isoMatch) {
+    return `${isoMatch[3]}-${isoMatch[2]}-${isoMatch[1]}`;
+  }
+  const dmyMatch = raw.match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
+  if (dmyMatch) {
+    return `${dmyMatch[1]}-${dmyMatch[2]}-${dmyMatch[3]}`;
+  }
+  return raw;
+}
+
+export function formatDateTimeDDMMYYYY(value?: string | null): string {
+  const raw = (value ?? "").trim();
+  if (!raw) return "";
+  const datePart = formatDateDDMMYYYY(raw);
+  const timeMatch = raw.match(/[T\s](\d{2}:\d{2})/);
+  return timeMatch ? `${datePart} ${timeMatch[1]}` : datePart;
+}
+
+export function parseDateToISO(input: string): string | null {
+  const raw = input.trim();
+  if (!raw) return null;
+  const isoMatch = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (isoMatch) {
+    const y = Number(isoMatch[1]);
+    const m = Number(isoMatch[2]);
+    const d = Number(isoMatch[3]);
+    if (!isValidCalendarDate(y, m, d)) return null;
+    return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  }
+  const dmyMatch = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmyMatch) {
+    const d = Number(dmyMatch[1]);
+    const m = Number(dmyMatch[2]);
+    const y = Number(dmyMatch[3]);
+    if (!isValidCalendarDate(y, m, d)) return null;
+    return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  }
+  return null;
+}
+
 export interface CustomerDataStatus {
   customerId: string;
   customerName: string;

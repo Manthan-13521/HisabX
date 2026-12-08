@@ -4,7 +4,9 @@ import { CheckCheck, Loader2, RotateCcw, Search } from "lucide-react";
 import toast from "react-hot-toast";
 import { Modal } from "../Modal";
 import { ExportActionButtons } from "../ExportActionButtons";
+import { DateInput } from "../DateInput";
 import {
+  formatDateDDMMYYYY,
   formatRupees,
   generateIdempotencyKey,
   ipc,
@@ -136,12 +138,10 @@ export function BulkAttendanceModal({
             <label htmlFor="bulk-att-date" className="text-xs font-medium text-muted">
               Attendance Date:
             </label>
-            <input
+            <DateInput
               id="bulk-att-date"
-              type="date"
               value={date}
-              min={activeMonthCutoff ? `${activeMonthCutoff}-01` : undefined}
-              onChange={(e) => setDate(e.target.value)}
+              onChange={setDate}
               className="px-2.5 py-1.5 rounded-lg bg-input border border-input-border text-xs text-foreground"
             />
           </div>
@@ -479,11 +479,10 @@ export function PayWagesModal({
             <label htmlFor="p-date" className="block text-xs text-muted mb-1">
               Payment Date
             </label>
-            <input
+            <DateInput
               id="p-date"
-              type="date"
               value={payDate}
-              onChange={(e) => setPayDate(e.target.value)}
+              onChange={setPayDate}
               className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
             />
           </div>
@@ -758,11 +757,10 @@ export function GiveAdvanceModal({
             <label htmlFor="adv-date" className="block text-xs text-muted mb-1">
               Date
             </label>
-            <input
+            <DateInput
               id="adv-date"
-              type="date"
               value={entryDate}
-              onChange={(e) => setEntryDate(e.target.value)}
+              onChange={setEntryDate}
               className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
             />
           </div>
@@ -893,12 +891,11 @@ export function WorkerWageRateModal({
             <label htmlFor="rate-eff" className="block text-xs text-muted mb-1">
               Effective From Date *
             </label>
-            <input
+            <DateInput
               id="rate-eff"
-              type="date"
               required
               value={effectiveFrom}
-              onChange={(e) => setEffectiveFrom(e.target.value)}
+              onChange={setEffectiveFrom}
               className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
             />
           </div>
@@ -1120,7 +1117,7 @@ export function WorkerPayrollDetailModal({
                   className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-background border border-border"
                 >
                   <span>
-                    From <strong>{wh.effectiveFrom === "1970-01-01" ? "Initial Rate" : wh.effectiveFrom}</strong>{" "}
+                    From <strong>{wh.effectiveFrom === "1970-01-01" ? "Initial Rate" : formatDateDDMMYYYY(wh.effectiveFrom)}</strong>{" "}
                     • {wh.wageType} {wh.notes && `(${wh.notes})`}
                   </span>
                   <span className="font-semibold tabular-nums">
@@ -1152,7 +1149,7 @@ export function WorkerPayrollDetailModal({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span>
-                          {p.paymentDate} ({p.month}) • {p.paymentMethod.toUpperCase()}
+                          {formatDateDDMMYYYY(p.paymentDate)} ({p.month}) • {p.paymentMethod.toUpperCase()}
                         </span>
                         <div className="flex items-center gap-2">
                           <span className="font-semibold text-emerald-500 tabular-nums">
@@ -1203,7 +1200,7 @@ export function WorkerPayrollDetailModal({
                       }`}
                     >
                       <span>
-                        {a.entryDate} • {a.paymentMethod.toUpperCase()}{" "}
+                        {formatDateDDMMYYYY(a.entryDate)} • {a.paymentMethod.toUpperCase()}{" "}
                         {a.notes && `(${a.notes})`}
                         {a.isReversed && ` [Reversed]`}
                       </span>

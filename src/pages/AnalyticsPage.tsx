@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Loader2 } from "lucide-react";
-import { formatMilli, formatRupees, ipc } from "../lib/ipc";
+import { formatDateDDMMYYYY, formatMilli, formatRupees, ipc } from "../lib/ipc";
 import {
   localTodayDate,
   resolveDatePreset,
@@ -12,6 +12,7 @@ import {
 } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
 import { ExportActionButtons } from "../components/ExportActionButtons";
+import { DateInput } from "../components/DateInput";
 
 type TabId =
   | "overview"
@@ -145,7 +146,7 @@ export function AnalyticsPage() {
 
           {dateRange.startDate && dateRange.endDate && (
             <span className="px-2.5 py-1.5 rounded-xl bg-background border border-border text-[11px] text-muted tabular-nums">
-              {dateRange.startDate} → {dateRange.endDate}
+              {formatDateDDMMYYYY(dateRange.startDate)} → {formatDateDDMMYYYY(dateRange.endDate)}
             </span>
           )}
 
@@ -161,16 +162,16 @@ export function AnalyticsPage() {
 
       {datePreset === "custom" && (
         <div className="flex gap-3 p-3 rounded-xl bg-surface border border-border text-xs">
-          <input
-            type="date"
+          <DateInput
             value={customStart}
-            onChange={(e) => setCustomStart(e.target.value)}
+            onChange={setCustomStart}
+            ariaLabel="From date"
             className="px-2.5 py-1 rounded-lg bg-input border border-input-border"
           />
-          <input
-            type="date"
+          <DateInput
             value={customEnd}
-            onChange={(e) => setCustomEnd(e.target.value)}
+            onChange={setCustomEnd}
+            ariaLabel="To date"
             className="px-2.5 py-1 rounded-lg bg-input border border-input-border"
           />
         </div>

@@ -3,6 +3,7 @@ import { CloudDownload, KeyRound, Loader2, ShieldAlert, ShieldCheck } from "luci
 import toast from "react-hot-toast";
 import { Modal } from "./Modal";
 import {
+  formatDateTimeDDMMYYYY,
   ipc,
   parseIpcError,
   type CloudProviderKind,
@@ -345,7 +346,7 @@ export function CloudRecoveryModal({
                       </span>
                     </div>
                     <div className="text-muted">
-                      {b.createdAt.slice(0, 16).replace("T", " ")} •{" "}
+                      {formatDateTimeDDMMYYYY(b.createdAt)} •{" "}
                       {formatBytes(b.ciphertextSizeBytes)}
                     </div>
                   </div>

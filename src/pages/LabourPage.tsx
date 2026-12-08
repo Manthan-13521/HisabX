@@ -18,6 +18,7 @@ import {
 import toast from "react-hot-toast";
 import {
   currentMonthIST,
+  formatDateDDMMYYYY,
   formatRupees,
   ipc,
   parseIpcError,
@@ -535,8 +536,8 @@ export function LabourPage() {
                                 status: nextAttendanceStatus(cell.status),
                               })
                             }
-                            aria-label={`${w.name} ${cell.date} (${cell.status})`}
-                            title={`${cell.date} • ${app.title}${
+                            aria-label={`${w.name} ${formatDateDDMMYYYY(cell.date)} (${cell.status})`}
+                            title={`${formatDateDDMMYYYY(cell.date)} • ${app.title}${
                               cell.earnedPaise > 0 ? ` • Earned ${formatRupees(cell.earnedPaise)}` : ""
                             }`}
                             className={`w-7 h-7 rounded-md border text-[11px] transition inline-flex items-center justify-center disabled:opacity-50 ${app.cls}`}

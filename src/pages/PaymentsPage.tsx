@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { FileCheck, Loader2, Plus, Search } from "lucide-react";
 import {
+  formatDateDDMMYYYY,
   formatRupees,
   ipc,
   type PaymentMethod,
@@ -14,6 +15,7 @@ import { ExportActionButtons } from "../components/ExportActionButtons";
 import { AttachmentViewer } from "../components/AttachmentViewer";
 import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
 import { TxTypeBadge } from "../components/TxTypeBadge";
+import { DateInput } from "../components/DateInput";
 
 export function PaymentsPage() {
   const navigate = useNavigate();
@@ -232,16 +234,16 @@ export function PaymentsPage() {
 
         {datePreset === "custom" && (
           <div className="flex flex-wrap gap-3 pt-1">
-            <input
-              type="date"
+            <DateInput
               value={customStart}
-              onChange={(e) => setCustomStart(e.target.value)}
+              onChange={setCustomStart}
+              ariaLabel="From date"
               className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-xs"
             />
-            <input
-              type="date"
+            <DateInput
               value={customEnd}
-              onChange={(e) => setCustomEnd(e.target.value)}
+              onChange={setCustomEnd}
+              ariaLabel="To date"
               className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-xs"
             />
           </div>
@@ -293,7 +295,7 @@ export function PaymentsPage() {
                     : "Payment Given";
                   return (
                     <tr key={tx.id} className="hover:bg-surface-hover/50">
-                      <td className="px-4 py-2.5 text-muted whitespace-nowrap">{tx.txDate}</td>
+                      <td className="px-4 py-2.5 text-muted whitespace-nowrap">{formatDateDDMMYYYY(tx.txDate)}</td>
                       <td
                         onClick={() => navigate(`/customers/${tx.customerId}`)}
                         className="px-4 py-2.5 font-medium text-foreground cursor-pointer hover:underline"

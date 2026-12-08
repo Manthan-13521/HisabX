@@ -18,6 +18,7 @@ import {
 import { Modal } from "./Modal";
 import { CustomerSearchSelect } from "./CustomerSearchSelect";
 import { ProductSearchSelect } from "./ProductSearchSelect";
+import { DateInput } from "./DateInput";
 
 export const STANDARD_UNIT_OPTIONS = [
   "Pcs",
@@ -220,6 +221,7 @@ export function SaleTransactionModal({
   const [receiptId, setReceiptId] = useState<string | undefined>(undefined);
   const [receiptName, setReceiptName] = useState("");
   const [keepOriginalReceipt, setKeepOriginalReceipt] = useState(false);
+  const [showUnitCost, setShowUnitCost] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -238,6 +240,7 @@ export function SaleTransactionModal({
     setReceiptId(undefined);
     setReceiptName("");
     setKeepOriginalReceipt(false);
+    setShowUnitCost(false);
   }, [open, fixedCustomer?.id, initialDirection]);
 
   const updateTaxRates = (next: SavedGstRates) => {
@@ -410,18 +413,17 @@ export function SaleTransactionModal({
 
   return (
     <Modal open={open} onClose={onClose} title="New Product Transaction" maxWidthClass="max-w-3xl">
-      <form onSubmit={handleSubmit} className="space-y-4">
+      <form onSubmit={handleSubmit} className="space-y-3">
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
             <label htmlFor="sale-date" className="block text-xs text-muted mb-1">
               Transaction Date *
             </label>
-            <input
+            <DateInput
               id="sale-date"
-              type="date"
               required
               value={txDate}
-              onChange={(e) => setTxDate(e.target.value)}
+              onChange={setTxDate}
               className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
             />
           </div>
@@ -476,145 +478,166 @@ export function SaleTransactionModal({
         </div>
 
         {/* Multi-line Product Entry */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-muted uppercase tracking-wider">
               Products ({lines.length})
             </span>
-            <button
-              type="button"
-              onClick={() => setLines((p) => [...p, emptyLine()])}
-              className="inline-flex items-center gap-1 text-xs text-brand font-medium hover:underline"
-            >
-              <Plus className="w-3.5 h-3.5" /> Add Product Line
-            </button>
+            <div className="flex items-center gap-3">
+              {(saleType === "sent" || receivedKind === "sales_return") && (
+                <button
+                  type="button"
+                  onClick={() => setShowUnitCost((s) => !s)}
+                  className="text-[11px] text-muted hover:text-foreground underline-offset-2 hover:underline"
+                >
+                  {showUnitCost ? "Hide Unit Cost" : "Optional: Unit Cost (COGS)"}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setLines((p) => [...p, emptyLine()])}
+                className="inline-flex items-center gap-1 text-xs text-brand font-medium hover:underline"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add Product Line
+              </button>
+            </div>
           </div>
 
-          <div className="space-y-2">
-            {lines.map((line, idx) => {
-              const lineAmt = Math.max(
-                0,
-                calcLineAmountPaise(parseQtyMilli(line.qty), rupeesToPaise(line.unitPrice)) -
-                  (line.discount ? rupeesToPaise(line.discount) : 0)
-              );
-              const unitSelectVal = line.isCustomUnit
-                ? "__CUSTOM__"
-                : (STANDARD_UNIT_OPTIONS as readonly string[]).includes(line.unit)
-                ? line.unit
-                : "__CUSTOM__";
+          <div className="rounded-xl border border-border bg-background">
+            <div className="hidden sm:grid sm:grid-cols-[minmax(0,2.5fr)_5rem_6rem_7rem_7.25rem_2rem] gap-2 px-2.5 py-1.5 border-b border-border bg-surface-hover/50 rounded-t-xl text-[11px] font-medium text-muted items-center">
+              <div>Product Name</div>
+              <div>Qty</div>
+              <div>Unit</div>
+              <div>Unit Price</div>
+              <div className="text-right">Amount</div>
+              <div aria-hidden="true" />
+            </div>
 
-              return (
-                <div
-                  key={line.key}
-                  className="p-3 rounded-xl bg-background border border-border grid grid-cols-1 sm:grid-cols-12 gap-2 items-end"
-                >
-                  <div className="sm:col-span-3">
-                    <label className="block text-[11px] text-muted mb-1">Product Name *</label>
-                    <ProductSearchSelect
-                      value={line.name}
-                      onChangeName={(name) => updateLine(idx, { name, productId: null })}
-                      onSelectProduct={(p) => selectCatalogProduct(idx, p)}
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-[11px] text-muted mb-1">Qty</label>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      required
-                      value={line.qty}
-                      onChange={(e) => updateLine(idx, { qty: e.target.value })}
-                      className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-[11px] text-muted mb-1">Unit</label>
-                    <div className="space-y-1">
-                      <select
-                        aria-label={`Unit row ${idx + 1}`}
-                        value={unitSelectVal}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          if (v === "__CUSTOM__") {
-                            updateLine(idx, {
-                              isCustomUnit: true,
-                              unit: (STANDARD_UNIT_OPTIONS as readonly string[]).includes(line.unit)
-                                ? ""
-                                : line.unit,
-                            });
-                          } else {
-                            updateLine(idx, { isCustomUnit: false, unit: v });
-                          }
-                        }}
-                        className="w-full px-2 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
-                      >
-                        {STANDARD_UNIT_OPTIONS.map((u) => (
-                          <option key={u} value={u}>
-                            {u}
-                          </option>
-                        ))}
-                        <option value="__CUSTOM__">Custom...</option>
-                      </select>
-                      {unitSelectVal === "__CUSTOM__" && (
+            <div className="divide-y divide-border-subtle">
+              {lines.map((line, idx) => {
+                const lineAmt = Math.max(
+                  0,
+                  calcLineAmountPaise(parseQtyMilli(line.qty), rupeesToPaise(line.unitPrice)) -
+                    (line.discount ? rupeesToPaise(line.discount) : 0)
+                );
+                const unitSelectVal = line.isCustomUnit
+                  ? "__CUSTOM__"
+                  : (STANDARD_UNIT_OPTIONS as readonly string[]).includes(line.unit)
+                  ? line.unit
+                  : "__CUSTOM__";
+
+                return (
+                  <div key={line.key} className="px-2.5 py-1.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,2.5fr)_5rem_6rem_7rem_7.25rem_2rem] gap-2 items-center">
+                      <div>
+                        <ProductSearchSelect
+                          value={line.name}
+                          onChangeName={(name) => updateLine(idx, { name, productId: null })}
+                          onSelectProduct={(p) => selectCatalogProduct(idx, p)}
+                          inputClassName="w-full pr-7 pl-2.5 py-1.5 rounded-lg bg-input border border-input-border text-sm text-foreground"
+                        />
+                      </div>
+                      <div>
                         <input
                           type="text"
+                          inputMode="decimal"
                           required
-                          aria-label={`Custom unit row ${idx + 1}`}
-                          value={line.unit}
-                          onChange={(e) => updateLine(idx, { unit: e.target.value, isCustomUnit: true })}
-                          placeholder="Enter unit (e.g. Tin)"
-                          className="w-full px-2 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
+                          aria-label={`Qty row ${idx + 1}`}
+                          value={line.qty}
+                          onChange={(e) => updateLine(idx, { qty: e.target.value })}
+                          className="w-full px-2 py-1.5 rounded-lg bg-input border border-input-border text-sm text-foreground tabular-nums"
                         />
-                      )}
+                      </div>
+                      <div>
+                        <select
+                          aria-label={`Unit row ${idx + 1}`}
+                          value={unitSelectVal}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            if (v === "__CUSTOM__") {
+                              updateLine(idx, {
+                                isCustomUnit: true,
+                                unit: (STANDARD_UNIT_OPTIONS as readonly string[]).includes(line.unit)
+                                  ? ""
+                                  : line.unit,
+                              });
+                            } else {
+                              updateLine(idx, { isCustomUnit: false, unit: v });
+                            }
+                          }}
+                          className="w-full px-2 py-1.5 rounded-lg bg-input border border-input-border text-sm text-foreground"
+                        >
+                          {STANDARD_UNIT_OPTIONS.map((u) => (
+                            <option key={u} value={u}>
+                              {u}
+                            </option>
+                          ))}
+                          <option value="__CUSTOM__">Custom...</option>
+                        </select>
+                      </div>
+                      <div className="relative flex items-center">
+                        <span className="absolute left-2 text-xs text-muted pointer-events-none">₹</span>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          required
+                          aria-label={`Unit Price row ${idx + 1}`}
+                          value={line.unitPrice}
+                          onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
+                          placeholder="0.00"
+                          className="w-full pl-5 pr-2 py-1.5 rounded-lg bg-input border border-input-border text-sm text-foreground tabular-nums"
+                        />
+                      </div>
+                      <div className="font-semibold tabular-nums text-sm text-foreground text-right whitespace-nowrap">
+                        {formatRupees(lineAmt)}
+                      </div>
+                      <div className="flex justify-end">
+                        {lines.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}
+                            aria-label="Remove product line"
+                            className="p-1 text-muted hover:text-rose-500"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-[11px] text-muted mb-1">Unit Price (₹)</label>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      required
-                      value={line.unitPrice}
-                      onChange={(e) => updateLine(idx, { unitPrice: e.target.value })}
-                      placeholder="0.00"
-                      className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
-                    />
-                  </div>
-                  {(saleType === "sent" || receivedKind === "sales_return") && (
-                    <div className="sm:col-span-12 flex items-center justify-end gap-2 pt-1 border-t border-border-subtle/50">
-                      <label className="text-[11px] text-muted">Unit Cost (₹, opt):</label>
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        aria-label={`Unit Cost row ${idx + 1}`}
-                        value={line.directCost}
-                        onChange={(e) => updateLine(idx, { directCost: e.target.value })}
-                        placeholder="Optional COGS"
-                        className="w-28 px-2 py-1 rounded-lg bg-input border border-input-border text-xs text-foreground"
-                      />
-                    </div>
-                  )}
-                  <div className="sm:col-span-2 text-right">
-                    <div className="text-[11px] text-muted mb-1">Amount</div>
-                    <div className="py-2 font-semibold tabular-nums text-sm text-foreground">
-                      {formatRupees(lineAmt)}
-                    </div>
-                  </div>
-                  <div className="sm:col-span-1 text-right">
-                    {lines.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}
-                        aria-label="Remove product line"
-                        className="p-2 text-muted hover:text-rose-500"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                    {(unitSelectVal === "__CUSTOM__" ||
+                      (showUnitCost && (saleType === "sent" || receivedKind === "sales_return"))) && (
+                      <div className="mt-1.5 flex flex-wrap items-center justify-end gap-2">
+                        {unitSelectVal === "__CUSTOM__" && (
+                          <input
+                            type="text"
+                            required
+                            aria-label={`Custom unit row ${idx + 1}`}
+                            value={line.unit}
+                            onChange={(e) => updateLine(idx, { unit: e.target.value, isCustomUnit: true })}
+                            placeholder="Enter unit (e.g. Tin)"
+                            className="w-40 px-2 py-1 rounded-lg bg-input border border-input-border text-xs text-foreground"
+                          />
+                        )}
+                        {showUnitCost && (saleType === "sent" || receivedKind === "sales_return") && (
+                          <div className="flex items-center gap-1.5">
+                            <label className="text-[11px] text-muted">Unit Cost (₹, opt):</label>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              aria-label={`Unit Cost row ${idx + 1}`}
+                              value={line.directCost}
+                              onChange={(e) => updateLine(idx, { directCost: e.target.value })}
+                              placeholder="Optional COGS"
+                              className="w-28 px-2 py-1 rounded-lg bg-input border border-input-border text-xs text-foreground"
+                            />
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
         </div>
 

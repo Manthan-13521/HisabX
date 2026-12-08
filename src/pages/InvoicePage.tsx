@@ -7,6 +7,7 @@ import {
   calcLineAmountPaise,
   calcTaxPaise,
   downloadExportResult,
+  formatDateDDMMYYYY,
   formatRupees,
   ipc,
   numberToWordsIndian,
@@ -20,6 +21,7 @@ import {
 import { useAuth } from "../lib/auth";
 import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { ProductSearchSelect } from "../components/ProductSearchSelect";
+import { DateInput } from "../components/DateInput";
 
 interface InvLineDraft {
   key: string;
@@ -302,7 +304,7 @@ export function InvoicePage() {
               <option value="">Standalone Invoice (Not linked to a sale)</option>
               {linkableSales.map((s) => (
                 <option key={s.id} value={s.id}>
-                  {s.txDate} — {s.customerName} ({formatRupees(s.amountPaise)})
+                  {formatDateDDMMYYYY(s.txDate)} — {s.customerName} ({formatRupees(s.amountPaise)})
                 </option>
               ))}
             </select>
@@ -358,12 +360,11 @@ export function InvoicePage() {
                 <label htmlFor="inv-date" className="block text-xs text-muted mb-1">
                   Invoice Date *
                 </label>
-                <input
+                <DateInput
                   id="inv-date"
-                  type="date"
                   required
                   value={invoiceDate}
-                  onChange={(e) => setInvoiceDate(e.target.value)}
+                  onChange={setInvoiceDate}
                   className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
                 />
               </div>
@@ -597,7 +598,7 @@ export function InvoicePage() {
                   {isGstInvoice ? "TAX INVOICE" : "BILL OF SUPPLY"}
                 </div>
                 <div>No: {invoiceNumber || "—"}</div>
-                <div>Date: {invoiceDate}</div>
+                <div>Date: {formatDateDDMMYYYY(invoiceDate)}</div>
               </div>
             </div>
 
@@ -669,7 +670,7 @@ export function InvoicePage() {
                 >
                   <div>
                     <span className="font-semibold text-foreground">{inv.invoiceNumber}</span> •{" "}
-                    <span className="text-muted">{inv.customerName}</span> ({inv.invoiceDate})
+                    <span className="text-muted">{inv.customerName}</span> ({formatDateDDMMYYYY(inv.invoiceDate)})
                   </div>
                   <div className="flex items-center gap-3">
                     <span className="font-semibold tabular-nums">

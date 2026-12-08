@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Calendar, ChevronDown } from "lucide-react";
-import { todayIST } from "../lib/ipc";
+import { formatDateDDMMYYYY, todayIST } from "../lib/ipc";
+import { DateInput } from "./DateInput";
 
 interface DateRangePickerPopoverProps {
   startDate: string;
@@ -36,7 +37,7 @@ export function DateRangePickerPopover({
   const label =
     !startDate && !endDate
       ? "All Time"
-      : `${startDate || "Start"} → ${endDate || "Today"}`;
+      : `${startDate ? formatDateDDMMYYYY(startDate) : "Start"} → ${endDate ? formatDateDDMMYYYY(endDate) : "Today"}`;
 
   const applyPreset = (s: string, e: string) => {
     onChange(s, e);
@@ -98,19 +99,17 @@ export function DateRangePickerPopover({
           <div className="border-t border-border pt-2 space-y-2">
             <div>
               <label className="block text-xs text-muted mb-1">From Date</label>
-              <input
-                type="date"
+              <DateInput
                 value={startDate}
-                onChange={(e) => onChange(e.target.value, endDate)}
+                onChange={(iso) => onChange(iso, endDate)}
                 className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-input border border-input-border text-foreground"
               />
             </div>
             <div>
               <label className="block text-xs text-muted mb-1">To Date</label>
-              <input
-                type="date"
+              <DateInput
                 value={endDate}
-                onChange={(e) => onChange(startDate, e.target.value)}
+                onChange={(iso) => onChange(startDate, iso)}
                 className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-input border border-input-border text-foreground"
               />
             </div>

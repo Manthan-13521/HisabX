@@ -8,6 +8,7 @@ interface ProductSearchSelectProps {
   onChangeName: (name: string) => void;
   onSelectProduct: (product: ProductCatalogItem) => void;
   placeholder?: string;
+  inputClassName?: string;
 }
 
 export function ProductSearchSelect({
@@ -15,6 +16,7 @@ export function ProductSearchSelect({
   onChangeName,
   onSelectProduct,
   placeholder = "Type or pick product name...",
+  inputClassName = "w-full pr-8 pl-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground",
 }: ProductSearchSelectProps) {
   const [open, setOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -56,7 +58,7 @@ export function ProductSearchSelect({
             setOpen(true);
           }}
           placeholder={placeholder}
-          className="w-full pr-8 pl-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
+          className={inputClassName}
         />
         <button
           type="button"

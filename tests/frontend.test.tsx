@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { ReactElement } from "react";
@@ -1547,6 +1547,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     );
 
     expect(await screen.findByText("Apex Copper Mills")).toBeInTheDocument();
+    expect(screen.getByText("01-04-2026")).toBeInTheDocument();
     expect(screen.getAllByText("Balance Carried Forward").length).toBeGreaterThan(0);
     expect(screen.queryByText(/Filtered Totals/i)).toBeNull();
 
@@ -1839,5 +1840,78 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     expect(screen.getByRole("option", { name: /Other Product Receipt/i })).toBeInTheDocument();
     fireEvent.change(rkSelect, { target: { value: "sales_return" } });
     expect((rkSelect as HTMLSelectElement).value).toBe("sales_return");
+  });
+
+  it("renders compact horizontal product lines, hidden optional Unit Cost toggle, and DD-MM-YYYY dates preserving ISO submission", async () => {
+    localStorage.removeItem("hisab:last_sale_gst_rates");
+    const baseImpl = invokeMock.getMockImplementation()!;
+    let capturedDate = "";
+    let capturedItems: Array<{ directCostPaise?: number | null }> = [];
+    let postedCalled = false;
+    invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "cmd_post_sale") {
+        const input = (args as { input?: { date?: string; items?: Array<{ directCostPaise?: number | null }> } })?.input;
+        capturedDate = input?.date ?? "";
+        capturedItems = input?.items ?? [];
+        postedCalled = true;
+        return {
+          txId: "tx_compact_1",
+          totalPaise: 9000,
+          balanceAfterPaise: 9000,
+          totalDirectCostPaise: 5000,
+          grossProfitPaise: 4000,
+        };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    wrap(
+      <Routes>
+        <Route path="/customers/:customerId" element={<CustomerDetailPage />} />
+      </Routes>,
+      "/customers/cust_1",
+    );
+
+    expect(await screen.findByText("Rajeshwari Traders")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Add Sale$/i }));
+    expect(await screen.findByText("New Product Transaction")).toBeInTheDocument();
+    const modalEl = screen.getByRole("dialog");
+
+    // Compact table headers + single-line horizontal fields, Unit Cost hidden initially
+    expect(within(modalEl).getByText("Product Name")).toBeInTheDocument();
+    expect(within(modalEl).getByText("Qty")).toBeInTheDocument();
+    expect(within(modalEl).getByText("Unit")).toBeInTheDocument();
+    expect(within(modalEl).getByText("Unit Price")).toBeInTheDocument();
+    expect(within(modalEl).getByText("Amount")).toBeInTheDocument();
+    expect(within(modalEl).queryByLabelText("Unit Cost row 1")).toBeNull();
+
+    // DD-MM-YYYY date field accepts DD-MM-YYYY and stores ISO internally
+    const dateInput = within(modalEl).getByLabelText(/Transaction Date \*/i) as HTMLInputElement;
+    expect(dateInput.value).toMatch(/^\d{2}-\d{2}-\d{4}$/);
+    fireEvent.change(dateInput, { target: { value: "08-12-2026" } });
+    expect(dateInput.value).toBe("08-12-2026");
+
+    // Add 2 product lines at ₹45 each -> line amounts ₹45.00 and total ₹90.00
+    const prodInputs = () => within(modalEl).getAllByPlaceholderText(/Type or pick product name/i);
+    fireEvent.change(prodInputs()[0], { target: { value: "Product A" } });
+    fireEvent.change(within(modalEl).getByLabelText("Unit Price row 1"), { target: { value: "45" } });
+
+    fireEvent.click(within(modalEl).getByRole("button", { name: /Add Product Line/i }));
+    fireEvent.change(prodInputs()[1], { target: { value: "Product B" } });
+    fireEvent.change(within(modalEl).getByLabelText("Unit Price row 2"), { target: { value: "45" } });
+
+    expect(within(modalEl).getAllByText("₹45.00").length).toBeGreaterThanOrEqual(2);
+    expect(within(modalEl).getByText("₹90.00")).toBeInTheDocument();
+
+    // Toggle optional Unit Cost cleanly and enter cost for line 1
+    fireEvent.click(within(modalEl).getByRole("button", { name: /Optional: Unit Cost \(COGS\)/i }));
+    const cost1 = await within(modalEl).findByLabelText("Unit Cost row 1");
+    fireEvent.change(cost1, { target: { value: "25" } });
+
+    fireEvent.click(within(modalEl).getByRole("button", { name: /Save Transaction/i }));
+    await waitFor(() => expect(postedCalled).toBe(true));
+    expect(capturedDate).toBe("2026-12-08");
+    expect(capturedItems[0]?.directCostPaise).toBe(2500);
+    expect(capturedItems[1]?.directCostPaise).toBeUndefined();
   });
 });

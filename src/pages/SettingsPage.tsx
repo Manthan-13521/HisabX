@@ -20,6 +20,7 @@ import { CloudBackupSection } from "../components/CloudBackupSection";
 import { Modal } from "../components/Modal";
 import {
   downloadExportResult,
+  formatDateTimeDDMMYYYY,
   formatRupees,
   ipc,
   parseIpcError,
@@ -578,7 +579,7 @@ export function SettingsPage() {
                   <div className="truncate">
                     <div className="font-medium truncate">{b.backupId}</div>
                     <div className="text-muted">
-                      {b.createdAt.slice(0, 16).replace("T", " ")} • {(b.dbSizeBytes / 1024).toFixed(0)} KB •{" "}
+                      {formatDateTimeDDMMYYYY(b.createdAt)} • {(b.dbSizeBytes / 1024).toFixed(0)} KB •{" "}
                       {b.manifestValid ? "Verified" : "Invalid"}
                     </div>
                   </div>
@@ -616,7 +617,7 @@ export function SettingsPage() {
                   <div className="truncate">
                     <div className="font-medium truncate">{r.snapshotId}</div>
                     <div className="text-muted">
-                      {r.createdAt.slice(0, 16).replace("T", " ")} • {(r.dbSizeBytes / 1024).toFixed(0)} KB •{" "}
+                      {formatDateTimeDDMMYYYY(r.createdAt)} • {(r.dbSizeBytes / 1024).toFixed(0)} KB •{" "}
                       {r.valid ? "Pre-Restore Snapshot" : "Incomplete"}
                     </div>
                   </div>

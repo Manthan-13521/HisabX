@@ -22,6 +22,7 @@ import toast from "react-hot-toast";
 import {
   downloadExportResult,
   fileToBase64,
+  formatDateDDMMYYYY,
   formatRupees,
   generateIdempotencyKey,
   ipc,
@@ -37,6 +38,7 @@ import {
 } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
 import { AttachmentViewer } from "../components/AttachmentViewer";
+import { DateInput } from "../components/DateInput";
 import { Modal } from "../components/Modal";
 import { SaleTransactionModal } from "../components/SaleTransactionModal";
 import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
@@ -521,11 +523,10 @@ export function CustomerDetailPage() {
               <label htmlFor="cd-from" className="text-muted">
                 From
               </label>
-              <input
+              <DateInput
                 id="cd-from"
-                type="date"
                 value={customStart}
-                onChange={(e) => setCustomStart(e.target.value)}
+                onChange={setCustomStart}
                 className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-foreground"
               />
             </div>
@@ -533,11 +534,10 @@ export function CustomerDetailPage() {
               <label htmlFor="cd-to" className="text-muted">
                 To
               </label>
-              <input
+              <DateInput
                 id="cd-to"
-                type="date"
                 value={customEnd}
-                onChange={(e) => setCustomEnd(e.target.value)}
+                onChange={setCustomEnd}
                 className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-foreground"
               />
             </div>
@@ -604,7 +604,7 @@ export function CustomerDetailPage() {
                   return (
                   <tr key={row.key} className="hover:bg-surface-hover/50 align-top">
                     <td className="px-4 py-2.5 text-muted whitespace-nowrap">
-                      {row.isFirstRowOfTx ? row.txDate : ""}
+                      {row.isFirstRowOfTx ? formatDateDDMMYYYY(row.txDate) : ""}
                     </td>
                     <td className="px-4 py-2.5 whitespace-nowrap">
                       {row.isFirstRowOfTx ? (
@@ -736,11 +736,10 @@ export function CustomerDetailPage() {
               <label htmlFor="adj-date" className="block text-xs text-muted mb-1">
                 Date
               </label>
-              <input
+              <DateInput
                 id="adj-date"
-                type="date"
                 value={adjDate}
-                onChange={(e) => setAdjDate(e.target.value)}
+                onChange={setAdjDate}
                 className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
               />
             </div>
