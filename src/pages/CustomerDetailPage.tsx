@@ -167,6 +167,73 @@ export function CustomerDetailPage() {
     [txData?.data]
   );
 
+  const ledgerGroups = useMemo(() => {
+    const groups: Array<{
+      txId: string;
+      isMultiItem: boolean;
+      rows: typeof ledgerRows;
+    }> = [];
+    for (const row of ledgerRows) {
+      const last = groups[groups.length - 1];
+      if (last && last.txId === row.txId) {
+        last.rows.push(row);
+      } else {
+        groups.push({
+          txId: row.txId,
+          isMultiItem: row.isMultiItemTx,
+          rows: [row],
+        });
+      }
+    }
+    return groups;
+  }, [ledgerRows]);
+
+  const renderReceiptActions = (row: (typeof ledgerRows)[number]) => (
+    <div className="inline-flex items-center justify-end gap-1.5">
+      {row.receiptAttachmentId ? (
+        <button
+          type="button"
+          onClick={() => setViewerAttachmentId(row.receiptAttachmentId!)}
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/10 text-emerald-500 text-xs hover:bg-emerald-500/20"
+          title="View Receipt"
+        >
+          <FileCheck className="w-3.5 h-3.5" /> View
+        </button>
+      ) : (
+        <div className="inline-flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-surface-hover text-xs text-muted hover:text-foreground cursor-pointer">
+            <Paperclip className="w-3 h-3" />
+            {uploadingTxId === row.txId ? "..." : "Attach"}
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleAttachReceipt(row.txId, f);
+                e.target.value = "";
+              }}
+            />
+          </label>
+          <label className="inline-flex items-center gap-1 text-xs text-muted">
+            <input type="checkbox" checked={keepOriginalReceipt} onChange={(e) => setKeepOriginalReceipt(e.target.checked)} />
+            Keep original
+          </label>
+        </div>
+      )}
+      {!row.isReversed && row.tx.docKind !== "OPENING_RECEIVABLE" && row.tx.docKind !== "OPENING_PAYABLE" && (
+        <button
+          type="button"
+          onClick={() => setReverseTxId(row.txId)}
+          title="Reverse transaction"
+          className="p-1 rounded-lg text-muted hover:text-rose-500 hover:bg-rose-500/10"
+        >
+          <RotateCcw className="w-3.5 h-3.5" />
+        </button>
+      )}
+    </div>
+  );
+
   const invalidateAll = () => {
     void qc.invalidateQueries({ queryKey: ["customer-detail", customerId] });
     void qc.invalidateQueries({ queryKey: ["customer-ledger"] });
@@ -584,111 +651,213 @@ export function CustomerDetailPage() {
                 <th className="px-4 py-3 font-semibold text-right whitespace-nowrap">Receipt</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-border-subtle">
-              {txLoading ? (
+            {txLoading ? (
+              <tbody>
                 <tr>
                   <td colSpan={7} className="px-4 py-10 text-center text-muted">
                     <Loader2 className="w-4 h-4 animate-spin inline mr-2 text-brand" />
                     Loading ledger...
                   </td>
                 </tr>
-              ) : ledgerRows.length === 0 ? (
+              </tbody>
+            ) : ledgerRows.length === 0 ? (
+              <tbody>
                 <tr>
                   <td colSpan={7} className="px-4 py-10 text-center text-muted">
                     No ledger entries matched the current filters.
                   </td>
                 </tr>
-              ) : (
-                ledgerRows.map((row) => {
+              </tbody>
+            ) : (
+              ledgerGroups.map((group, groupIdx) => {
+                const prevWasMulti = groupIdx > 0 && ledgerGroups[groupIdx - 1].isMultiItem;
+                const needsGapBefore = groupIdx > 0 && (group.isMultiItem || prevWasMulti);
+
+                if (!group.isMultiItem) {
+                  const row = group.rows[0];
                   const vis = txTypeVisuals(row.tx);
                   return (
-                  <tr key={row.key} className="hover:bg-surface-hover/50 align-top">
-                    <td className="px-4 py-2.5 text-muted whitespace-nowrap">
-                      {row.isFirstRowOfTx ? formatDateDDMMYYYY(row.txDate) : ""}
-                    </td>
-                    <td className="px-4 py-2.5 whitespace-nowrap">
-                      {row.isFirstRowOfTx ? (
-                        <TxTypeBadge tx={row.tx} labelOverride={row.txTypeLabel} />
-                      ) : (
-                        ""
+                    <tbody key={group.txId}>
+                      {needsGapBefore && (
+                        <tr aria-hidden="true" className="h-2.5 bg-background/40">
+                          <td colSpan={7} className="p-0 border-b border-border" />
+                        </tr>
                       )}
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <div className="font-medium text-foreground">{row.particulars}</div>
-                      {row.subDetails.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 mt-1">
-                          {row.subDetails.map((d, i) => (
-                            <span
-                              key={i}
-                              className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted"
-                            >
-                              {d}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
-                      {row.qtyDisplay}
-                    </td>
-                    <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
-                      {row.unitPriceDisplay}
-                    </td>
-                    <td className={`px-4 py-2.5 text-right tabular-nums font-semibold whitespace-nowrap ${vis.amountClass}`}>
-                      {formatRupees(row.totalPaise)}
-                    </td>
-                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                      {row.isFirstRowOfTx && (
-                        <div className="inline-flex items-center justify-end gap-1.5">
-                          {row.receiptAttachmentId ? (
-                            <button
-                              type="button"
-                              onClick={() => setViewerAttachmentId(row.receiptAttachmentId!)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/10 text-emerald-500 text-xs hover:bg-emerald-500/20"
-                              title="View Receipt"
-                            >
-                              <FileCheck className="w-3.5 h-3.5" /> View
-                            </button>
-                          ) : (
-                            <div className="inline-flex flex-wrap items-center gap-2">
-                              <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-surface-hover text-xs text-muted hover:text-foreground cursor-pointer">
-                                <Paperclip className="w-3 h-3" />
-                                {uploadingTxId === row.txId ? "..." : "Attach"}
-                                <input
-                                  type="file"
-                                  accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
-                                  className="hidden"
-                                  onChange={(e) => {
-                                    const f = e.target.files?.[0];
-                                    if (f) void handleAttachReceipt(row.txId, f);
-                                    e.target.value = "";
-                                  }}
-                                />
-                              </label>
-                              <label className="inline-flex items-center gap-1 text-xs text-muted">
-                                <input type="checkbox" checked={keepOriginalReceipt} onChange={(e) => setKeepOriginalReceipt(e.target.checked)} />
-                                Keep original
-                              </label>
+                      <tr className="border-b border-border-subtle hover:bg-surface-hover/50 align-top">
+                        <td className="px-4 py-2.5 text-muted whitespace-nowrap">
+                          {formatDateDDMMYYYY(row.txDate)}
+                        </td>
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          <TxTypeBadge tx={row.tx} labelOverride={row.txTypeLabel} />
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <div className="font-medium text-foreground">{row.particulars}</div>
+                          {row.subDetails.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 mt-1">
+                              {row.subDetails.map((d, i) => (
+                                <span
+                                  key={i}
+                                  className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted"
+                                >
+                                  {d}
+                                </span>
+                              ))}
                             </div>
                           )}
-                          {!row.isReversed && row.tx.docKind !== "OPENING_RECEIVABLE" && row.tx.docKind !== "OPENING_PAYABLE" && (
-                            <button
-                              type="button"
-                              onClick={() => setReverseTxId(row.txId)}
-                              title="Reverse transaction"
-                              className="p-1 rounded-lg text-muted hover:text-rose-500 hover:bg-rose-500/10"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                            </button>
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                          {row.qtyDisplay}
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                          {row.unitPriceDisplay}
+                        </td>
+                        <td className={`px-4 py-2.5 text-right tabular-nums font-semibold whitespace-nowrap ${vis.amountClass}`}>
+                          {formatRupees(row.totalPaise)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          {renderReceiptActions(row)}
+                        </td>
+                      </tr>
+                    </tbody>
+                  );
+                }
+
+                const firstRow = group.rows[0];
+                const tx = firstRow.tx;
+                const vis = txTypeVisuals(tx);
+                const itemsSubtotalPaise = group.rows.reduce((sum, r) => sum + r.totalPaise, 0);
+                const taxTotal = (tx.cgstPaise || 0) + (tx.sgstPaise || 0) + (tx.igstPaise || 0);
+
+                return (
+                  <tbody key={group.txId}>
+                    {needsGapBefore && (
+                      <tr aria-hidden="true" className="h-2.5 bg-background/40">
+                        <td colSpan={7} className="p-0 border-b border-border" />
+                      </tr>
+                    )}
+                    {group.rows.map((row, itemIdx) => (
+                      <tr
+                        key={row.key}
+                        className={`bg-surface-hover/25 hover:bg-surface-hover/40 align-top transition-colors ${
+                          itemIdx === 0 ? "border-t border-border" : "border-t border-border-subtle/60"
+                        }`}
+                      >
+                        <td className="px-4 py-2.5 text-muted whitespace-nowrap border-l-2 border-l-brand/60">
+                          {row.isFirstRowOfTx ? formatDateDDMMYYYY(row.txDate) : ""}
+                        </td>
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          {row.isFirstRowOfTx ? (
+                            <div className="flex flex-col items-start gap-1">
+                              <TxTypeBadge tx={row.tx} labelOverride={row.txTypeLabel} />
+                              <span className="text-[11px] font-medium text-muted">
+                                {group.rows.length} products
+                              </span>
+                            </div>
+                          ) : (
+                            ""
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <div className="font-medium text-foreground">{row.particulars}</div>
+                          {row.subDetails.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 mt-1">
+                              {row.subDetails.map((d, i) => (
+                                <span
+                                  key={i}
+                                  className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted"
+                                >
+                                  {d}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                          {row.qtyDisplay}
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                          {row.unitPriceDisplay}
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums font-medium text-foreground/90 whitespace-nowrap">
+                          {formatRupees(row.totalPaise)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap border-r border-r-border">
+                          {row.isFirstRowOfTx && renderReceiptActions(row)}
+                        </td>
+                      </tr>
+                    ))}
+                    <tr className="bg-brand/10 border-t border-brand/30 border-b border-b-border">
+                      <td colSpan={2} className="px-4 py-2.5 border-l-2 border-l-brand/60" />
+                      <td colSpan={3} className="px-4 py-2.5">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                          <span className="text-muted">
+                            Subtotal{" "}
+                            <span className="font-semibold text-foreground tabular-nums">
+                              {formatRupees(itemsSubtotalPaise)}
+                            </span>
+                          </span>
+                          {tx.transportationCostPaise > 0 && (
+                            <span className="text-muted">
+                              Transport{" "}
+                              <span className="font-semibold text-foreground tabular-nums">
+                                {formatRupees(tx.transportationCostPaise)}
+                              </span>
+                            </span>
+                          )}
+                          {tx.discountPaise > 0 && (
+                            <span className="text-muted">
+                              Discount{" "}
+                              <span className="font-semibold text-emerald-500 tabular-nums">
+                                -{formatRupees(tx.discountPaise)}
+                              </span>
+                            </span>
+                          )}
+                          {taxTotal > 0 && (
+                            <span className="text-muted">
+                              GST{" "}
+                              <span className="font-semibold text-foreground tabular-nums">
+                                {formatRupees(taxTotal)}
+                              </span>
+                            </span>
+                          )}
+                          {tx.paidAmountPaise > 0 && tx.category === "SALE" && (
+                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted">
+                              Paid at time ({(tx.paymentMethod || "cash").toUpperCase()}): {formatRupees(tx.paidAmountPaise)}
+                            </span>
+                          )}
+                          {tx.linkedInvoiceNumber && (
+                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted">
+                              Invoice: {tx.linkedInvoiceNumber}
+                            </span>
+                          )}
+                          {tx.referenceNo?.trim() && (
+                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted">
+                              Ref: {tx.referenceNo.trim()}
+                            </span>
+                          )}
+                          {tx.notes?.trim() && (
+                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted">
+                              {tx.notes.trim()}
+                            </span>
                           )}
                         </div>
-                      )}
-                    </td>
-                  </tr>
-                  );
-                })
-              )}
-            </tbody>
+                      </td>
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap align-middle">
+                        <div className="inline-flex flex-col items-end px-2.5 py-1 rounded-lg bg-brand/15 border border-brand/35">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-brand">
+                            Bill Total
+                          </span>
+                          <span className={`text-base font-bold tabular-nums leading-tight ${vis.amountClass}`}>
+                            {formatRupees(tx.amountPaise)}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-4 py-2.5 border-r border-r-border" />
+                    </tr>
+                  </tbody>
+                );
+              })
+            )}
           </table>
         </div>
       </div>

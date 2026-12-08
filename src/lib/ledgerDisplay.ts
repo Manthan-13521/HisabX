@@ -4,11 +4,13 @@ export interface LedgerDisplayRow {
   key: string;
   txId: string;
   isFirstRowOfTx: boolean;
+  isLastRowOfTx: boolean;
   isMultiItemTx: boolean;
   txDate: string;
   txTypeLabel: string;
   particulars: string;
   subDetails: string[];
+  billSummaryDetails?: string[];
   qtyDisplay: string;
   unitPriceDisplay: string;
   totalPaise: number;
@@ -308,6 +310,7 @@ export function buildLedgerDisplayRows(
         key: `${tx.id}-0`,
         txId: tx.id,
         isFirstRowOfTx: true,
+        isLastRowOfTx: true,
         isMultiItemTx: false,
         txDate: tx.txDate,
         txTypeLabel: label,
@@ -347,32 +350,27 @@ export function buildLedgerDisplayRows(
       const gross = Math.floor((it.qtyMilli * it.pricePaise + 500) / 1000);
       const lineNet = Math.max(0, gross - (it.discountPaise || 0));
       const rowTotal = isSingle ? tx.amountPaise : lineNet;
+      const isLastRow = idx === renderItems.length - 1;
 
       const subDetails: string[] = [];
       if (it.discountPaise > 0) {
         subDetails.push(`Line disc: -${formatRupees(it.discountPaise)}`);
       }
-      if (idx === renderItems.length - 1) {
-        if (!isSingle && (tx.transportationCostPaise > 0 || tx.discountPaise > 0 || taxTotal > 0)) {
-          subDetails.push(
-            `Bill Total: ${formatRupees(tx.amountPaise)}${
-              commonDetails.length ? ` (${commonDetails.join(" • ")})` : ""
-            }`
-          );
-        } else {
-          subDetails.push(...commonDetails);
-        }
+      if (isSingle && isLastRow) {
+        subDetails.push(...commonDetails);
       }
 
       rows.push({
         key: `${tx.id}-${idx}`,
         txId: tx.id,
         isFirstRowOfTx: idx === 0,
+        isLastRowOfTx: isLastRow,
         isMultiItemTx: !isSingle,
         txDate: tx.txDate,
         txTypeLabel: label,
         particulars: it.name,
         subDetails,
+        billSummaryDetails: !isSingle && isLastRow ? commonDetails : [],
         qtyDisplay: `${formatMilli(it.qtyMilli)}${it.unit ? ` ${it.unit}` : ""}`,
         unitPriceDisplay: formatRupees(it.pricePaise),
         totalPaise: rowTotal,

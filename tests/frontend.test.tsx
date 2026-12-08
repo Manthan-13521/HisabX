@@ -934,7 +934,8 @@ describe("Hisab ledger display & date preset helpers", () => {
     expect(rows[1].qtyDisplay).toBe("4 pcs");
     expect(rows[1].unitPriceDisplay).toBe("₹1,250.00");
     expect(rows[1].totalPaise).toBe(500000);
-    expect(rows[1].subDetails.some((s: string) => s.includes("Transport: ₹100.00"))).toBe(true);
+    expect(rows[1].subDetails.some((s: string) => s.includes("Bill Total"))).toBe(false);
+    expect((rows[1].billSummaryDetails ?? []).some((s: string) => s.includes("Transport: ₹100.00"))).toBe(true);
 
     // Payment-only row has dashes in Qty and Unit Price
     expect(rows[2].txTypeLabel).toBe("Payment Received");
@@ -1919,5 +1920,120 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     expect(capturedDate).toBe("2026-12-08");
     expect(capturedItems[0]?.directCostPaise).toBe(2500);
     expect(capturedItems[1]?.directCostPaise).toBeUndefined();
+  });
+
+  it("visually groups multi-product transactions in CustomerDetailPage with highlighted Bill Total below last product", async () => {
+    const baseImpl = invokeMock.getMockImplementation()!;
+    const multiTx: TransactionRecord = {
+      ...sampleMultiItemSale,
+      id: "tx_multi_ui",
+      txDate: "2026-12-08",
+      amountPaise: 9822,
+      paidAmountPaise: 0,
+      transportationCostPaise: 1000,
+      discountPaise: 500,
+      cgstPaise: 711,
+      sgstPaise: 711,
+      igstPaise: 0,
+      subtotalPaise: 7900,
+      receiptAttachmentId: null,
+      notes: "",
+      referenceNo: "",
+      linkedInvoiceNumber: null,
+      items: [
+        {
+          name: "Product 1",
+          unit: "Pcs",
+          qtyMilli: 1000,
+          pricePaise: 3400,
+          discountPaise: 0,
+          taxBps: 0,
+          hsnCode: "",
+          directCostPaise: 0,
+        },
+        {
+          name: "Product 2",
+          unit: "Pcs",
+          qtyMilli: 1000,
+          pricePaise: 4500,
+          discountPaise: 0,
+          taxBps: 0,
+          hsnCode: "",
+          directCostPaise: 0,
+        },
+      ],
+    };
+    const singleTx: TransactionRecord = {
+      ...sampleMultiItemSale,
+      id: "tx_single_ui",
+      txDate: "2026-12-07",
+      amountPaise: 12000,
+      paidAmountPaise: 0,
+      transportationCostPaise: 0,
+      discountPaise: 0,
+      cgstPaise: 0,
+      sgstPaise: 0,
+      igstPaise: 0,
+      subtotalPaise: 12000,
+      receiptAttachmentId: null,
+      notes: "",
+      referenceNo: "",
+      linkedInvoiceNumber: null,
+      items: [
+        {
+          name: "Single Product",
+          unit: "Pcs",
+          qtyMilli: 2000,
+          pricePaise: 6000,
+          discountPaise: 0,
+          taxBps: 0,
+          hsnCode: "",
+          directCostPaise: 0,
+        },
+      ],
+    };
+
+    invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "cmd_list_transactions") {
+        return {
+          data: [multiTx, singleTx],
+          total: 2,
+          page: 1,
+          limit: 500,
+          totalPages: 1,
+        };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    wrap(
+      <Routes>
+        <Route path="/customers/:customerId" element={<CustomerDetailPage />} />
+      </Routes>,
+      "/customers/cust_1",
+    );
+
+    expect(await screen.findByText("Product 1")).toBeInTheDocument();
+    expect(screen.getByText("Product 2")).toBeInTheDocument();
+    expect(screen.getByText("Single Product")).toBeInTheDocument();
+
+    // Multi-product pill shows count, NO tiny Bill Total label under Product 2
+    expect(screen.getByText("2 products")).toBeInTheDocument();
+    expect(screen.queryByText(/Bill Total:/i)).toBeNull();
+
+    // Summary row below last product renders Subtotal, Transport, Discount, GST, and highlighted Bill Total (only 1 instance for the 1 multi-product tx)
+    const billTotalLabels = screen.getAllByText("Bill Total");
+    expect(billTotalLabels).toHaveLength(1);
+    const p2El = screen.getByText("Product 2");
+    expect(Boolean(p2El.compareDocumentPosition(billTotalLabels[0]) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    expect(screen.getByText("₹79.00")).toBeInTheDocument();
+    expect(screen.getByText("₹10.00")).toBeInTheDocument();
+    expect(screen.getByText("-₹5.00")).toBeInTheDocument();
+    expect(screen.getByText("₹14.22")).toBeInTheDocument();
+    expect(screen.getByText("₹98.22")).toBeInTheDocument();
+
+    // Single attachment & reverse action per bill (1 for multiTx + 1 for singleTx = 2 total)
+    expect(screen.getAllByTitle("Reverse transaction")).toHaveLength(2);
   });
 });
