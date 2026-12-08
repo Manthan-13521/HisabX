@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Edit2, Loader2, Plus, Search, Users } from "lucide-react";
+import { Edit2, Loader2, Lock, Plus, Search, Unlock, Users } from "lucide-react";
 import toast from "react-hot-toast";
 import { formatRupees, ipc, parseIpcError, rupeesToPaise, type CustomerRecord } from "../lib/ipc";
 import { Modal } from "../components/Modal";
@@ -27,6 +27,7 @@ export function CustomersPage() {
   const [notes, setNotes] = useState("");
   const [openingDirection, setOpeningDirection] = useState<"receivable" | "payable">("receivable");
   const [openingAmount, setOpeningAmount] = useState("");
+  const [holdReason, setHoldReason] = useState("");
 
   useEffect(() => {
     if (searchParams.get("shortcut") === "new") {
@@ -71,8 +72,34 @@ export function CustomersPage() {
     setAddress(c.address);
     setNotes(c.notes || "");
     setOpeningAmount("");
+    setHoldReason("");
     setModalOpen(true);
   }
+
+  const { data: editingStatus } = useQuery({
+    queryKey: ["customer-data-status", editing?.id],
+    queryFn: () => ipc.getCustomerDataStatus(editing!.id),
+    enabled: modalOpen && Boolean(editing?.id),
+  });
+
+  const holdMutation = useMutation({
+    mutationFn: (nextHold: boolean) => {
+      if (!editing) throw new Error("No customer selected");
+      return ipc.toggleCustomerLegalHold(
+        editing.id,
+        nextHold,
+        nextHold ? holdReason.trim() || "Statutory / dispute hold" : "",
+      );
+    },
+    onSuccess: (_res, nextHold) => {
+      toast.success(nextHold ? "Legal Hold enabled" : "Legal Hold removed");
+      if (editing) {
+        void qc.invalidateQueries({ queryKey: ["customer-data-status", editing.id] });
+      }
+      void qc.invalidateQueries({ queryKey: ["party-cleanup-preview"] });
+    },
+    onError: (err) => toast.error(parseIpcError(err)),
+  });
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -435,6 +462,51 @@ export function CustomersPage() {
               className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
             />
           </div>
+
+          {editing && editingStatus && (
+            <div className="p-3 rounded-xl bg-background border border-border flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div>
+                <div className="font-semibold text-foreground">Legal Hold Protection</div>
+                <div className="text-[11px] text-muted">
+                  {editingStatus.legalHold
+                    ? `Enabled${editingStatus.legalHoldReason ? `: ${editingStatus.legalHoldReason}` : ""}`
+                    : "Prevent accidental deletion or carry-forward cleanup"}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {!editingStatus.legalHold && (
+                  <input
+                    type="text"
+                    value={holdReason}
+                    onChange={(e) => setHoldReason(e.target.value)}
+                    placeholder="Hold reason (opt)"
+                    aria-label="Legal hold reason"
+                    className="px-2 py-1 rounded-lg bg-input border border-input-border text-xs w-32"
+                  />
+                )}
+                <button
+                  type="button"
+                  disabled={holdMutation.isPending}
+                  onClick={() => holdMutation.mutate(!editingStatus.legalHold)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold ${
+                    editingStatus.legalHold
+                      ? "bg-amber-500/20 text-amber-400 hover:bg-amber-500/30"
+                      : "border border-border hover:bg-surface-hover text-muted hover:text-foreground"
+                  }`}
+                >
+                  {editingStatus.legalHold ? (
+                    <>
+                      <Lock className="w-3 h-3" /> Legal Hold On (Release)
+                    </>
+                  ) : (
+                    <>
+                      <Unlock className="w-3 h-3" /> Legal Hold
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="flex justify-end gap-2 pt-2">
             <button

@@ -15,7 +15,8 @@ use hisab_desktop_lib::services::customers::{create_customer, get_customer_by_id
 use hisab_desktop_lib::services::data_management::{
     execute_cleanup, get_cleanup_generation, get_customer_data_status,
     get_data_management_overview, preview_cleanup, toggle_customer_legal_hold,
-    CleanupExecuteRequest, CleanupPreviewRequest, CONFIRMATION_PHRASE,
+    CARRY_FORWARD_CONFIRMATION_PHRASE, CleanupExecuteRequest, CleanupPreviewRequest,
+    CONFIRMATION_PHRASE, DELETE_RECORDS_CONFIRMATION_PHRASE,
 };
 use hisab_desktop_lib::services::engine::{create_adjustment, post_sale, reverse_transaction};
 use hisab_desktop_lib::services::expenses::create_expense;
@@ -309,6 +310,20 @@ fn customer_and_supplier_ledger_resets_preserve_exact_finances_and_block_invalid
         CleanupExecuteRequest {
             preview_id: p_alpha.preview_id.clone(),
             pin: "wrong".into(),
+            confirmation_phrase: CARRY_FORWARD_CONFIRMATION_PHRASE.into(),
+            acknowledge_backup_copies: true,
+        },
+    )
+    .is_err());
+
+    // Old DELETE PERMANENTLY phrase must also be rejected for Carry Forward Balance
+    assert!(execute_cleanup(
+        &mut conn,
+        &paths,
+        &account_id,
+        CleanupExecuteRequest {
+            preview_id: p_alpha.preview_id.clone(),
+            pin: "OwnerPin@2026".into(),
             confirmation_phrase: CONFIRMATION_PHRASE.into(),
             acknowledge_backup_copies: true,
         },
@@ -322,7 +337,7 @@ fn customer_and_supplier_ledger_resets_preserve_exact_finances_and_block_invalid
         CleanupExecuteRequest {
             preview_id: p_alpha.preview_id,
             pin: "OwnerPin@2026".into(),
-            confirmation_phrase: CONFIRMATION_PHRASE.into(),
+            confirmation_phrase: CARRY_FORWARD_CONFIRMATION_PHRASE.into(),
             acknowledge_backup_copies: true,
         },
     )
@@ -366,7 +381,7 @@ fn customer_and_supplier_ledger_resets_preserve_exact_finances_and_block_invalid
         CleanupExecuteRequest {
             preview_id: p_beta.preview_id,
             pin: "OwnerPin@2026".into(),
-            confirmation_phrase: CONFIRMATION_PHRASE.into(),
+            confirmation_phrase: CARRY_FORWARD_CONFIRMATION_PHRASE.into(),
             acknowledge_backup_copies: true,
         },
     )
@@ -994,7 +1009,7 @@ fn party_cutoff_consolidates_opening_and_preserves_exact_accounting_on_repeat() 
         assert_eq!(preview.transactions_to_delete, expected_deleted);
         let result = execute_cleanup(&mut conn, &paths, &account_id, CleanupExecuteRequest {
             preview_id: preview.preview_id, pin: "OwnerPin@2026".into(),
-            confirmation_phrase: CONFIRMATION_PHRASE.into(), acknowledge_backup_copies: true,
+            confirmation_phrase: DELETE_RECORDS_CONFIRMATION_PHRASE.into(), acknowledge_backup_copies: true,
         }).unwrap();
         assert_eq!(result.deleted_transactions, expected_deleted);
         assert_eq!(result.balance_mismatches, 0);

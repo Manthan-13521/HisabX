@@ -1023,6 +1023,8 @@ describe("Hisab primary pages render & core interactions", () => {
     expect(screen.getByRole("button", { name: /Add Sale/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Add Payment/i })).toBeInTheDocument();
     expect(screen.queryByLabelText("Filter by product")).toBeNull();
+    expect(screen.queryByText(/Filtered Totals/i)).toBeNull();
+    expect(screen.queryByText(/Live Bal:/i)).toBeNull();
 
     // Clicking Add Sale opens New Product Transaction with locked customer and no Linked Payment
     fireEvent.click(screen.getByRole("button", { name: /Add Sale/i }));
@@ -1438,7 +1440,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     }
   });
 
-  it("renders Carry Forward Balance & Delete Records Before Date on Customer/Supplier page with statutory archive distinction", async () => {
+  it("renders simplified Carry Forward Balance & Delete Records Before Date popups without clutter and removes bottom Filtered Totals", async () => {
     const baseImpl = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
       if (cmd === "cmd_get_customer_detail") {
@@ -1505,31 +1507,33 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
       }
       if (cmd === "cmd_preview_data_cleanup") {
         const req = (args?.request ?? {}) as { operation?: string; cutoffDate?: string };
+        const isCutoff = req.operation === "DELETE_CUSTOMER_BEFORE_DATE";
+        const isEarlyCutoff = isCutoff && req.cutoffDate === "2026-01-15";
         return {
-          previewId: "prev_sup",
+          previewId: isCutoff ? "prev_cutoff" : "prev_sup",
           snapshotHash: "snap_sup",
           expiresAt: "2099-01-01T00:00:00Z",
           operation: req.operation ?? "RESET_CUSTOMER_WITH_BALANCE",
           scopeLabel: "Apex Copper Mills",
-          canExecute: false,
-          blockers: ["Legal Hold is enabled for 'Apex Copper Mills'. Disable Legal Hold before deleting records."],
-          warnings: [
-            "1 record(s) will be permanently deleted and storage reclaimed; 2 statutorily required record(s) will be moved to the separate statutory archive and removed from the active ledger (attachments preserved).",
-          ],
+          canExecute: isCutoff,
+          blockers: isCutoff
+            ? []
+            : ["Legal Hold is enabled for 'Apex Copper Mills'. Disable Legal Hold before deleting records."],
+          warnings: [],
           targetCustomerName: "Apex Copper Mills",
           beforeBalancePaise: -10000000,
           afterBalancePaise: -10000000,
-          transactionsToDelete: 1,
+          transactionsToDelete: isEarlyCutoff ? 4 : 1,
           transactionItemsToDelete: 1,
           expensesToDelete: 0,
           attachmentsToUnreference: 0,
           partiesToDelete: 0,
           protectedTxSkipped: 0,
-          statutoryRecordsToArchive: 2,
+          statutoryRecordsToArchive: isEarlyCutoff ? 0 : 2,
           summaryAmountPaise: 10000000,
-          estimatedDbBytesReclaimable: 0,
-          estimatedAttachmentBytesReclaimable: 0,
-          reportImpactNote: "Business financial totals will remain unchanged.",
+          estimatedDbBytesReclaimable: 4096,
+          estimatedAttachmentBytesReclaimable: 8192,
+          reportImpactNote: "",
         };
       }
       return baseImpl(cmd, args);
@@ -1544,23 +1548,126 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
 
     expect(await screen.findByText("Apex Copper Mills")).toBeInTheDocument();
     expect(screen.getAllByText("Balance Carried Forward").length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/Payable/i).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/Filtered Totals/i)).toBeNull();
 
     const carryForwardBtn = screen.getByRole("button", { name: /^Carry Forward Balance$/i });
     const cutoffBtn = screen.getByRole("button", { name: /Delete Records Before Date/i });
-    expect(carryForwardBtn).toBeInTheDocument();
-    expect(cutoffBtn).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Reset Ledger/i })).toBeNull();
 
-    // Open Carry Forward Balance modal and verify legal hold + permanent delete vs statutory archive disclosures
+    // Open Carry Forward Balance modal — verify compact layout without clutter or inline Legal Hold controls
     fireEvent.click(carryForwardBtn);
-    expect(await screen.findByText(/Deletion Blocked/i)).toBeInTheDocument();
-    expect(screen.getByText(/Legal Hold is enabled for 'Apex Copper Mills'/i)).toBeInTheDocument();
-    expect(screen.getByText(/Selected Supplier/i)).toBeInTheDocument();
-    expect(screen.getByText(/Records to Permanently Delete/i)).toBeInTheDocument();
-    expect(screen.getByText(/Legally Archived Records \(Statutory\)/i)).toBeInTheDocument();
-    expect(screen.getByText(/Financial Totals Unchanged:/i)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Confirm Carry Forward Balance/i })).toBeNull();
+    expect(await screen.findByText(/Action blocked/i)).toBeInTheDocument();
+    expect(screen.getByText(/Balance to carry forward \(Payable\)/i)).toBeInTheDocument();
+    expect(screen.getByText("3 records")).toBeInTheDocument();
+    expect(screen.getByText(/Statutory records will be retained where required/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Est\. Attachment/i)).toBeNull();
+    expect(screen.queryByText(/Balance Before/i)).toBeNull();
+    expect(screen.queryByLabelText(/Legal hold reason/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Carry Forward$/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
+
+    // Open Delete Records Before Date modal — verify dynamic count update & DELETE RECORDS phrase
+    fireEvent.click(cutoffBtn);
+    expect(await screen.findByText("3 records")).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("DELETE RECORDS")).toBeInTheDocument();
+    expect(
+      screen.getByText(/I confirm removing 3 records before the selected date\./i),
+    ).toBeInTheDocument();
+
+    const cutoffInput = screen.getByLabelText(/Select cutoff date/i) as HTMLInputElement;
+    fireEvent.change(cutoffInput, { target: { value: "2026-01-15" } });
+    expect(await screen.findByText("4 records")).toBeInTheDocument();
+    expect(
+      screen.getByText(/I confirm removing 4 records before the selected date\./i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Delete Records$/i })).toBeDisabled();
+  });
+
+  it("submits simplified Carry Forward Balance modal using CARRY FORWARD confirmation phrase", async () => {
+    const baseImpl = invokeMock.getMockImplementation()!;
+    let capturedPhrase = "";
+    invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "cmd_preview_data_cleanup") {
+        return {
+          previewId: "prev_cf_ok",
+          snapshotHash: "snap_cf_ok",
+          expiresAt: "2099-01-01T00:00:00Z",
+          operation: "RESET_CUSTOMER_WITH_BALANCE",
+          scopeLabel: "Rajeshwari Traders",
+          canExecute: true,
+          blockers: [],
+          warnings: [],
+          targetCustomerName: "Rajeshwari Traders",
+          beforeBalancePaise: 37669752,
+          afterBalancePaise: 37669752,
+          transactionsToDelete: 1,
+          transactionItemsToDelete: 1,
+          expensesToDelete: 0,
+          attachmentsToUnreference: 0,
+          partiesToDelete: 0,
+          protectedTxSkipped: 0,
+          statutoryRecordsToArchive: 0,
+          summaryAmountPaise: 37669752,
+          estimatedDbBytesReclaimable: 0,
+          estimatedAttachmentBytesReclaimable: 0,
+          reportImpactNote: "",
+        };
+      }
+      if (cmd === "cmd_execute_data_cleanup") {
+        const req = (args as { request?: { confirmationPhrase?: string } })?.request;
+        capturedPhrase = req?.confirmationPhrase ?? "";
+        return {
+          auditId: "aud_cf",
+          operation: "RESET_CUSTOMER_WITH_BALANCE",
+          cleanupGeneration: 2,
+          deletedTransactions: 1,
+          deletedExpenses: 0,
+          deletedParties: 0,
+          protectedRecordsRetained: 0,
+          archivedStatutoryRecords: 0,
+          attachmentsQueuedForDeletion: 0,
+          attachmentsFilesRemoved: 0,
+          bytesReclaimed: 0,
+          beforeBalancePaise: 37669752,
+          afterBalancePaise: 37669752,
+          integrityVerified: true,
+          trialBalanceOk: true,
+          balanceMismatches: 0,
+        };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    wrap(
+      <Routes>
+        <Route path="/customers/:customerId" element={<CustomerDetailPage />} />
+      </Routes>,
+      "/customers/cust_1",
+    );
+
+    expect(await screen.findByText("Rajeshwari Traders")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Carry Forward Balance$/i }));
+
+    expect(await screen.findByText("1 record")).toBeInTheDocument();
+    expect(screen.getByText(/Balance to carry forward \(Receivable\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/₹3,76,697\.52/)).toBeInTheDocument();
+    expect(screen.queryByText(/Statutory records will be retained/i)).toBeNull();
+
+    const checkbox = screen.getByRole("checkbox", {
+      name: /I confirm carrying forward this customer’s balance and removing 1 record from the ledger\./i,
+    });
+    fireEvent.click(checkbox);
+    fireEvent.change(screen.getByLabelText(/Owner PIN \/ Password/i), {
+      target: { value: "OwnerPin@2026" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("CARRY FORWARD"), {
+      target: { value: "CARRY FORWARD" },
+    });
+
+    const submitBtn = screen.getByRole("button", { name: /^Carry Forward$/i });
+    expect(submitBtn).not.toBeDisabled();
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => expect(capturedPhrase).toBe("CARRY FORWARD"));
   });
 
   it("renders Financial Year (FY) and This Year presets on AnalyticsPage and passes FY/CY boundaries", async () => {

@@ -1270,7 +1270,7 @@ fn cloud_restore_blocks_pre_cleanup_generation_on_origin_and_fresh_profile() {
         execute_cleanup(conn, &source.paths, &account_id, CleanupExecuteRequest {
             preview_id: preview.preview_id,
             pin: pin.into(),
-            confirmation_phrase: CONFIRMATION_PHRASE.into(),
+            confirmation_phrase: hisab_desktop_lib::services::data_management::DELETE_RECORDS_CONFIRMATION_PHRASE.into(),
             acknowledge_backup_copies: true,
         })?;
         Ok(())

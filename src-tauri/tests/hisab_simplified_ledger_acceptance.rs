@@ -23,8 +23,9 @@ use hisab_desktop_lib::{
         analytics::{get_analysis, get_dashboard_stats},
         customers::{create_customer, get_customer_detail},
         data_management::{
-            execute_cleanup, get_cleanup_generation, preview_cleanup, toggle_customer_legal_hold,
-            CleanupExecuteRequest, CleanupPreviewRequest, CONFIRMATION_PHRASE,
+            execute_cleanup, expected_confirmation_phrase, get_cleanup_generation, preview_cleanup,
+            toggle_customer_legal_hold, CleanupExecuteRequest, CleanupPreviewRequest,
+            CONFIRMATION_PHRASE,
         },
         engine::post_sale,
         expenses::create_expense,
@@ -497,6 +498,7 @@ fn exec_op(
     account_id: &str,
     req: CleanupPreviewRequest,
 ) -> hisab_desktop_lib::services::data_management::CleanupExecuteResult {
+    let expected_phrase = expected_confirmation_phrase(&req.operation);
     let preview = preview_cleanup(conn, req).unwrap();
     assert!(preview.can_execute, "Preview blocked: {:?}", preview.blockers);
     execute_cleanup(
@@ -506,7 +508,7 @@ fn exec_op(
         CleanupExecuteRequest {
             preview_id: preview.preview_id,
             pin: "OwnerPin@2026".into(),
-            confirmation_phrase: CONFIRMATION_PHRASE.into(),
+            confirmation_phrase: expected_phrase.into(),
             acknowledge_backup_copies: true,
         },
     )

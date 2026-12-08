@@ -28,6 +28,16 @@ use std::fs;
 use uuid::Uuid;
 
 pub const CONFIRMATION_PHRASE: &str = "DELETE PERMANENTLY";
+pub const CARRY_FORWARD_CONFIRMATION_PHRASE: &str = "CARRY FORWARD";
+pub const DELETE_RECORDS_CONFIRMATION_PHRASE: &str = "DELETE RECORDS";
+
+pub fn expected_confirmation_phrase(operation: &str) -> &'static str {
+    match operation {
+        "RESET_CUSTOMER_WITH_BALANCE" => CARRY_FORWARD_CONFIRMATION_PHRASE,
+        "DELETE_CUSTOMER_BEFORE_DATE" => DELETE_RECORDS_CONFIRMATION_PHRASE,
+        _ => CONFIRMATION_PHRASE,
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2231,10 +2241,18 @@ pub fn execute_cleanup(
     account_id: &str,
     req: CleanupExecuteRequest,
 ) -> AppResult<CleanupExecuteResult> {
-    if req.confirmation_phrase.trim() != CONFIRMATION_PHRASE {
+    let preview_op_hint: Option<String> = conn
+        .query_row(
+            "SELECT operation FROM data_cleanup_previews WHERE preview_id = ?1",
+            [&req.preview_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let expected_phrase = expected_confirmation_phrase(preview_op_hint.as_deref().unwrap_or(""));
+    if req.confirmation_phrase.trim() != expected_phrase {
         return Err(AppError::Validation(format!(
             "Confirmation phrase must be exactly '{}'",
-            CONFIRMATION_PHRASE
+            expected_phrase
         )));
     }
     if !req.acknowledge_backup_copies {

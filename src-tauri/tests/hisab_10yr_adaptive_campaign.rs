@@ -1873,7 +1873,7 @@ fn campaign_02_ten_year_adaptive() {
                 CleanupExecuteRequest {
                     preview_id: p_rst.preview_id,
                     pin: pin.into(),
-                    confirmation_phrase: CONFIRMATION_PHRASE.into(),
+                    confirmation_phrase: CARRY_FORWARD_CONFIRMATION_PHRASE.into(),
                     acknowledge_backup_copies: true,
                 },
             )

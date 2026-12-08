@@ -123,7 +123,7 @@ export function CustomerDetailPage() {
     enabled: Boolean(customerId),
   });
 
-  const { rows: ledgerRows, totals } = useMemo(
+  const { rows: ledgerRows } = useMemo(
     () => buildLedgerDisplayRows(txData?.data ?? []),
     [txData?.data]
   );
@@ -560,24 +560,6 @@ export function CustomerDetailPage() {
                 })
               )}
             </tbody>
-            {ledgerRows.length > 0 && (
-              <tfoot className="bg-surface-hover/80 border-t border-border text-xs font-semibold">
-                <tr>
-                  <td colSpan={3} className="px-4 py-3 text-foreground">
-                    Filtered Totals — Sent: {formatRupees(totals.sentPaise)} • Received:{" "}
-                    {formatRupees(totals.receivedPaise)} • Pay In:{" "}
-                    {formatRupees(totals.paymentReceivedPaise)} • Pay Out:{" "}
-                    {formatRupees(totals.paymentGivenPaise)}
-                  </td>
-                  <td className="px-4 py-3 text-right text-muted">—</td>
-                  <td className="px-4 py-3 text-right text-muted">—</td>
-                  <td className="px-4 py-3 text-right tabular-nums text-foreground whitespace-nowrap">
-                    Live Bal: {formatRupees(Math.abs(bal))} ({balLabel})
-                  </td>
-                  <td className="px-4 py-3" />
-                </tr>
-              </tfoot>
-            )}
           </table>
         </div>
       </div>

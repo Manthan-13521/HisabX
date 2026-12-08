@@ -17,8 +17,8 @@ use hisab_desktop_lib::{
         analytics::{get_analysis, get_dashboard_stats},
         customers::{create_customer, get_customer_detail},
         data_management::{
-            execute_cleanup, preview_cleanup, CleanupExecuteRequest, CleanupPreviewRequest,
-            CONFIRMATION_PHRASE,
+            execute_cleanup, preview_cleanup, CARRY_FORWARD_CONFIRMATION_PHRASE,
+            CleanupExecuteRequest, CleanupPreviewRequest,
         },
         engine::{create_adjustment, post_sale, reverse_transaction},
         expenses::{create_expense, mark_expense_paid},
@@ -750,7 +750,7 @@ fn audit_cross_fy_reconciliation_carry_forward_cutoff_and_register_parity() {
                 CleanupExecuteRequest {
                     preview_id: prev.preview_id,
                     pin: "OwnerPin@2026".into(),
-                    confirmation_phrase: CONFIRMATION_PHRASE.into(),
+                    confirmation_phrase: CARRY_FORWARD_CONFIRMATION_PHRASE.into(),
                     acknowledge_backup_copies: true,
                 },
             )?;
