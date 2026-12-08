@@ -13,6 +13,7 @@ pub mod error;
 pub mod models;
 pub mod services;
 pub mod shortcuts;
+pub mod single_instance;
 pub mod state;
 pub mod storage;
 
@@ -1798,8 +1799,62 @@ pub fn run() {
         )
         .init();
 
-    tauri::Builder::default()
-        .setup(|app| {
+    let (startup_data_dir, _) = match single_instance::resolve_startup_data_dir() {
+        Ok(dirs) => dirs,
+        Err(err) => {
+            single_instance::append_startup_log(
+                None,
+                &format!("Startup data directory resolution failed: {err}"),
+            );
+            single_instance::show_startup_error_dialog(
+                "Hisab Startup Error",
+                &format!("Could not prepare Hisab data folder:\n{err}"),
+            );
+            return;
+        }
+    };
+
+    single_instance::install_startup_panic_hook(startup_data_dir.clone());
+    single_instance::append_startup_log(
+        Some(&startup_data_dir),
+        &format!("Launching Hisab Desktop v{}", env!("CARGO_PKG_VERSION")),
+    );
+
+    let guard = match single_instance::acquire_or_focus_existing::<
+        Box<dyn Fn() + Send + Sync>,
+    >(&startup_data_dir)
+    {
+        Ok(single_instance::InstanceAcquireResult::Acquired(g)) => g,
+        Ok(single_instance::InstanceAcquireResult::FocusedExisting { .. }) => {
+            return;
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            single_instance::append_startup_log(
+                Some(&startup_data_dir),
+                &format!("Single-instance acquisition failed: {msg}"),
+            );
+            single_instance::show_startup_error_dialog(
+                "Hisab Already Running or Busy",
+                &format!(
+                    "{msg}\n\nLog file: {}",
+                    single_instance::startup_log_path(Some(&startup_data_dir)).display()
+                ),
+            );
+            return;
+        }
+    };
+
+    let guard_slot: std::sync::Arc<
+        std::sync::Mutex<Option<single_instance::SingleInstanceGuard<Box<dyn Fn() + Send + Sync>>>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(Some(guard)));
+    let setup_guard_slot = std::sync::Arc::clone(&guard_slot);
+    let setup_data_dir = startup_data_dir.clone();
+    let exit_data_dir = startup_data_dir.clone();
+
+    let app_build = tauri::Builder::default()
+        .setup(move |app| {
+            use tauri::Manager;
             let runtime_default_dir = app.path().app_local_data_dir().ok();
             let env_data_dir = std::env::var("HISAB_DATA_DIR").ok();
             let data_dir = match env_data_dir {
@@ -1812,15 +1867,85 @@ pub fn run() {
                 }
                 _ => runtime_default_dir
                     .clone()
-                    .ok_or_else(|| "Failed to resolve local data dir".to_string())?,
+                    .unwrap_or_else(|| setup_data_dir.clone()),
             };
             state::ensure_isolated_data_dir(&data_dir, runtime_default_dir.as_deref())
                 .map_err(|e| format!("Failed isolation check: {e}"))?;
             #[cfg(feature = "qa-instrumentation")]
             qa_trace::initialize(&data_dir)?;
-            let state = AppState::initialize(data_dir)
-                .map_err(|e| format!("Failed to initialize backend state: {e}"))?;
+            let state = AppState::initialize(data_dir.clone()).map_err(|e| {
+                single_instance::append_startup_log(
+                    Some(&data_dir),
+                    &format!("AppState::initialize failed: {e}"),
+                );
+                format!("Failed to initialize backend state: {e}")
+            })?;
             app.manage(state);
+
+            // Wire window focus handler for secondary single-instance launches
+            if let Ok(slot) = setup_guard_slot.lock() {
+                if let Some(ref g) = *slot {
+                    let focus_app = app.handle().clone();
+                    g.set_focus_handler(Box::new(move || {
+                        if let Some(win) = focus_app.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }));
+                }
+            }
+
+            // Build main WebView2 window with per-dataset directory isolation and bounded lock recovery
+            let win_cfg = app
+                .config()
+                .app
+                .windows
+                .first()
+                .cloned()
+                .ok_or_else(|| "Missing main window configuration in tauri.conf.json".to_string())?;
+            let wv_dir = single_instance::resolve_webview_data_dir(&data_dir);
+            let _ = std::fs::create_dir_all(&wv_dir);
+            let mut last_win_err: Option<String> = None;
+            let mut created_win = None;
+            for attempt in 0..24u32 {
+                match tauri::WebviewWindowBuilder::from_config(app.handle(), &win_cfg)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| b.data_directory(wv_dir.clone()).build().map_err(|e| e.to_string()))
+                {
+                    Ok(win) => {
+                        created_win = Some(win);
+                        break;
+                    }
+                    Err(err_str) => {
+                        let transient = single_instance::is_webview_lock_conflict(&err_str);
+                        single_instance::append_startup_log(
+                            Some(&data_dir),
+                            &format!(
+                                "Webview window creation attempt {} failed (transient={}): {}",
+                                attempt + 1,
+                                transient,
+                                err_str
+                            ),
+                        );
+                        last_win_err = Some(err_str);
+                        if !transient || attempt == 23 {
+                            break;
+                        }
+                        let backoff_ms = (120 + (attempt as u64) * 30).min(350);
+                        std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    }
+                }
+            }
+            if created_win.is_none() {
+                let err_msg = last_win_err.unwrap_or_else(|| "Unknown WebView creation failure".into());
+                return Err(format!(
+                    "Unable to open Hisab application window (WebView2 data folder {} may still be shutting down): {}",
+                    wv_dir.display(),
+                    err_msg
+                )
+                .into());
+            }
 
             let maint_handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -1853,7 +1978,7 @@ pub fn run() {
                     cloud::sync::run_scheduled_cloud_sync_if_due(&st.paths, &st, "startup");
                 }
                 loop {
-                    // Check every 5 minutes for overdue 6h schedule OR pending connectivity recovery retry
+                    // Check every 5 minutes for overdue 24h schedule OR pending connectivity recovery retry
                     std::thread::sleep(std::time::Duration::from_secs(300));
                     let st = cloud_handle.state::<AppState>();
                     cloud::sync::run_scheduled_cloud_sync_if_due(&st.paths, &st, "scheduler");
@@ -1981,17 +2106,42 @@ pub fn run() {
             ];
             handler(invoke)
         })
-        .build(tauri::generate_context!())
-        .expect("error while building Hisab Desktop")
-        .run(|app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
-                use tauri::Manager;
-                let st = app_handle.state::<AppState>();
-                // Run best-effort shutdown cloud sync if data changed & due (or mark pending cleanly)
+        .build(tauri::generate_context!());
+
+    let app = match app_build {
+        Ok(a) => a,
+        Err(err) => {
+            let msg = format!(
+                "Hisab failed to start cleanly:\n{err}\n\nStartup log: {}",
+                single_instance::startup_log_path(Some(&exit_data_dir)).display()
+            );
+            single_instance::append_startup_log(Some(&exit_data_dir), &msg);
+            if let Ok(mut slot) = guard_slot.lock() {
+                if let Some(mut g) = slot.take() {
+                    g.shutdown();
+                }
+            }
+            single_instance::show_startup_error_dialog("Hisab Startup Error", &msg);
+            return;
+        }
+    };
+
+    let exit_guard_slot = std::sync::Arc::clone(&guard_slot);
+    app.run(move |app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            use tauri::Manager;
+            if let Some(st) = app_handle.try_state::<AppState>() {
                 cloud::sync::run_scheduled_cloud_sync_if_due(&st.paths, &st, "shutdown");
                 st.checkpoint_wal_truncate();
             }
-        });
+            single_instance::append_startup_log(Some(&exit_data_dir), "Clean application exit");
+            if let Ok(mut slot) = exit_guard_slot.lock() {
+                if let Some(mut g) = slot.take() {
+                    g.shutdown();
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

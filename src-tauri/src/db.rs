@@ -22,7 +22,9 @@ const HISAB_MIGRATION_009_SQL: &str =
     include_str!("../migrations/009_hisab_cloud_attachment_toggle.sql");
 const HISAB_MIGRATION_010_SQL: &str =
     include_str!("../migrations/010_hisab_simplified_ledger_maintenance.sql");
-pub const SCHEMA_VERSION: i64 = 10;
+const HISAB_MIGRATION_011_SQL: &str =
+    include_str!("../migrations/011_hisab_statutory_archive_and_carry_forward.sql");
+pub const SCHEMA_VERSION: i64 = 11;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -432,6 +434,14 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![10, "010_hisab_simplified_ledger_maintenance", now_str],
+                )?;
+            }
+            if current_version < 11 {
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute_batch(HISAB_MIGRATION_011_SQL)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![11, "011_hisab_statutory_archive_and_carry_forward", now_str],
                 )?;
             }
             tx.commit()?;

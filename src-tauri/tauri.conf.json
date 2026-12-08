@@ -12,6 +12,8 @@
   "app": {
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "Hisab — Business Made Simple",
         "width": 1320,
         "height": 840,

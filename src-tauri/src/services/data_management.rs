@@ -185,6 +185,7 @@ pub struct CleanupPreviewResult {
     pub attachments_to_unreference: i64,
     pub parties_to_delete: i64,
     pub protected_tx_skipped: i64,
+    pub statutory_records_to_archive: i64,
     pub summary_amount_paise: i64,
     pub estimated_db_bytes_reclaimable: u64,
     pub estimated_attachment_bytes_reclaimable: u64,
@@ -210,6 +211,7 @@ pub struct CleanupExecuteResult {
     pub deleted_expenses: i64,
     pub deleted_parties: i64,
     pub protected_records_retained: i64,
+    pub archived_statutory_records: i64,
     pub attachments_queued_for_deletion: i64,
     pub attachments_files_removed: i64,
     pub bytes_reclaimed: u64,
@@ -303,6 +305,7 @@ fn compute_snapshot_hash(conn: &Connection) -> AppResult<String> {
         "SELECT json_array(id, updated_at, expense_date, is_reversed, receipt_attachment_id) FROM expenses ORDER BY rowid",
         "SELECT json_array(id, updated_at, current_due_paise, legal_hold) FROM customers ORDER BY rowid",
         "SELECT json_array(id, linked_sale_tx_id, customer_id, invoice_date, is_gst_invoice) FROM invoices ORDER BY rowid",
+        "SELECT json_array(id, cleanup_generation) FROM statutory_archived_transactions ORDER BY rowid",
         "SELECT json_array(period_key, start_date, end_date) FROM closed_financial_periods ORDER BY rowid",
         "SELECT json_array(id, updated_at, wage_type, salary_paise, legal_hold, opening_net_balance_paise) FROM labour_staff ORDER BY rowid",
         "SELECT json_array(id, labour_id, att_date, status, overtime_paise, daily_rate_snapshot_paise, updated_at) FROM labour_attendance ORDER BY rowid",
@@ -689,10 +692,152 @@ pub fn get_customer_data_status(
 
 struct TxEvalResult {
     eligible_tx_ids: Vec<String>,
+    statutory_archive_tx_ids: Vec<String>,
     attachment_ids: HashSet<String>,
     protected_skipped: i64,
     items_count: i64,
     summary_amount_paise: i64,
+}
+
+/// Evaluates customer/supplier non-opening transactions for **Carry Forward Balance**
+/// and **Delete Records Before Date**: separates permanently deletable records from
+/// statutorily required records (moved to `statutory_archived_transactions` without
+/// blocking active ledger reset), while preserving paired reversal integrity across cutoffs.
+fn evaluate_party_ledger_scope(
+    conn: &Connection,
+    customer_id: &str,
+    cutoff_exclusive: Option<&str>,
+) -> AppResult<TxEvalResult> {
+    let protected_invoice_rows = protected_invoice_tx_ids(conn)?;
+    let statutory_cutoff = get_retention_policy_snapshot(conn)?.effective_statutory_cutoff_date;
+    let mut clauses = vec![
+        "t.category != 'OPENING'".to_string(),
+        "t.customer_id = ?1".to_string(),
+    ];
+    let mut binds: Vec<String> = vec![customer_id.to_string()];
+    if let Some(c) = cutoff_exclusive {
+        binds.push(c.to_string());
+        clauses.push(format!("t.tx_date < ?{}", binds.len()));
+    }
+
+    let sql = format!(
+        "SELECT t.id, t.amount_paise, t.is_reversed, t.receipt_attachment_id, t.tx_date
+         FROM transactions t
+         WHERE {}",
+        clauses.join(" AND ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut all_in_scope = Vec::new();
+    for row in stmt
+        .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .flatten()
+    {
+        all_in_scope.push(row);
+    }
+
+    // Do not orphan one half of a reversal pair across an active cutoff date
+    let mut protected_skipped = 0i64;
+    if cutoff_exclusive.is_some() && !all_in_scope.is_empty() {
+        let mut links = conn.prepare(
+            "SELECT id, reversal_of_tx_id FROM transactions WHERE customer_id = ?1 AND reversal_of_tx_id IS NOT NULL",
+        )?;
+        let pairs = links
+            .query_map([customer_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !pairs.is_empty() {
+            let in_scope: HashSet<_> = all_in_scope.iter().map(|(id, ..)| id.as_str()).collect();
+            let split: HashSet<_> = pairs
+                .iter()
+                .filter_map(|(reversal, original)| {
+                    match (in_scope.contains(reversal.as_str()), in_scope.contains(original.as_str())) {
+                        (true, false) => Some(reversal.as_str()),
+                        (false, true) => Some(original.as_str()),
+                        _ => None,
+                    }
+                })
+                .collect();
+            if !split.is_empty() {
+                protected_skipped += split.len() as i64;
+                all_in_scope.retain(|(id, ..)| !split.contains(id.as_str()));
+            }
+        }
+    }
+
+    let mut eligible_tx_ids = Vec::new();
+    let mut statutory_archive_tx_ids = Vec::new();
+    let mut attachment_ids = HashSet::new();
+    let mut statutory_attachment_ids = HashSet::new();
+    let mut summary_amount_paise = 0i64;
+
+    for (id, amt, is_rev, att_opt, date) in all_in_scope {
+        let is_statutory = protected_invoice_rows.contains(&id)
+            || statutory_cutoff
+                .as_deref()
+                .is_some_and(|cutoff| date.as_str() >= cutoff);
+        if is_rev == 0 {
+            summary_amount_paise = summary_amount_paise.saturating_add(amt);
+        }
+        if is_statutory {
+            statutory_archive_tx_ids.push(id);
+            if let Some(aid) = att_opt {
+                if !aid.trim().is_empty() {
+                    statutory_attachment_ids.insert(aid);
+                }
+            }
+        } else {
+            eligible_tx_ids.push(id);
+            if let Some(aid) = att_opt {
+                if !aid.trim().is_empty() {
+                    attachment_ids.insert(aid);
+                }
+            }
+        }
+    }
+    attachment_ids.retain(|aid| !statutory_attachment_ids.contains(aid));
+
+    let items_count: i64 = if eligible_tx_ids.is_empty() {
+        0
+    } else if statutory_archive_tx_ids.is_empty() && protected_skipped == 0 {
+        conn.query_row(
+            &format!(
+                "SELECT COUNT(*)
+                 FROM transaction_items ti
+                 JOIN transactions t ON t.id = ti.transaction_id
+                 WHERE {}",
+                clauses.join(" AND ")
+            ),
+            rusqlite::params_from_iter(binds.iter()),
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    } else {
+        let mut item_stmt =
+            conn.prepare("SELECT COUNT(*) FROM transaction_items WHERE transaction_id = ?1")?;
+        let mut cnt = 0i64;
+        for tid in &eligible_tx_ids {
+            cnt += item_stmt.query_row([tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        }
+        cnt
+    };
+
+    Ok(TxEvalResult {
+        eligible_tx_ids,
+        statutory_archive_tx_ids,
+        attachment_ids,
+        protected_skipped,
+        items_count,
+        summary_amount_paise,
+    })
 }
 
 fn evaluate_tx_scope(
@@ -818,6 +963,7 @@ fn evaluate_tx_scope(
 
     Ok(TxEvalResult {
         eligible_tx_ids,
+        statutory_archive_tx_ids: Vec::new(),
         attachment_ids,
         protected_skipped,
         items_count,
@@ -927,6 +1073,7 @@ pub fn preview_cleanup(
     let mut expenses_to_delete = 0i64;
     let mut parties_to_delete = 0i64;
     let protected_tx_skipped: i64;
+    let mut statutory_records_to_archive = 0i64;
     let mut summary_amount_paise = 0i64;
     let mut attachment_ids: HashSet<String> = HashSet::new();
     let mut tx_ids_for_att: Vec<String> = Vec::new();
@@ -981,38 +1128,71 @@ pub fn preview_cleanup(
                 None
             };
 
-            let eval = evaluate_tx_scope(conn, Some(cid), None, cutoff.as_deref(), None, false)?;
-            transactions_to_delete = eval.eligible_tx_ids.len() as i64;
-            transaction_items_to_delete = eval.items_count;
-            protected_tx_skipped = eval.protected_skipped;
-            summary_amount_paise = eval.summary_amount_paise;
-            tx_ids_for_att = eval.eligible_tx_ids;
+            if op == "PERMANENT_DELETE_CUSTOMER" {
+                let eval = evaluate_tx_scope(conn, Some(cid), None, cutoff.as_deref(), None, false)?;
+                transactions_to_delete = eval.eligible_tx_ids.len() as i64;
+                transaction_items_to_delete = eval.items_count;
+                protected_tx_skipped = eval.protected_skipped;
+                summary_amount_paise = eval.summary_amount_paise;
+                tx_ids_for_att = eval.eligible_tx_ids;
 
-            if op == "PERMANENT_DELETE_CUSTOMER" && protected_tx_skipped > 0 {
-                blockers.push(format!(
-                    "{} protected transaction(s) cannot be deleted.",
-                    protected_tx_skipped
-                ));
-            } else if transactions_to_delete == 0 && protected_tx_skipped > 0 {
-                blockers.push(format!(
-                    "All {} transaction(s) for '{}' are protected by statutory retention or legal hold and cannot be deleted.",
-                    protected_tx_skipped, status.customer_name
-                ));
-            }
-            if protected_tx_skipped > 0 && transactions_to_delete > 0 {
-                warnings.push(format!(
-                    "{} protected transaction(s) within the configured retention period will be retained (only {} eligible record(s) will be deleted).",
-                    protected_tx_skipped, transactions_to_delete
-                ));
+                if protected_tx_skipped > 0 {
+                    blockers.push(format!(
+                        "{} protected transaction(s) cannot be deleted.",
+                        protected_tx_skipped
+                    ));
+                }
+            } else {
+                let eval = evaluate_party_ledger_scope(conn, cid, cutoff.as_deref())?;
+                transactions_to_delete = eval.eligible_tx_ids.len() as i64;
+                statutory_records_to_archive = eval.statutory_archive_tx_ids.len() as i64;
+                transaction_items_to_delete = eval.items_count;
+                protected_tx_skipped = eval.protected_skipped;
+                summary_amount_paise = eval.summary_amount_paise;
+                tx_ids_for_att = eval.eligible_tx_ids;
+                attachment_ids.extend(eval.attachment_ids);
+
+                if transactions_to_delete == 0 && statutory_records_to_archive == 0 {
+                    if protected_tx_skipped > 0 {
+                        blockers.push(format!(
+                            "Cannot delete {} pre-cutoff reversal record(s) whose paired entry remains on or after {}.",
+                            protected_tx_skipped,
+                            cutoff.as_deref().unwrap_or("")
+                        ));
+                    } else {
+                        warnings.push(match cutoff.as_deref() {
+                            Some(c) => format!(
+                                "No detailed transactions before {} for '{}'; carry-forward balance will be reconciled cleanly.",
+                                c, status.customer_name
+                            ),
+                            None => format!(
+                                "No detailed transactions found for '{}'; carry-forward balance will be reconciled cleanly.",
+                                status.customer_name
+                            ),
+                        });
+                    }
+                } else if statutory_records_to_archive > 0 {
+                    if transactions_to_delete > 0 {
+                        warnings.push(format!(
+                            "{} record(s) will be permanently deleted and storage reclaimed; {} statutorily required record(s) will be moved to the separate statutory archive and removed from the active ledger (attachments preserved).",
+                            transactions_to_delete, statutory_records_to_archive
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "{} statutorily required record(s) will be moved to the separate statutory archive and removed from the active ledger (original details and attachments preserved; active ledger starts fresh).",
+                            statutory_records_to_archive
+                        ));
+                    }
+                }
             }
 
             scope_label = match op.as_str() {
-                "RESET_CUSTOMER_WITH_BALANCE" => format!("Reset Ledger (Keep Balance) — {}", status.customer_name),
+                "RESET_CUSTOMER_WITH_BALANCE" => format!("Carry Forward Balance — {}", status.customer_name),
                 "RESET_CUSTOMER_FRESH_ZERO" => format!("Fresh Zero-Balance Reset — {}", status.customer_name),
                 "DELETE_CUSTOMER_BEFORE_DATE" => format!("Delete Before {} — {}", cutoff.as_deref().unwrap_or(""), status.customer_name),
                 _ => format!("Permanently Delete Party — {}", status.customer_name),
             };
-            report_impact_note = "Deleted records will be summarized into historical daily totals so P&L, Cash Flow, Trial Balance, and Dashboard remain exact to ₹0.00. Carry-forward opening balance preserves party receivable/payable.".into();
+            report_impact_note = "Eligible records are permanently deleted while statutorily required records move to a separate statutory archive. Dashboard, Business Analysis, P&L, Cash Flow, and Trial Balance remain unchanged to ₹0.00.".into();
         }
         "CLEAN_SETTLED_PARTIES" => {
             if let Some(ref c) = req.cutoff_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1198,8 +1378,8 @@ pub fn preview_cleanup(
         }
     }
 
-    // Estimate attachment unreferencing & bytes
-    if tx_ids_for_att.len() <= 2000 {
+    // Estimate attachment unreferencing & bytes (excluding attachments still referenced elsewhere or in statutory archive)
+    if attachment_ids.is_empty() && tx_ids_for_att.len() <= 2000 {
         for tid in &tx_ids_for_att {
             if let Ok(Some(aid)) = conn
                 .query_row(
@@ -1226,6 +1406,41 @@ pub fn preview_cleanup(
         {
             attachment_ids.insert(aid);
         }
+    }
+    if !attachment_ids.is_empty() {
+        let tx_set: HashSet<&str> = tx_ids_for_att.iter().map(String::as_str).collect();
+        let exp_set: HashSet<&str> = exp_ids_for_att.iter().map(String::as_str).collect();
+        attachment_ids.retain(|aid| {
+            let still_in_stat: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM statutory_archived_transactions WHERE receipt_attachment_id = ?1",
+                    [aid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if still_in_stat > 0 {
+                return false;
+            }
+            if let Ok(mut st) = conn.prepare("SELECT id FROM transactions WHERE receipt_attachment_id = ?1") {
+                if let Ok(rows) = st.query_map([aid], |r| r.get::<_, String>(0)) {
+                    for tid in rows.flatten() {
+                        if !tx_set.contains(tid.as_str()) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if let Ok(mut st) = conn.prepare("SELECT id FROM expenses WHERE receipt_attachment_id = ?1") {
+                if let Ok(rows) = st.query_map([aid], |r| r.get::<_, String>(0)) {
+                    for eid in rows.flatten() {
+                        if !exp_set.contains(eid.as_str()) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        });
     }
     let mut est_att_bytes = 0u64;
     for aid in &attachment_ids {
@@ -1282,6 +1497,7 @@ pub fn preview_cleanup(
         attachments_to_unreference: attachment_ids.len() as i64,
         parties_to_delete,
         protected_tx_skipped,
+        statutory_records_to_archive,
         summary_amount_paise,
         estimated_db_bytes_reclaimable,
         estimated_attachment_bytes_reclaimable: est_att_bytes,
@@ -1844,7 +2060,12 @@ fn queue_unreferenced_attachments(
             [aid],
             |r| r.get(0),
         )?;
-        if ref_tx > 0 || ref_exp > 0 {
+        let ref_stat: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM statutory_archived_transactions WHERE receipt_attachment_id = ?1",
+            [aid],
+            |r| r.get(0),
+        )?;
+        if ref_tx > 0 || ref_exp > 0 || ref_stat > 0 {
             continue;
         }
         let paths_row: Option<(String, Option<String>)> = tx
@@ -1874,6 +2095,100 @@ fn queue_unreferenced_attachments(
         }
     }
     Ok(queued)
+}
+
+/// Copies statutorily required transactions and their line items into the separate
+/// `statutory_archived_transactions` / `statutory_archived_transaction_items` archive
+/// so the active customer/supplier ledger can reset without losing statutory records.
+fn archive_statutory_transactions(
+    tx: &Connection,
+    tx_ids: &[String],
+    audit_id: &str,
+    cleanup_generation: i64,
+    archived_at: &str,
+) -> AppResult<i64> {
+    if tx_ids.is_empty() {
+        return Ok(0);
+    }
+    let policy = get_retention_policy_snapshot(tx)?;
+    let mut reasons = Vec::new();
+    if policy.gst_earliest_deletable_date.is_some() {
+        reasons.push("GST 72-month retention");
+    }
+    if policy.companies_act_earliest_deletable_date.is_some() {
+        reasons.push("Companies Act 8-FY retention");
+    }
+    if reasons.is_empty() {
+        reasons.push("Statutory invoice retention");
+    }
+    let default_reason = reasons.join(" + ");
+    let retention_until = policy.effective_statutory_cutoff_date;
+
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _archive_tx_ids (id TEXT PRIMARY KEY);
+         DELETE FROM _archive_tx_ids;",
+    )?;
+    {
+        let mut ins = tx.prepare("INSERT OR IGNORE INTO _archive_tx_ids (id) VALUES (?1)")?;
+        for tid in tx_ids {
+            ins.execute([tid])?;
+        }
+    }
+
+    let archived_cnt = tx.execute(
+        "INSERT OR REPLACE INTO statutory_archived_transactions (
+            id, customer_id, tx_date, tx_date_epoch_ms,
+            category, transaction_type, doc_kind,
+            amount_paise, paid_amount_paise,
+            transportation_cost_paise, outward_freight_paise, discount_paise,
+            cgst_paise, sgst_paise, igst_paise, subtotal_paise,
+            payment_method, reference_no, notes, receipt_attachment_id,
+            is_reversed, reversal_of_tx_id,
+            total_direct_cost_paise, gross_profit_paise, cost_status,
+            linked_invoice_id, linked_invoice_number,
+            retention_reason, retention_until_date,
+            cleanup_audit_id, cleanup_generation,
+            original_created_at, archived_at
+         )
+         SELECT
+            t.id, t.customer_id, t.tx_date, t.tx_date_epoch_ms,
+            t.category, t.transaction_type, t.doc_kind,
+            t.amount_paise, t.paid_amount_paise,
+            t.transportation_cost_paise, t.outward_freight_paise, t.discount_paise,
+            t.cgst_paise, t.sgst_paise, t.igst_paise, t.subtotal_paise,
+            t.payment_method, t.reference_no, t.notes, t.receipt_attachment_id,
+            t.is_reversed, t.reversal_of_tx_id,
+            t.total_direct_cost_paise, t.gross_profit_paise, t.cost_status,
+            (SELECT i.id FROM invoices i WHERE i.linked_sale_tx_id = t.id ORDER BY i.created_at DESC LIMIT 1),
+            (SELECT i.invoice_number FROM invoices i WHERE i.linked_sale_tx_id = t.id ORDER BY i.created_at DESC LIMIT 1),
+            ?1, ?2, ?3, ?4, t.created_at, ?5
+         FROM transactions t
+         WHERE t.id IN (SELECT id FROM _archive_tx_ids)",
+        params![
+            default_reason,
+            retention_until,
+            audit_id,
+            cleanup_generation,
+            archived_at
+        ],
+    )?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO statutory_archived_transaction_items (
+            id, archived_tx_id, line_order, product_id, name, unit,
+            qty_milli, price_paise, discount_paise, tax_bps, hsn_code, direct_cost_paise
+         )
+         SELECT
+            CAST(ti.transaction_id || ':' || ti.id AS TEXT),
+            ti.transaction_id, ti.line_order, ti.product_id, ti.name, ti.unit,
+            ti.qty_milli, ti.price_paise, ti.discount_paise, ti.tax_bps, ti.hsn_code, ti.direct_cost_paise
+         FROM transaction_items ti
+         WHERE ti.transaction_id IN (SELECT id FROM _archive_tx_ids)",
+        [],
+    )?;
+
+    tx.execute("DELETE FROM _archive_tx_ids", [])?;
+    Ok(archived_cnt as i64)
 }
 
 pub fn execute_cleanup(
@@ -1911,6 +2226,7 @@ pub fn execute_cleanup(
         deleted_expenses,
         deleted_parties,
         protected_records_retained,
+        archived_statutory_records,
         attachments_queued_for_deletion,
         before_balance_paise,
         after_balance_paise,
@@ -1919,6 +2235,8 @@ pub fn execute_cleanup(
     ) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         auth::verify_account_password(&tx, account_id, req.pin)?;
+        let audit_id = Uuid::new_v4().to_string();
+        let new_gen = get_cleanup_generation(&tx) + 1;
 
         let preview_row: Option<(String, String, String, String)> = tx
             .query_row(
@@ -1961,6 +2279,7 @@ pub fn execute_cleanup(
         let mut del_exp_count = 0i64;
         let mut del_party_count = 0i64;
         let mut prot_count = 0i64;
+        let mut arch_stat_count = 0i64;
         let mut sum_amt = 0i64;
         let mut all_att_ids = Vec::new();
         let mut affected_customers: HashSet<String> = HashSet::new();
@@ -1989,11 +2308,20 @@ pub fn execute_cleanup(
                 } else {
                     None
                 };
-                let eval = evaluate_tx_scope(&tx, Some(cid), None, cutoff, None, false)?;
+                let eval = evaluate_party_ledger_scope(&tx, cid, cutoff)?;
                 prot_count = eval.protected_skipped;
                 del_tx_count = eval.eligible_tx_ids.len() as i64;
+                arch_stat_count = archive_statutory_transactions(
+                    &tx,
+                    &eval.statutory_archive_tx_ids,
+                    &audit_id,
+                    new_gen,
+                    &now_str,
+                )?;
+                let mut all_removed_ids = eval.eligible_tx_ids;
+                all_removed_ids.extend(eval.statutory_archive_tx_ids);
                 let (sa, atts, party_deltas) =
-                    summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
+                    summarize_and_delete_transactions(&tx, &all_removed_ids, &now_str)?;
                 sum_amt = sa;
                 all_att_ids.extend(atts);
                 if op == "DELETE_CUSTOMER_BEFORE_DATE" {
@@ -2404,7 +2732,6 @@ pub fn execute_cleanup(
 
         let _orphaned_v5 = consolidate_orphaned_v5_journals_in_tx(&tx, &now_str)?;
         let att_queued = queue_unreferenced_attachments(&tx, &all_att_ids, &op, &now_str)?;
-        let new_gen = get_cleanup_generation(&tx) + 1;
         tx.execute(
             "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('cleanup_generation', ?1)",
             [new_gen.to_string()],
@@ -2445,7 +2772,6 @@ pub fn execute_cleanup(
             )));
         }
 
-        let audit_id = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO data_cleanup_audit (
                 id, operation, scope_label, target_party_id, cutoff_date, period_key,
@@ -2461,7 +2787,7 @@ pub fn execute_cleanup(
                 parsed_req.cutoff_date,
                 parsed_req.period_key,
                 del_tx_count + del_exp_count + del_party_count,
-                prot_count,
+                prot_count + arch_stat_count,
                 att_queued,
                 sum_amt,
                 before_bal,
@@ -2555,6 +2881,7 @@ pub fn execute_cleanup(
             del_exp_count,
             del_party_count,
             prot_count,
+            arch_stat_count,
             att_queued,
             before_bal,
             after_bal,
@@ -2591,6 +2918,7 @@ pub fn execute_cleanup(
         deleted_expenses,
         deleted_parties,
         protected_records_retained,
+        archived_statutory_records,
         attachments_queued_for_deletion,
         attachments_files_removed: hk.pending_files_deleted,
         bytes_reclaimed: hk.bytes_reclaimed,

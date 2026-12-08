@@ -596,4 +596,54 @@ Executed end-to-end simplification of customer/supplier ledger cleanup, permanen
   - `Hisab_1.0.0_x64-setup.exe` remains unsigned (Authenticode `NotSigned`).
   - Bare-metal Intel/AMD Windows x64 host (`192.168.1.13`) was not reachable over the local network; live Windows testing ran inside the Windows 11 ARM VM under x64 translation, and cloud backup sanitization ran against loopback R2 / mock Drive servers rather than live cloud credentials.
 
+---
+
+## 18. Carry Forward Balance, Statutory Archive Separation & Windows WebView2 Startup Fix (Schema v11)
+
+### 18.1 Implemented Corrections
+
+1. **Simplified UI Naming & Unrestricted Active Ledger Reset (`Carry Forward Balance`):**
+   - Renamed `"Reset Ledger & Carry Forward Balance"` across `src/pages/CustomerDetailPage.tsx`, `src/components/PartyLedgerCleanupModal.tsx`, `src/lib/ipc.ts`, and `tests/frontend.test.tsx` to **`"Carry Forward Balance"`** (confirm action **`"Confirm Carry Forward Balance"`**).
+   - Removed blanket Financial Year / Calendar Year date restrictions in `src-tauri/src/services/data_management.rs` (`evaluate_party_ledger_scope`), allowing both **Carry Forward Balance** and **Delete Records Before Date** on any date—including current-month, current-CY, and current-FY transactions—whenever no active `customers.legal_hold` lock applies.
+
+2. **Physical Deletion vs. Separate Statutory Archive (`Schema v11`):**
+   - Added migration `src-tauri/migrations/011_hisab_statutory_archive_and_carry_forward.sql` (`SCHEMA_VERSION = 11` in `src-tauri/src/db.rs`) introducing `statutory_archived_transactions` and `statutory_archived_transaction_items`.
+   - Eligible non-statutory transactions (and unreferenced attachments after reference checks across `transactions`, `statutory_archived_transactions`, `expenses`, and `payroll_payments`) are permanently deleted from SQLite and reclaimed via async `VACUUM`.
+   - Statutorily retained transactions (within GST 72-month / Companies Act 8-FY windows or linked to GST invoices) are atomically archived into `statutory_archived_transactions` + `statutory_archived_transaction_items` and removed from the active `transactions` table—leaving active customer ledgers cleanly reset with `"Balance Carried Forward"` while protecting archived attachment references and all Dashboard, P&L, Cash Flow, Trial Balance, FY/CY/Custom Business Analysis, and historical customer/supplier totals (`0` paise drift).
+   - Preview and completion messages explicitly separate **`Records to Permanently Delete`** vs. **`Legally Archived Records (Statutory)`**.
+
+3. **Windows Single-Instance, Per-Dataset WebView2 Isolation & `0x800700AA` Startup Hardening:**
+   - Added `src-tauri/src/single_instance.rs` and updated `src-tauri/src/lib.rs`, `src-tauri/tauri.conf.json` (`"create": false` on `app.windows[0]`), and `src-tauri/Cargo.toml`:
+     - Enforces a per-data-directory file lock (`.hisab-instance.lock`) plus authenticated loopback IPC (`.hisab-instance.ipc`) before creating WebView2 so simultaneous/secondary launches on the same `data_dir` focus the existing active window (via Tauri window show/focus + Win32 `EnumWindows`/`SetForegroundWindow`) and exit cleanly with code `0`.
+     - Isolates `WEBVIEW2_USER_DATA_FOLDER` per dataset (`<data_dir>\ebwebview`) so distinct `--data-dir` / `HISAB_DATA_DIR` datasets run side by side without `0x800700AA` WebView2 lock collisions.
+     - Implements bounded retry recovery (24 attempts) on transient `0x800700AA` / resource-in-use close/reopen locks, plus safe conflicting-tree cleanup scoped strictly via `QueryFullProcessImageNameW` (`hisab-desktop.exe`) and matching child `msedgewebview2.exe` PIDs (`pid != current_pid`).
+     - Persists startup lifecycle diagnostics to `<data_dir>\logs\startup.log` and installs a startup panic hook + Win32 `MessageBoxW` error dialog.
+
+### 18.2 Verification Results
+
+- **Focused Backend Rust Suite (`cargo test --release --manifest-path src-tauri/Cargo.toml --lib --test hisab_simplified_ledger_acceptance --test hisab_smart_data_management --test hisab_transactions_and_reconciliation --test hisab_backup_retention --test hisab_attachment_compression --test hisab_isolation_and_security --test hisab_cloud_backup_recovery --test hisab_unified_lifecycle_validation -- --test-threads=1 --skip randomized_100k_lifecycle_stress`):**
+  - **75 passed, 0 failed** (`1` pre-existing 100k stress test filtered out by `--skip randomized_100k_lifecycle_stress`):
+    - `--lib`: `14 passed` (includes `single_instance` unit tests)
+    - `hisab_simplified_ledger_acceptance`: `7 passed` (adds `acceptance_harsith_current_month_and_thousand_november_cutoff_with_statutory_archive` verifying Harsith `₹8,75,560` / `₹5,00,000` -> `₹3,75,560` current-month Carry Forward, `1,000` Nov + `100` Dec -> `101` rows with `2026-12-01` cutoff, statutory archive separation + attachment retention; plus `acceptance_single_instance_focus_isolation_and_rapid_reopen`)
+    - `hisab_smart_data_management`: `6 passed`
+    - `hisab_transactions_and_reconciliation`: `5 passed`
+    - `hisab_backup_retention`: `6 passed`
+    - `hisab_attachment_compression`: `3 passed`
+    - `hisab_isolation_and_security`: `8 passed`
+    - `hisab_cloud_backup_recovery`: `11 passed`
+    - `hisab_unified_lifecycle_validation`: `15 passed` (`1` skipped)
+- **Frontend Verification (`pnpm run typecheck && pnpm test`):**
+  - **0 TypeScript errors**, **31/31 Vitest tests passed** (`tests/frontend.test.tsx`, `tests/auth.test.tsx`, `tests/qa-ipc.test.ts`).
+- **Windows x64 NSIS Installer Build (`pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis`):**
+  - `Hisab_1.0.0_x64-setup.exe`: **`6,164,271` bytes (`5.88 MiB`)**, SHA-256 `ed68647511b0adcfee3c4197e2b08d810be52560d4d95d7c3dc13fdb6029dc94`
+  - `hisab-desktop.exe`: **`24,462,336` bytes**, SHA-256 `a79353ea2fd8ce18d44ad939ace738461ff48b4241bbfafda3d4fb76460f050b` (installed NSIS binary SHA-256 `e54f88302426cf66ecfffed34ac2e41f92d51d439369109f3f311be6cd018c6a`)
+- **Installed Windows VM Verification (Windows 11 ARM under x64 translation, isolated `HISAB_DATA_DIR`, `HISAB_FORBID_DEFAULT_DATA_DIR=1`, `HISAB_SECRET_BACKEND=memory`):**
+  - Silent NSIS install (`/S`, `install_exit=0`), clean Schema **v11** initialization and **v10 -> v11** upgrade verified via `sqlite3` (`011_hisab_statutory_archive_and_carry_forward`, `statutory_archived_transactions`, `statutory_archived_transaction_items`).
+  - Simultaneous duplicate launches (`2` concurrent secondary launches -> both exited cleanly with code `0`, `startup.log` recorded `"Secondary launch focused active Hisab instance"`, primary stayed responsive), parallel isolated dataset launch (`ds1` + `ds2` with independent `<data_dir>\ebwebview`), `3` consecutive rapid close + immediate reopen cycles (zero `0x800700AA` crashes), and **317s (>5 min)** continuous runtime stability (`Responding: True`).
+  - Live WebView2 CDP UI verification: Business Settings hides all `6` manual maintenance buttons while preserving **Storage Usage**; **Harsith** current-month `₹8,75,560` sale + `₹5,00,000` payment -> **Carry Forward Balance** preview showed `0` permanent deletions / `2` legally archived (`"Reset Ledger"` absent), left `₹0 / ₹0 / ₹0 / ₹0 / ₹3,75,560` with `1` `"Balance Carried Forward"` row, follow-up `₹30,000` / `₹10,000` yielded `₹3,95,560` due and exact `₹9,05,560` net revenue / `₹5,10,000` net cash flow / balanced `₹9,05,560` trial balance on Dashboard & Business Analysis; **CutoffQA** (`2017-01-15`, `2017-01-20`, `2026-12-08` with `2026-12-05` cutoff) permanently deleted `2` non-statutory records, archived `0`, kept `2` active rows (`Balance Carried Forward ₹1,00,000` + `₹40,000` sale), and preserved `₹1,90,000 / ₹50,000 / ₹1,40,000` counters.
+- **Remaining Limitations:**
+  - Installer remains unsigned (`Authenticode NotSigned`).
+  - Hardware x86_64 Windows PC verification by the owner remains external to this VM environment (VM validation ran under Windows 11 ARM x64 emulation).
+
+
 

@@ -703,6 +703,7 @@ function installDefaultInvokeMocks() {
           attachmentsToUnreference: 1,
           partiesToDelete: 0,
           protectedTxSkipped: 0,
+          statutoryRecordsToArchive: 0,
           summaryAmountPaise: 386000,
           estimatedDbBytesReclaimable: 4096,
           estimatedAttachmentBytesReclaimable: 16384,
@@ -712,12 +713,13 @@ function installDefaultInvokeMocks() {
       case "cmd_execute_data_cleanup":
         return Promise.resolve({
           auditId: "aud_1",
-          operation: "RESET_CUSTOMER_LEDGER",
+          operation: "RESET_CUSTOMER_WITH_BALANCE",
           cleanupGeneration: 1,
           deletedTransactions: 2,
           deletedExpenses: 0,
           deletedParties: 0,
           protectedRecordsRetained: 0,
+          archivedStatutoryRecords: 0,
           attachmentsQueuedForDeletion: 1,
           attachmentsFilesRemoved: 0,
           bytesReclaimed: 0,
@@ -1436,7 +1438,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     }
   });
 
-  it("renders Reset Ledger & Delete Records Before Date on Customer/Supplier page with preview disclosures", async () => {
+  it("renders Carry Forward Balance & Delete Records Before Date on Customer/Supplier page with statutory archive distinction", async () => {
     const baseImpl = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
       if (cmd === "cmd_get_customer_detail") {
@@ -1507,20 +1509,23 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
           previewId: "prev_sup",
           snapshotHash: "snap_sup",
           expiresAt: "2099-01-01T00:00:00Z",
-          operation: req.operation ?? "RESET_CUSTOMER_LEDGER",
+          operation: req.operation ?? "RESET_CUSTOMER_WITH_BALANCE",
           scopeLabel: "Apex Copper Mills",
           canExecute: false,
-          blockers: ["2 GST-protected transaction(s) cannot be deleted under statutory retention rules."],
-          warnings: [],
+          blockers: ["Legal Hold is enabled for 'Apex Copper Mills'. Disable Legal Hold before deleting records."],
+          warnings: [
+            "1 record(s) will be permanently deleted and storage reclaimed; 2 statutorily required record(s) will be moved to the separate statutory archive and removed from the active ledger (attachments preserved).",
+          ],
           targetCustomerName: "Apex Copper Mills",
           beforeBalancePaise: -10000000,
           afterBalancePaise: -10000000,
-          transactionsToDelete: 0,
-          transactionItemsToDelete: 0,
+          transactionsToDelete: 1,
+          transactionItemsToDelete: 1,
           expensesToDelete: 0,
           attachmentsToUnreference: 0,
           partiesToDelete: 0,
-          protectedTxSkipped: 2,
+          protectedTxSkipped: 0,
+          statutoryRecordsToArchive: 2,
           summaryAmountPaise: 10000000,
           estimatedDbBytesReclaimable: 0,
           estimatedAttachmentBytesReclaimable: 0,
@@ -1541,19 +1546,21 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     expect(screen.getAllByText("Balance Carried Forward").length).toBeGreaterThan(0);
     expect(screen.getAllByText(/Payable/i).length).toBeGreaterThan(0);
 
-    const resetBtn = screen.getByRole("button", { name: /Reset Ledger & Carry Forward Balance/i });
+    const carryForwardBtn = screen.getByRole("button", { name: /^Carry Forward Balance$/i });
     const cutoffBtn = screen.getByRole("button", { name: /Delete Records Before Date/i });
-    expect(resetBtn).toBeInTheDocument();
+    expect(carryForwardBtn).toBeInTheDocument();
     expect(cutoffBtn).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Reset Ledger/i })).toBeNull();
 
-    // Open Reset modal and verify restriction + disclosures
-    fireEvent.click(resetBtn);
+    // Open Carry Forward Balance modal and verify legal hold + permanent delete vs statutory archive disclosures
+    fireEvent.click(carryForwardBtn);
     expect(await screen.findByText(/Deletion Blocked/i)).toBeInTheDocument();
-    expect(screen.getByText(/2 GST-protected transaction/i)).toBeInTheDocument();
+    expect(screen.getByText(/Legal Hold is enabled for 'Apex Copper Mills'/i)).toBeInTheDocument();
     expect(screen.getByText(/Selected Supplier/i)).toBeInTheDocument();
-    expect(screen.getByText(/Protected Records Retained/i)).toBeInTheDocument();
+    expect(screen.getByText(/Records to Permanently Delete/i)).toBeInTheDocument();
+    expect(screen.getByText(/Legally Archived Records \(Statutory\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Financial Totals Unchanged:/i)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Permanently Reset Ledger/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Confirm Carry Forward Balance/i })).toBeNull();
   });
 
   it("renders Financial Year (FY) and This Year presets on AnalyticsPage and passes FY/CY boundaries", async () => {

@@ -1673,6 +1673,7 @@ export interface CleanupPreviewResult {
   attachmentsToUnreference: number;
   partiesToDelete: number;
   protectedTxSkipped: number;
+  statutoryRecordsToArchive: number;
   summaryAmountPaise: number;
   estimatedDbBytesReclaimable: number;
   estimatedAttachmentBytesReclaimable: number;
@@ -1694,6 +1695,7 @@ export interface CleanupExecuteResult {
   deletedExpenses: number;
   deletedParties: number;
   protectedRecordsRetained: number;
+  archivedStatutoryRecords: number;
   attachmentsQueuedForDeletion: number;
   attachmentsFilesRemoved: number;
   bytesReclaimed: number;

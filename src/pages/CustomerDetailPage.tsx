@@ -263,7 +263,7 @@ export function CustomerDetailPage() {
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-xs font-medium text-foreground"
           >
             <RotateCcw className="w-3.5 h-3.5 text-amber-500" />
-            Reset Ledger &amp; Carry Forward Balance
+            Carry Forward Balance
           </button>
           <button
             type="button"

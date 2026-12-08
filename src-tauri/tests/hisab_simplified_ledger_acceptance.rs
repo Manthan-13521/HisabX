@@ -1135,7 +1135,7 @@ fn acceptance_protected_records_legal_hold_and_shared_vs_unreferenced_attachment
         assert!(!prev.can_execute);
         assert!(!prev.blockers.is_empty());
 
-        // GST-registered business protects recent GST invoices within 8-year window
+        // GST-registered business: recent GST records move to separate statutory archive instead of blocking active ledger reset
         toggle_customer_legal_hold(conn, &cust_a_id, false, "").unwrap();
         conn.execute(
             "UPDATE business_profile SET gst_registration_type = 'REGULAR_ITC'",
@@ -1147,7 +1147,7 @@ fn acceptance_protected_records_legal_hold_and_shared_vs_unreferenced_attachment
             [],
         )
         .unwrap();
-        let prev_all_protected = preview_cleanup(
+        let prev_all_stat = preview_cleanup(
             conn,
             CleanupPreviewRequest {
                 operation: "RESET_CUSTOMER_WITH_BALANCE".into(),
@@ -1161,10 +1161,11 @@ fn acceptance_protected_records_legal_hold_and_shared_vs_unreferenced_attachment
             },
         )
         .unwrap();
-        assert_eq!(prev_all_protected.protected_tx_skipped, 2, "Both GST invoices protected");
-        assert!(!prev_all_protected.can_execute, "Full reset blocked when 0 eligible records");
+        assert_eq!(prev_all_stat.statutory_records_to_archive, 2, "Both GST invoices slated for statutory archive");
+        assert_eq!(prev_all_stat.transactions_to_delete, 0);
+        assert!(prev_all_stat.can_execute, "Carry Forward Balance must work even when statutory records exist");
 
-        // Age att-a1 beyond 8-year GST retention (2015-01-01) so 1 becomes eligible & 1 remains protected
+        // Age att-a1 beyond 8-year GST retention (2015-01-01) so 1 is permanently deleted & 1 is statutorily archived
         conn.execute(
             "UPDATE transactions SET tx_date = '2015-01-01', tx_date_epoch_ms = 1420070400000 WHERE idempotency_key = 'acc-sale-att-a1'",
             [],
@@ -1184,12 +1185,12 @@ fn acceptance_protected_records_legal_hold_and_shared_vs_unreferenced_attachment
             },
         )
         .unwrap();
-        assert_eq!(prev_partial.protected_tx_skipped, 1, "Protected GST tx must be disclosed in preview");
-        assert_eq!(prev_partial.transactions_to_delete, 1);
+        assert_eq!(prev_partial.statutory_records_to_archive, 1, "Statutory record separated");
+        assert_eq!(prev_partial.transactions_to_delete, 1, "Non-statutory record permanently deleted");
         assert!(prev_partial.can_execute);
-        assert!(!prev_partial.warnings.is_empty(), "Partial reset notice must appear");
+        assert!(!prev_partial.warnings.is_empty(), "Statutory archive summary notice must appear");
 
-        // Now mark as UNREGISTERED so all records on Party A can be reset, and reset Party A
+        // Now mark as UNREGISTERED so all records on Party A can be permanently deleted, and reset Party A
         conn.execute(
             "UPDATE business_profile SET gst_registration_type = 'UNREGISTERED'",
             [],
@@ -1540,4 +1541,312 @@ fn acceptance_automatic_maintenance_cloud_sanitization_offline_retry_crash_and_s
     )
     .unwrap_err();
     assert!(!err.to_string().is_empty());
+}
+
+// ─── Suite 6: Exact Harsith Example, Current-Month Carry Forward, 1,000 Nov + 100 Dec Cutoff & Statutory Archive ──
+
+#[test]
+fn acceptance_harsith_current_month_and_thousand_november_cutoff_with_statutory_archive() {
+    use chrono_tz::Asia::Kolkata;
+    let (_dir, state, _sec, account_id) = init_isolated_state(None);
+    let today_ist = Utc::now()
+        .with_timezone(&Kolkata)
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+
+    // 1) Exact Harsith example with current-month/today records: ₹8,75,560 sent, ₹5,00,000 received -> ₹3,75,560 receivable
+    let harsith_id = {
+        let mut guard = state.conn.lock().unwrap();
+        let conn = guard.as_mut().unwrap();
+        let h = create_customer(
+            conn,
+            CreateCustomerInput {
+                name: "Harsith".into(),
+                phone: None,
+                business_name: None,
+                gst_number: None,
+                address: None,
+                notes: None,
+                opening_balance_paise: Some(0),
+                opening_date: None,
+            },
+        )
+        .unwrap();
+        post_credit_sale(conn, &h.id, &today_ist, 50_000_000, Some(30_000_000), None, "har-s1");
+        post_credit_sale(conn, &h.id, &today_ist, 37_556_000, Some(20_000_000), None, "har-s2");
+        post_pay_rx(conn, &h.id, &today_ist, 50_000_000, None, "har-p1");
+
+        let pre = get_customer_detail(conn, &h.id).unwrap();
+        assert_eq!(pre.financials.product_sent_paise, 87_556_000);
+        assert_eq!(pre.financials.product_received_paise, 0);
+        assert_eq!(pre.financials.payment_received_paise, 50_000_000);
+        assert_eq!(pre.financials.payment_given_paise, 0);
+        assert_eq!(pre.financials.current_balance_paise, 37_556_000);
+
+        let dash_before = get_dashboard_stats(conn, &DateRangeFilter::default()).unwrap();
+        let res = exec_op(
+            conn,
+            &state.paths,
+            &account_id,
+            CleanupPreviewRequest {
+                operation: "RESET_CUSTOMER_WITH_BALANCE".into(),
+                customer_id: Some(h.id.clone()),
+                cutoff_date: None,
+                period_key: None,
+                period_label: None,
+                start_date: None,
+                end_date: None,
+                notes: None,
+            },
+        );
+        assert_eq!(res.deleted_transactions, 3);
+        assert_eq!(res.archived_statutory_records, 0);
+
+        let post = get_customer_detail(conn, &h.id).unwrap();
+        assert_eq!(post.financials.product_sent_paise, 0);
+        assert_eq!(post.financials.product_received_paise, 0);
+        assert_eq!(post.financials.payment_received_paise, 0);
+        assert_eq!(post.financials.payment_given_paise, 0);
+        assert_eq!(post.financials.current_balance_paise, 37_556_000);
+
+        let ledger = list_transactions(
+            conn,
+            &TransactionFilter {
+                customer_id: Some(h.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ledger.total, 1);
+        assert_eq!(ledger.data[0].tx_date, today_ist);
+        assert_eq!(ledger.data[0].notes, "Balance Carried Forward");
+        assert_eq!(ledger.data[0].amount_paise, 37_556_000);
+
+        // Business Analysis & Dashboard remain identical after Carry Forward Balance:
+        let dash_after = get_dashboard_stats(conn, &DateRangeFilter::default()).unwrap();
+        assert_eq!(dash_after.total_sales_sent_paise, dash_before.total_sales_sent_paise);
+        assert_eq!(dash_after.payments_received_paise, dash_before.payments_received_paise);
+
+        // Subsequent sales & payments build cleanly on ₹3,75,560:
+        post_credit_sale(conn, &h.id, &today_ist, 2_444_000, None, None, "har-s3-post");
+        post_pay_rx(conn, &h.id, &today_ist, 10_000_000, None, "har-p2-post");
+        let after_new = get_customer_detail(conn, &h.id).unwrap();
+        assert_eq!(after_new.financials.product_sent_paise, 2_444_000);
+        assert_eq!(after_new.financials.payment_received_paise, 10_000_000);
+        assert_eq!(after_new.financials.current_balance_paise, 30_000_000);
+        h.id
+    };
+
+    // 2) Exact 1,000 November + 100 December records -> Cutoff 2026-12-01 -> 101 active entries remain
+    {
+        let mut guard = state.conn.lock().unwrap();
+        let conn = guard.as_mut().unwrap();
+        let bulk = create_customer(
+            conn,
+            CreateCustomerInput {
+                name: "Nov-Dec Bulk Party".into(),
+                phone: None,
+                business_name: None,
+                gst_number: None,
+                address: None,
+                notes: None,
+                opening_balance_paise: Some(0),
+                opening_date: None,
+            },
+        )
+        .unwrap();
+        for i in 0..1000 {
+            let day = (i % 28) + 1;
+            let dt = format!("2026-11-{day:02}");
+            post_credit_sale(conn, &bulk.id, &dt, 10_000, Some(6_000), None, &format!("nov-tx-{i:04}"));
+        }
+        for i in 0..100 {
+            let day = (i % 28) + 1;
+            let dt = format!("2026-12-{day:02}");
+            post_credit_sale(conn, &bulk.id, &dt, 20_000, Some(12_000), None, &format!("dec-tx-{i:03}"));
+        }
+        let dash_before = get_dashboard_stats(conn, &DateRangeFilter::default()).unwrap();
+        let bulk_before = get_customer_detail(conn, &bulk.id).unwrap();
+        assert_eq!(bulk_before.financials.product_sent_paise, 12_000_000); // 1000*₹100 + 100*₹200
+
+        let exec = exec_op(
+            conn,
+            &state.paths,
+            &account_id,
+            CleanupPreviewRequest {
+                operation: "DELETE_CUSTOMER_BEFORE_DATE".into(),
+                customer_id: Some(bulk.id.clone()),
+                cutoff_date: Some("2026-12-01".into()),
+                period_key: None,
+                period_label: None,
+                start_date: None,
+                end_date: None,
+                notes: None,
+            },
+        );
+        assert_eq!(exec.deleted_transactions, 1000);
+        assert_eq!(exec.archived_statutory_records, 0);
+
+        let bulk_after = get_customer_detail(conn, &bulk.id).unwrap();
+        assert_eq!(bulk_after.financials.product_sent_paise, 12_000_000);
+        assert_eq!(bulk_after.financials.current_balance_paise, 12_000_000);
+
+        let active_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM transactions WHERE customer_id = ?1",
+                [&bulk.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_cnt, 101, "1 Balance Carried Forward + 100 December records = 101");
+
+        let dash_after = get_dashboard_stats(conn, &DateRangeFilter::default()).unwrap();
+        assert_eq!(dash_after.total_sales_sent_paise, dash_before.total_sales_sent_paise);
+    }
+
+    // 3) GST Statutory Archive Separation: Carry Forward Balance archives GST rows + preserves attachment without active clutter
+    let receipt = receipt_fixture::receipt_png(false, false);
+    let stat_att_path = {
+        let mut guard = state.conn.lock().unwrap();
+        let conn = guard.as_mut().unwrap();
+        conn.execute(
+            "UPDATE business_profile SET gst_registration_type = 'REGULAR_ITC'",
+            [],
+        )
+        .unwrap();
+        let att_stat = storage::store_attachment_from_base64(
+            conn,
+            &state.paths,
+            "gst_statutory.png",
+            &STANDARD.encode(&receipt),
+            false,
+        )
+        .unwrap();
+        let p = storage::resolve_attachment_path(conn, &state.paths, &att_stat.id).unwrap();
+        let gst_party = create_customer(
+            conn,
+            CreateCustomerInput {
+                name: "GST Statutory Party".into(),
+                phone: None,
+                business_name: None,
+                gst_number: None,
+                address: None,
+                notes: None,
+                opening_balance_paise: Some(0),
+                opening_date: None,
+            },
+        )
+        .unwrap();
+        post_credit_sale(conn, &gst_party.id, &today_ist, 5_000_000, Some(3_000_000), Some(&att_stat.id), "gst-cur-1");
+        post_pay_rx(conn, &gst_party.id, &today_ist, 2_000_000, None, "gst-cur-2");
+
+        let exec_gst = exec_op(
+            conn,
+            &state.paths,
+            &account_id,
+            CleanupPreviewRequest {
+                operation: "RESET_CUSTOMER_WITH_BALANCE".into(),
+                customer_id: Some(gst_party.id.clone()),
+                cutoff_date: None,
+                period_key: None,
+                period_label: None,
+                start_date: None,
+                end_date: None,
+                notes: None,
+            },
+        );
+        assert_eq!(exec_gst.deleted_transactions, 0);
+        assert_eq!(exec_gst.archived_statutory_records, 2);
+
+        let active_rows = list_transactions(
+            conn,
+            &TransactionFilter {
+                customer_id: Some(gst_party.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(active_rows.total, 1, "Active GST party ledger starts fresh with 1 Carry Forward entry");
+        assert_eq!(active_rows.data[0].notes, "Balance Carried Forward");
+        assert_eq!(active_rows.data[0].amount_paise, 3_000_000);
+
+        let archived_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM statutory_archived_transactions WHERE customer_id = ?1",
+                [&gst_party.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(archived_rows, 2);
+        let archived_items: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM statutory_archived_transaction_items si JOIN statutory_archived_transactions sa ON sa.id = si.archived_tx_id WHERE sa.customer_id = ?1",
+                [&gst_party.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(archived_items, 1);
+        assert!(get_trial_balance(conn, None).unwrap().is_balanced);
+        // Verify Harsith untouched by GST party archive:
+        assert_eq!(get_customer_detail(conn, &harsith_id).unwrap().financials.current_balance_paise, 30_000_000);
+        p
+    };
+
+    // Run full maintenance and verify statutory archive attachment was NEVER deleted!
+    let m = run_pending_maintenance(&state).unwrap();
+    assert_eq!(m.phase, "COMPLETED");
+    assert!(stat_att_path.is_file(), "Statutory archived record attachment must never be deleted");
+}
+
+// ─── Suite 7: Windows/Desktop Single-Instance Focus Handoff, Dataset Isolation & Rapid Reopen ──
+
+#[test]
+fn acceptance_single_instance_focus_isolation_and_rapid_reopen() {
+    use hisab_desktop_lib::single_instance::{
+        acquire_or_focus_existing, resolve_webview_data_dir, InstanceAcquireResult,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    assert_ne!(
+        resolve_webview_data_dir(dir_a.path()),
+        resolve_webview_data_dir(dir_b.path()),
+        "Separate datasets must have separate WebView2 UserDataFolder directories"
+    );
+
+    let focus_hits = Arc::new(AtomicUsize::new(0));
+    let guard_a = match acquire_or_focus_existing::<Box<dyn Fn() + Send + Sync>>(dir_a.path()).unwrap() {
+        InstanceAcquireResult::Acquired(g) => g,
+        InstanceAcquireResult::FocusedExisting { .. } => panic!("First acquire must succeed"),
+    };
+    let hits_cb = Arc::clone(&focus_hits);
+    guard_a.set_focus_handler(Box::new(move || {
+        hits_cb.fetch_add(1, AtomicOrdering::SeqCst);
+    }));
+
+    // Simultaneous launch on SAME data_dir focuses existing instead of erroring or colliding
+    match acquire_or_focus_existing::<Box<dyn Fn() + Send + Sync>>(dir_a.path()).unwrap() {
+        InstanceAcquireResult::FocusedExisting { .. } => {}
+        InstanceAcquireResult::Acquired(_) => panic!("Duplicate launch on same dir must not acquire"),
+    }
+    assert_eq!(focus_hits.load(AtomicOrdering::SeqCst), 1);
+
+    // Distinct data_dir acquires cleanly in parallel
+    let mut guard_b = match acquire_or_focus_existing::<Box<dyn Fn() + Send + Sync>>(dir_b.path()).unwrap() {
+        InstanceAcquireResult::Acquired(g) => g,
+        InstanceAcquireResult::FocusedExisting { .. } => panic!("Distinct dataset must acquire cleanly"),
+    };
+    guard_b.shutdown();
+
+    // Rapid close -> reopen on dir_a succeeds cleanly over multiple consecutive launches
+    drop(guard_a);
+    for _ in 0..3 {
+        let mut g = match acquire_or_focus_existing::<Box<dyn Fn() + Send + Sync>>(dir_a.path()).unwrap() {
+            InstanceAcquireResult::Acquired(g) => g,
+            InstanceAcquireResult::FocusedExisting { .. } => panic!("Reopen after clean close must acquire"),
+        };
+        g.shutdown();
+    }
 }

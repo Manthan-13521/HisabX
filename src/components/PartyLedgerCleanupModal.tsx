@@ -137,15 +137,22 @@ export function PartyLedgerCleanupModal({
       });
     },
     onSuccess: (res) => {
-      if (res.protectedRecordsRetained > 0) {
-        toast.success(
-          `Deleted ${res.deletedTransactions} eligible record(s); ${res.protectedRecordsRetained} protected record(s) retained. Running automatic cleanup & backup update.`,
-        );
-      } else {
-        toast.success(
-          `Deleted ${res.deletedTransactions} record(s) and carried balance forward. Running automatic cleanup & backup update.`,
+      const parts: string[] = [];
+      if (res.deletedTransactions > 0) {
+        parts.push(`${res.deletedTransactions} record(s) permanently deleted`);
+      }
+      if (res.archivedStatutoryRecords > 0) {
+        parts.push(
+          `${res.archivedStatutoryRecords} record(s) moved to statutory archive (attachments preserved)`,
         );
       }
+      if (res.protectedRecordsRetained > 0) {
+        parts.push(`${res.protectedRecordsRetained} linked record(s) retained`);
+      }
+      const detail = parts.length > 0 ? parts.join("; ") : "Balance carried forward";
+      toast.success(
+        `${mode === "reset" ? "Carry Forward Balance" : "Delete Records Before Date"} complete: ${detail}. Running automatic optimization & backup update.`,
+      );
       onChanged();
       void qc.invalidateQueries({ queryKey: ["customer-data-status", customerId] });
       void qc.invalidateQueries({ queryKey: ["maintenance-status"] });
@@ -163,7 +170,7 @@ export function PartyLedgerCleanupModal({
 
   const modalTitle =
     mode === "reset"
-      ? `Reset Ledger & Carry Forward Balance`
+      ? `Carry Forward Balance`
       : `Delete Records Before Date`;
 
   const estReductionBytes = preview
@@ -282,7 +289,7 @@ export function PartyLedgerCleanupModal({
 
             {preview.warnings.length > 0 && (
               <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 space-y-1">
-                <div className="font-semibold">Partial Cleanup Notice</div>
+                <div className="font-semibold">Statutory Retention &amp; Cleanup Summary</div>
                 {preview.warnings.map((w, i) => (
                   <div key={i}>• {w}</div>
                 ))}
@@ -295,15 +302,15 @@ export function PartyLedgerCleanupModal({
                 <div className="font-semibold text-foreground truncate">{customerName}</div>
               </div>
               <div className="p-2.5 rounded-lg bg-surface border border-border">
-                <div className="text-[11px] text-muted">Eligible Records to Delete</div>
+                <div className="text-[11px] text-muted">Records to Permanently Delete</div>
                 <div className="font-bold text-rose-400">
                   {preview.transactionsToDelete} record(s)
                 </div>
               </div>
               <div className="p-2.5 rounded-lg bg-surface border border-border">
-                <div className="text-[11px] text-muted">Protected Records Retained</div>
+                <div className="text-[11px] text-muted">Legally Archived Records (Statutory)</div>
                 <div className="font-bold text-amber-400">
-                  {preview.protectedTxSkipped} record(s)
+                  {preview.statutoryRecordsToArchive} archived • {preview.protectedTxSkipped} active kept
                 </div>
               </div>
               <div className="p-2.5 rounded-lg bg-surface border border-border">
@@ -313,13 +320,13 @@ export function PartyLedgerCleanupModal({
                 </div>
               </div>
               <div className="p-2.5 rounded-lg bg-surface border border-border">
-                <div className="text-[11px] text-muted">Balance Before Deletion</div>
+                <div className="text-[11px] text-muted">Balance Before</div>
                 <div className="font-semibold text-foreground">
                   {formatPartyBalance(preview.beforeBalancePaise, isSupplier)}
                 </div>
               </div>
               <div className="p-2.5 rounded-lg bg-surface border border-border">
-                <div className="text-[11px] text-muted">Balance After Deletion</div>
+                <div className="text-[11px] text-muted">Balance After (Carried Forward)</div>
                 <div className="font-semibold text-emerald-400">
                   {formatPartyBalance(preview.afterBalancePaise, isSupplier)}
                 </div>
@@ -405,9 +412,11 @@ export function PartyLedgerCleanupModal({
                       <CalendarX2 className="w-3.5 h-3.5" />
                     )}
                     {executeMut.isPending
-                      ? "Deleting & Carrying Balance..."
+                      ? mode === "reset"
+                        ? "Carrying Balance Forward..."
+                        : "Deleting & Carrying Balance..."
                       : mode === "reset"
-                      ? "Confirm Reset & Carry Forward"
+                      ? "Confirm Carry Forward Balance"
                       : "Confirm Delete Before Date"}
                   </button>
                 </div>
