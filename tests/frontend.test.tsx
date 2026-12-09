@@ -2003,13 +2003,24 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
       cgstPaise: 711,
       sgstPaise: 711,
       igstPaise: 0,
+      receiptAttachmentId: "att_existing",
       items: [
         { ...multiTx.items[0], name: "Alpha Item" },
         { ...multiTx.items[1], name: "Beta Item" },
       ],
     };
 
+    let capturedKeepOriginal: boolean | undefined;
+    let attachedReceiptCalled = false;
     invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "cmd_store_attachment_base64") {
+        capturedKeepOriginal = args.keepOriginal as boolean | undefined;
+        return { id: "att_new_1", filename: "bill.png" };
+      }
+      if (cmd === "cmd_attach_receipt") {
+        attachedReceiptCalled = true;
+        return null;
+      }
       if (cmd === "cmd_list_transactions") {
         return {
           data: [multiTx, singleTx, multiNoExtraTx],
@@ -2065,5 +2076,27 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
 
     // Single attachment & reverse action per bill (1 for multiTx + 1 for singleTx + 1 for multiNoExtraTx = 3 total)
     expect(screen.getAllByTitle("Reverse transaction")).toHaveLength(3);
+
+    // Receipt column uses icon-only buttons with tooltips, no "Keep original" checkbox or Attach/View text
+    expect(screen.queryByText(/Keep original/i)).toBeNull();
+    expect(screen.queryByText(/^Attach$/i)).toBeNull();
+    expect(screen.queryByText(/^View$/i)).toBeNull();
+
+    const attachControls = screen.getAllByTitle("Attach Receipt");
+    expect(attachControls).toHaveLength(2);
+    expect(screen.getAllByTitle("View Receipt")).toHaveLength(1);
+
+    // Selecting a file preserves default compression (keepOriginal = false)
+    const fileInput = attachControls[0].querySelector('input[type="file"]') as HTMLInputElement;
+    expect(fileInput).not.toBeNull();
+    const fakeFile = new File(["hello"], "bill.png", { type: "image/png" });
+    if (typeof fakeFile.arrayBuffer !== "function") {
+      Object.defineProperty(fakeFile, "arrayBuffer", {
+        value: async () => new Uint8Array([104, 101, 108, 108, 111]).buffer,
+      });
+    }
+    fireEvent.change(fileInput, { target: { files: [fakeFile] } });
+    await waitFor(() => expect(attachedReceiptCalled).toBe(true));
+    expect(capturedKeepOriginal).toBe(false);
   });
 });

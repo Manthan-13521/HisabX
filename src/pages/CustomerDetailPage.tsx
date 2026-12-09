@@ -7,7 +7,7 @@ import {
   CalendarX2,
   ChevronDown,
   Download,
-  FileCheck,
+  Eye,
   FileSpreadsheet,
   FileText,
   Loader2,
@@ -68,7 +68,6 @@ export function CustomerDetailPage() {
 
   // Attachment viewer & upload
   const [viewerAttachmentId, setViewerAttachmentId] = useState<string | null>(null);
-  const [keepOriginalReceipt, setKeepOriginalReceipt] = useState(false);
   const [uploadingTxId, setUploadingTxId] = useState<string | null>(null);
 
   // Quick Add Sale & Payment modals
@@ -189,44 +188,48 @@ export function CustomerDetailPage() {
   }, [ledgerRows]);
 
   const renderReceiptActions = (row: (typeof ledgerRows)[number]) => (
-    <div className="inline-flex items-center justify-end gap-1.5">
+    <div className="inline-flex items-center justify-end gap-1">
       {row.receiptAttachmentId ? (
         <button
           type="button"
           onClick={() => setViewerAttachmentId(row.receiptAttachmentId!)}
-          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/10 text-emerald-500 text-xs hover:bg-emerald-500/20"
           title="View Receipt"
+          aria-label="View Receipt"
+          className="inline-flex items-center justify-center p-1.5 rounded-lg bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/20 transition-colors"
         >
-          <FileCheck className="w-3.5 h-3.5" /> View
+          <Eye className="w-3.5 h-3.5" />
         </button>
       ) : (
-        <div className="inline-flex flex-wrap items-center gap-2">
-          <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-surface-hover text-xs text-muted hover:text-foreground cursor-pointer">
-            <Paperclip className="w-3 h-3" />
-            {uploadingTxId === row.txId ? "..." : "Attach"}
-            <input
-              type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) void handleAttachReceipt(row.txId, f);
-                e.target.value = "";
-              }}
-            />
-          </label>
-          <label className="inline-flex items-center gap-1 text-xs text-muted">
-            <input type="checkbox" checked={keepOriginalReceipt} onChange={(e) => setKeepOriginalReceipt(e.target.checked)} />
-            Keep original
-          </label>
-        </div>
+        <label
+          title={uploadingTxId === row.txId ? "Uploading Receipt..." : "Attach Receipt"}
+          aria-label={uploadingTxId === row.txId ? "Uploading Receipt..." : "Attach Receipt"}
+          className="inline-flex items-center justify-center p-1.5 rounded-lg text-muted hover:text-foreground hover:bg-surface-hover cursor-pointer transition-colors"
+        >
+          {uploadingTxId === row.txId ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-brand" />
+          ) : (
+            <Paperclip className="w-3.5 h-3.5" />
+          )}
+          <input
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
+            className="hidden"
+            disabled={uploadingTxId === row.txId}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleAttachReceipt(row.txId, f);
+              e.target.value = "";
+            }}
+          />
+        </label>
       )}
       {!row.isReversed && row.tx.docKind !== "OPENING_RECEIVABLE" && row.tx.docKind !== "OPENING_PAYABLE" && (
         <button
           type="button"
           onClick={() => setReverseTxId(row.txId)}
           title="Reverse transaction"
-          className="p-1 rounded-lg text-muted hover:text-rose-500 hover:bg-rose-500/10"
+          aria-label="Reverse transaction"
+          className="inline-flex items-center justify-center p-1.5 rounded-lg text-muted hover:text-rose-500 hover:bg-rose-500/10 transition-colors"
         >
           <RotateCcw className="w-3.5 h-3.5" />
         </button>
@@ -282,7 +285,7 @@ export function CustomerDetailPage() {
     setUploadingTxId(txId);
     try {
       const b64 = await fileToBase64(file);
-      const att = await ipc.storeAttachmentBase64(file.name, b64, keepOriginalReceipt);
+      const att = await ipc.storeAttachmentBase64(file.name, b64, false);
       await ipc.attachReceipt(txId, att.id);
       toast.success("Receipt attached");
       invalidateAll();
