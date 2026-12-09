@@ -612,13 +612,13 @@ export function CustomerDetailPage() {
         )}
       </div>
 
-      {/* Customer Account Ledger Table — Exact 7 columns */}
+      {/* Customer Account Ledger Table — Exact 7 columns (BUSY-inspired grid) */}
       <div className="bg-surface border border-border rounded-2xl overflow-hidden">
         <div tabIndex={0} role="region" aria-label="Customer account ledger" className="table-wrapper">
-          <table className="w-full text-sm text-left">
-            <thead className="bg-surface-hover/80 text-xs text-muted uppercase">
+          <table className="w-full text-sm text-left border-collapse">
+            <thead className="bg-surface-hover/90 text-[11px] text-muted uppercase tracking-wide border-b-2 border-border">
               <tr>
-                <th className="px-4 py-3 font-semibold whitespace-nowrap">
+                <th className="px-3 py-2 font-semibold whitespace-nowrap border-r border-border-subtle/80">
                   <button
                     type="button"
                     onClick={() => toggleSort("date")}
@@ -627,7 +627,7 @@ export function CustomerDetailPage() {
                     Date <ArrowUpDown className="w-3 h-3" />
                   </button>
                 </th>
-                <th className="px-4 py-3 font-semibold whitespace-nowrap">
+                <th className="px-3 py-2 font-semibold whitespace-nowrap border-r border-border-subtle/80">
                   <button
                     type="button"
                     onClick={() => toggleSort("type")}
@@ -636,10 +636,16 @@ export function CustomerDetailPage() {
                     Transaction Type <ArrowUpDown className="w-3 h-3" />
                   </button>
                 </th>
-                <th className="px-4 py-3 font-semibold">Particulars / Product</th>
-                <th className="px-4 py-3 font-semibold text-right whitespace-nowrap">Qty</th>
-                <th className="px-4 py-3 font-semibold text-right whitespace-nowrap">Unit Price</th>
-                <th className="px-4 py-3 font-semibold text-right whitespace-nowrap">
+                <th className="px-3 py-2 font-semibold border-r border-border-subtle/80">
+                  Particulars / Product
+                </th>
+                <th className="px-3 py-2 font-semibold text-right whitespace-nowrap border-r border-border-subtle/80">
+                  Qty
+                </th>
+                <th className="px-3 py-2 font-semibold text-right whitespace-nowrap border-r border-border-subtle/80">
+                  Unit Price
+                </th>
+                <th className="px-3 py-2 font-semibold text-right whitespace-nowrap border-r border-border-subtle/80">
                   <button
                     type="button"
                     onClick={() => toggleSort("amount")}
@@ -648,7 +654,7 @@ export function CustomerDetailPage() {
                     Total <ArrowUpDown className="w-3 h-3" />
                   </button>
                 </th>
-                <th className="px-4 py-3 font-semibold text-right whitespace-nowrap">Receipt</th>
+                <th className="px-3 py-2 font-semibold text-right whitespace-nowrap">Receipt</th>
               </tr>
             </thead>
             {txLoading ? (
@@ -669,27 +675,32 @@ export function CustomerDetailPage() {
                 </tr>
               </tbody>
             ) : (
-              ledgerGroups.map((group) => {
+              ledgerGroups.map((group, groupIdx) => {
+                const isAlt = groupIdx % 2 === 1;
+                const rowTone = isAlt ? "bg-surface-hover/25" : "bg-surface";
+                const isLastGroup = groupIdx === ledgerGroups.length - 1;
+                const bottomTxBorder = isLastGroup ? "" : "border-b-2 border-b-border";
+
                 if (!group.isMultiItem) {
                   const row = group.rows[0];
                   const vis = txTypeVisuals(row.tx);
                   return (
                     <tbody key={group.txId}>
-                      <tr className="border-b border-border-subtle hover:bg-surface-hover/50 align-top">
-                        <td className="px-4 py-2.5 text-muted whitespace-nowrap">
+                      <tr className={`${rowTone} hover:bg-surface-hover/50 align-top ${bottomTxBorder}`}>
+                        <td className="px-3 py-1.5 text-xs text-muted whitespace-nowrap border-r border-border-subtle/80">
                           {formatDateDDMMYYYY(row.txDate)}
                         </td>
-                        <td className="px-4 py-2.5 whitespace-nowrap">
+                        <td className="px-3 py-1.5 whitespace-nowrap border-r border-border-subtle/80">
                           <TxTypeBadge tx={row.tx} labelOverride={row.txTypeLabel} />
                         </td>
-                        <td className="px-4 py-2.5">
-                          <div className="font-medium text-foreground">{row.particulars}</div>
+                        <td className="px-3 py-1.5 border-r border-border-subtle/80">
+                          <div className="text-[13px] font-medium text-foreground">{row.particulars}</div>
                           {row.subDetails.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5 mt-1">
+                            <div className="flex flex-wrap gap-1 mt-0.5">
                               {row.subDetails.map((d, i) => (
                                 <span
                                   key={i}
-                                  className="inline-block text-[11px] px-1.5 py-0.5 rounded-md bg-background/80 border border-border-subtle text-muted"
+                                  className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/80 border border-border-subtle text-muted"
                                 >
                                   {d}
                                 </span>
@@ -697,16 +708,16 @@ export function CustomerDetailPage() {
                             </div>
                           )}
                         </td>
-                        <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                        <td className="px-3 py-1.5 text-xs text-right tabular-nums text-foreground whitespace-nowrap border-r border-border-subtle/80">
                           {row.qtyDisplay}
                         </td>
-                        <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                        <td className="px-3 py-1.5 text-xs text-right tabular-nums text-foreground whitespace-nowrap border-r border-border-subtle/80">
                           {row.unitPriceDisplay}
                         </td>
-                        <td className={`px-4 py-2.5 text-right tabular-nums font-semibold whitespace-nowrap ${vis.amountClass}`}>
+                        <td className={`px-3 py-1.5 text-[13px] text-right tabular-nums font-semibold whitespace-nowrap border-r border-border-subtle/80 ${vis.amountClass}`}>
                           {formatRupees(row.totalPaise)}
                         </td>
-                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                        <td className="px-3 py-1.5 text-right whitespace-nowrap">
                           {renderReceiptActions(row)}
                         </td>
                       </tr>
@@ -729,27 +740,34 @@ export function CustomerDetailPage() {
                 if (taxTotal > 0) {
                   chargeSummary.push(`GST ${formatRupees(taxTotal)}`);
                 }
+                const blockRowSpan = group.rows.length + 1;
 
                 return (
-                  <tbody key={group.txId}>
+                  <tbody key={group.txId} className={rowTone}>
                     {group.rows.map((row, itemIdx) => (
                       <tr
                         key={row.key}
-                        className={`bg-surface-hover/20 hover:bg-surface-hover/35 align-middle transition-colors ${
-                          itemIdx === 0 ? "border-t border-border" : "border-t border-border-subtle/40"
+                        className={`hover:bg-surface-hover/40 align-top transition-colors ${
+                          itemIdx > 0 ? "border-t border-border-subtle/60" : ""
                         }`}
                       >
-                        <td className="px-4 py-1.5 text-xs text-muted whitespace-nowrap border-l-2 border-l-border">
-                          {row.isFirstRowOfTx ? formatDateDDMMYYYY(row.txDate) : ""}
-                        </td>
-                        <td className="px-4 py-1.5 whitespace-nowrap">
-                          {row.isFirstRowOfTx ? (
+                        {itemIdx === 0 && (
+                          <td
+                            rowSpan={blockRowSpan}
+                            className={`px-3 py-1.5 text-xs text-muted whitespace-nowrap align-top border-r border-border-subtle/80 border-l-2 border-l-brand/50 ${bottomTxBorder}`}
+                          >
+                            {formatDateDDMMYYYY(row.txDate)}
+                          </td>
+                        )}
+                        {itemIdx === 0 && (
+                          <td
+                            rowSpan={blockRowSpan}
+                            className={`px-3 py-1.5 whitespace-nowrap align-top border-r border-border-subtle/80 ${bottomTxBorder}`}
+                          >
                             <TxTypeBadge tx={row.tx} labelOverride={row.txTypeLabel} />
-                          ) : (
-                            ""
-                          )}
-                        </td>
-                        <td className="px-4 py-1.5">
+                          </td>
+                        )}
+                        <td className="px-3 py-1 border-r border-border-subtle/80">
                           <div className="text-xs font-medium text-foreground">{row.particulars}</div>
                           {row.subDetails.length > 0 && (
                             <div className="flex flex-wrap gap-1 mt-0.5">
@@ -764,54 +782,59 @@ export function CustomerDetailPage() {
                             </div>
                           )}
                         </td>
-                        <td className="px-4 py-1.5 text-xs text-right tabular-nums text-muted whitespace-nowrap">
+                        <td className="px-3 py-1 text-xs text-right tabular-nums text-muted whitespace-nowrap border-r border-border-subtle/80">
                           {row.qtyDisplay}
                         </td>
-                        <td className="px-4 py-1.5 text-xs text-right tabular-nums text-muted whitespace-nowrap">
+                        <td className="px-3 py-1 text-xs text-right tabular-nums text-muted whitespace-nowrap border-r border-border-subtle/80">
                           {row.unitPriceDisplay}
                         </td>
-                        <td className="px-4 py-1.5 text-xs text-right tabular-nums font-medium text-foreground whitespace-nowrap">
+                        <td className="px-3 py-1 text-xs text-right tabular-nums font-medium text-foreground whitespace-nowrap border-r border-border-subtle/80">
                           {formatRupees(row.totalPaise)}
                         </td>
-                        <td className="px-4 py-1.5 text-right whitespace-nowrap border-r border-r-border">
-                          {row.isFirstRowOfTx && renderReceiptActions(row)}
-                        </td>
+                        {itemIdx === 0 && (
+                          <td
+                            rowSpan={blockRowSpan}
+                            className={`px-3 py-1.5 text-right whitespace-nowrap align-top ${bottomTxBorder}`}
+                          >
+                            {renderReceiptActions(row)}
+                          </td>
+                        )}
                       </tr>
                     ))}
-                    <tr className="bg-surface-hover/35 border-t border-border-subtle border-b border-border">
-                      <td colSpan={2} className="px-4 py-1.5 border-l-2 border-l-border" />
-                      <td colSpan={3} className="px-4 py-1.5">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
-                          <span>{chargeSummary.join(" · ")}</span>
+                    <tr className={`bg-surface-hover/50 border-t border-border-subtle ${bottomTxBorder}`}>
+                      <td colSpan={3} className="px-3 py-1.5 border-r border-border-subtle/80">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted">
+                          <span className="font-medium text-foreground/80">{chargeSummary.join(" · ")}</span>
                           {tx.paidAmountPaise > 0 && tx.category === "SALE" && (
-                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/70 border border-border-subtle text-muted">
+                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/80 border border-border-subtle text-muted">
                               Paid ({(tx.paymentMethod || "cash").toUpperCase()}): {formatRupees(tx.paidAmountPaise)}
                             </span>
                           )}
                           {tx.linkedInvoiceNumber && (
-                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/70 border border-border-subtle text-muted">
+                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/80 border border-border-subtle text-muted">
                               Invoice: {tx.linkedInvoiceNumber}
                             </span>
                           )}
                           {tx.referenceNo?.trim() && (
-                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/70 border border-border-subtle text-muted">
+                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/80 border border-border-subtle text-muted">
                               Ref: {tx.referenceNo.trim()}
                             </span>
                           )}
                           {tx.notes?.trim() && (
-                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/70 border border-border-subtle text-muted">
+                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/80 border border-border-subtle text-muted">
                               {tx.notes.trim()}
                             </span>
                           )}
                         </div>
                       </td>
-                      <td className="px-4 py-1.5 text-right whitespace-nowrap">
-                        <span className="text-xs font-medium text-muted mr-1.5">Total</span>
-                        <span className={`text-sm font-bold tabular-nums ${vis.amountClass}`}>
+                      <td className="px-3 py-1.5 text-right whitespace-nowrap border-r border-border-subtle/80">
+                        <span className="text-[11px] font-semibold uppercase tracking-wide text-muted mr-1.5">
+                          Bill Total
+                        </span>
+                        <span className={`text-[13px] font-bold tabular-nums ${vis.amountClass}`}>
                           {formatRupees(tx.amountPaise)}
                         </span>
                       </td>
-                      <td className="px-4 py-1.5 border-r border-r-border" />
                     </tr>
                   </tbody>
                 );

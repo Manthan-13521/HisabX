@@ -131,10 +131,22 @@ impl PdfLayer {
     }
 
     pub fn draw_line(&mut self, x1_mm: f32, y1_mm: f32, x2_mm: f32, y2_mm: f32) {
+        self.draw_line_styled(x1_mm, y1_mm, x2_mm, y2_mm, 0.74, 0.45);
+    }
+
+    pub(crate) fn draw_line_styled(
+        &mut self,
+        x1_mm: f32,
+        y1_mm: f32,
+        x2_mm: f32,
+        y2_mm: f32,
+        gray: f32,
+        width_pt: f32,
+    ) {
         self.content
             .save_state()
-            .set_stroke_gray(0.74)
-            .set_line_width(0.45)
+            .set_stroke_gray(gray)
+            .set_line_width(width_pt)
             .move_to(x1_mm * MM_TO_PT, y1_mm * MM_TO_PT)
             .line_to(x2_mm * MM_TO_PT, y2_mm * MM_TO_PT)
             .stroke()
@@ -155,11 +167,24 @@ impl PdfLayer {
             .restore_state();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn outline_rect(&mut self, x: f32, y: f32, width: f32, height: f32) {
+        self.outline_rect_styled(x, y, width, height, 0.74, 0.45);
+    }
+
+    pub(crate) fn outline_rect_styled(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        gray: f32,
+        width_pt: f32,
+    ) {
         self.content
             .save_state()
-            .set_stroke_gray(0.74)
-            .set_line_width(0.45)
+            .set_stroke_gray(gray)
+            .set_line_width(width_pt)
             .rect(
                 x * MM_TO_PT,
                 y * MM_TO_PT,
@@ -167,6 +192,40 @@ impl PdfLayer {
                 height * MM_TO_PT,
             )
             .stroke()
+            .restore_state();
+    }
+
+    pub(crate) fn write_center(
+        &mut self,
+        font: PdfFont,
+        size: f32,
+        center_x_mm: f32,
+        y_mm: f32,
+        text: &str,
+    ) {
+        let w = text_width(font, size, text);
+        self.write_text(font, size, center_x_mm - w / 2.0, y_mm, text);
+    }
+
+    pub(crate) fn write_text_gray(
+        &mut self,
+        font: PdfFont,
+        size: f32,
+        x_mm: f32,
+        y_mm: f32,
+        gray: f32,
+        text: &str,
+    ) {
+        let safe = sanitize_pdf_text(text);
+        let bytes: Vec<u8> = safe.chars().map(|ch| ch as u8).collect();
+        self.content
+            .save_state()
+            .set_fill_gray(gray)
+            .begin_text()
+            .set_font(font.resource_name(), size)
+            .next_line(x_mm * MM_TO_PT, y_mm * MM_TO_PT)
+            .show(Str(&bytes))
+            .end_text()
             .restore_state();
     }
 

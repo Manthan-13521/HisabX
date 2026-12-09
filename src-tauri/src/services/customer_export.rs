@@ -12,13 +12,16 @@ use crate::models::{
 use crate::services::business::get_business_profile;
 use crate::services::customers::{compute_customer_financials, get_customer_detail};
 use crate::services::exports::friendly_tx_label_ext;
-use crate::services::pdf::{text_width, wrap_text, PdfFont};
-use crate::services::report_layout::{display_date, period_label, Column, ReportPdf, ReportTable, LEFT};
+use crate::services::pdf::{wrap_text, PdfFont};
+use crate::services::report_layout::{ReportPdf, LEFT};
 use crate::services::{format_inr_plain, ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
+use chrono_tz::Asia::Kolkata;
 use rusqlite::{params, types::Value as SqlValue, Connection};
-use rust_xlsxwriter::{ExcelDateTime, Format, Workbook, Worksheet, XlsxError};
+use rust_xlsxwriter::{
+    Color, ExcelDateTime, Format, FormatAlign, FormatBorder, Workbook, Worksheet, XlsxError,
+};
 
 #[derive(Debug, Clone)]
 struct ExportItemLine {
@@ -559,19 +562,44 @@ fn build_customer_history_report(
     })
 }
 
+fn format_date_dmy(iso: &str) -> String {
+    NaiveDate::parse_from_str(iso.trim(), "%Y-%m-%d")
+        .map(|d| d.format("%d-%m-%Y").to_string())
+        .unwrap_or_else(|_| iso.trim().to_string())
+}
+
+fn format_period_dmy(start: Option<&str>, end: Option<&str>) -> String {
+    let s = start.map(str::trim).filter(|v| !v.is_empty()).map(format_date_dmy);
+    let e = end.map(str::trim).filter(|v| !v.is_empty()).map(format_date_dmy);
+    match (s, e) {
+        (Some(s), Some(e)) => format!("{s} TO {e}"),
+        (Some(s), None) => format!("FROM {s}"),
+        (None, Some(e)) => format!("UP TO {e}"),
+        (None, None) => "ALL TIME".to_string(),
+    }
+}
+
+fn today_ist_dmy() -> String {
+    Utc::now()
+        .with_timezone(&Kolkata)
+        .date_naive()
+        .format("%d-%m-%Y")
+        .to_string()
+}
+
 fn build_entry_details(entry: &CustomerLedgerEntry) -> Vec<String> {
     let mut parts = Vec::new();
     if let Some(ref inv) = entry.invoice_number {
         parts.push(format!("Invoice: {inv}"));
     }
     if entry.freight_paise > 0 {
-        parts.push(format!("Transport: {}", format_inr_plain(entry.freight_paise)));
+        parts.push(format!("Transport {}", format_num_inr(entry.freight_paise)));
     }
     if entry.discount_paise > 0 {
-        parts.push(format!("Discount: -{}", format_inr_plain(entry.discount_paise)));
+        parts.push(format!("Discount -{}", format_num_inr(entry.discount_paise)));
     }
     if entry.tax_paise > 0 {
-        parts.push(format!("GST: {}", format_inr_plain(entry.tax_paise)));
+        parts.push(format!("GST {}", format_num_inr(entry.tax_paise)));
     }
     if entry.paid_amount_paise > 0 && entry.category == "SALE" {
         let pm = entry
@@ -579,15 +607,459 @@ fn build_entry_details(entry: &CustomerLedgerEntry) -> Vec<String> {
             .as_deref()
             .unwrap_or("cash")
             .to_ascii_uppercase();
-        parts.push(format!("Paid ({pm}): {}", format_inr_plain(entry.paid_amount_paise)));
+        parts.push(format!("Paid ({pm}) {}", format_num_inr(entry.paid_amount_paise)));
     }
     if !entry.reference_no.trim().is_empty() {
         parts.push(format!("Ref: {}", entry.reference_no.trim()));
     }
-    if !entry.notes.trim().is_empty() {
+    if !entry.notes.trim().is_empty() && entry.notes.trim() != entry.friendly_label {
         parts.push(format!("Note: {}", entry.notes.trim()));
     }
     parts
+}
+
+fn build_multi_summary_text(entry: &CustomerLedgerEntry) -> String {
+    let items_subtotal: i64 = entry.items.iter().map(|it| it.line_total_paise).sum();
+    let mut parts = vec![format!("Subtotal {}", format_num_inr(items_subtotal))];
+    if entry.freight_paise > 0 {
+        parts.push(format!("Transport {}", format_num_inr(entry.freight_paise)));
+    }
+    if entry.discount_paise > 0 {
+        parts.push(format!("Discount -{}", format_num_inr(entry.discount_paise)));
+    }
+    if entry.tax_paise > 0 {
+        parts.push(format!("GST {}", format_num_inr(entry.tax_paise)));
+    }
+    if entry.paid_amount_paise > 0 && entry.category == "SALE" {
+        let pm = entry
+            .payment_method
+            .as_deref()
+            .unwrap_or("cash")
+            .to_ascii_uppercase();
+        parts.push(format!("Paid ({pm}) {}", format_num_inr(entry.paid_amount_paise)));
+    }
+    if let Some(ref inv) = entry.invoice_number {
+        parts.push(format!("Invoice: {inv}"));
+    }
+    if !entry.reference_no.trim().is_empty() {
+        parts.push(format!("Ref: {}", entry.reference_no.trim()));
+    }
+    if !entry.notes.trim().is_empty() && entry.notes.trim() != entry.friendly_label {
+        parts.push(format!("Note: {}", entry.notes.trim()));
+    }
+    parts.join(" | ")
+}
+
+struct PdfColSpec {
+    label: &'static str,
+    width: f32,
+    right: bool,
+}
+
+struct PdfLedgerGrid {
+    cols: Vec<PdfColSpec>,
+    painted_page: usize,
+    row_index: usize,
+}
+
+impl PdfLedgerGrid {
+    const PAD_X: f32 = 2.0;
+    const PAD_Y: f32 = 2.0;
+    const LINE_H: f32 = 3.85;
+    const HEADER_H: f32 = 7.5;
+    const OUTER_GRAY: f32 = 0.35;
+    const OUTER_W: f32 = 0.65;
+    const INNER_GRAY: f32 = 0.74;
+    const INNER_W: f32 = 0.35;
+    const SHADE_GRAY: f32 = 0.955;
+
+    fn new(show_balance: bool) -> Self {
+        let cols = if show_balance {
+            vec![
+                PdfColSpec { label: "Date", width: 20.0, right: false },
+                PdfColSpec { label: "Type", width: 30.5, right: false },
+                PdfColSpec { label: "Product / details", width: 52.5, right: false },
+                PdfColSpec { label: "Qty", width: 15.5, right: true },
+                PdfColSpec { label: "Rate", width: 19.5, right: true },
+                PdfColSpec { label: "Amount", width: 22.0, right: true },
+                PdfColSpec { label: "Balance", width: 22.0, right: true },
+            ]
+        } else {
+            vec![
+                PdfColSpec { label: "Date", width: 21.0, right: false },
+                PdfColSpec { label: "Type", width: 31.0, right: false },
+                PdfColSpec { label: "Product / details", width: 68.0, right: false },
+                PdfColSpec { label: "Qty", width: 17.0, right: true },
+                PdfColSpec { label: "Rate", width: 21.0, right: true },
+                PdfColSpec { label: "Amount", width: 24.0, right: true },
+            ]
+        };
+        Self {
+            cols,
+            painted_page: 0,
+            row_index: 0,
+        }
+    }
+
+    fn col_left(&self, idx: usize) -> f32 {
+        LEFT + self.cols.iter().take(idx).map(|c| c.width).sum::<f32>()
+    }
+
+    fn ensure_header(&mut self, report: &mut ReportPdf, needed_h: f32) {
+        let header_if_needed = if self.painted_page == report.page_num() {
+            0.0
+        } else {
+            Self::HEADER_H
+        };
+        if report.available_height() < needed_h + header_if_needed {
+            report.next_page();
+        }
+        if self.painted_page != report.page_num() {
+            self.draw_header(report);
+        }
+    }
+
+    fn draw_header(&mut self, report: &mut ReportPdf) {
+        let top = report.y;
+        let bot = top - Self::HEADER_H;
+        report.layer.fill_gray(LEFT, bot, report.right - LEFT, Self::HEADER_H, Self::SHADE_GRAY);
+
+        let text_y = top - 5.1;
+        let mut x = LEFT;
+        for (i, col) in self.cols.iter().enumerate() {
+            if col.right {
+                report.layer.write_right(PdfFont::Bold, 8.5, x + col.width - Self::PAD_X, text_y, col.label);
+            } else {
+                report.layer.write_text(PdfFont::Bold, 8.5, x + Self::PAD_X, text_y, col.label);
+            }
+            if i > 0 {
+                report.layer.draw_line_styled(x, top, x, bot, Self::INNER_GRAY, Self::INNER_W);
+            }
+            x += col.width;
+        }
+        report.layer.draw_line_styled(LEFT, top, report.right, top, Self::OUTER_GRAY, Self::OUTER_W);
+        report.layer.draw_line_styled(LEFT, bot, report.right, bot, Self::OUTER_GRAY, Self::OUTER_W);
+        report.layer.draw_line_styled(LEFT, top, LEFT, bot, Self::OUTER_GRAY, Self::OUTER_W);
+        report.layer.draw_line_styled(report.right, top, report.right, bot, Self::OUTER_GRAY, Self::OUTER_W);
+
+        report.y = bot;
+        self.painted_page = report.page_num();
+    }
+
+    fn draw_single_row(
+        &mut self,
+        report: &mut ReportPdf,
+        date_text: &str,
+        type_lines: &[String],
+        main_title: &str,
+        sub_lines: &[String],
+        qty: &str,
+        rate: &str,
+        amount: &str,
+        balance: Option<&str>,
+        shaded: bool,
+        bold_row: bool,
+    ) {
+        let title_font = if bold_row { PdfFont::Bold } else { PdfFont::Regular };
+        let w_type = self.cols[1].width - 2.0 * Self::PAD_X;
+        let w_prod = self.cols[2].width - 2.0 * Self::PAD_X;
+
+        let wrapped_type: Vec<String> = type_lines
+            .iter()
+            .flat_map(|t| wrap_text(title_font, 8.5, w_type, t))
+            .collect();
+        let wrapped_main = wrap_text(title_font, 8.8, w_prod, main_title);
+        let wrapped_sub: Vec<String> = sub_lines
+            .iter()
+            .flat_map(|s| wrap_text(PdfFont::Regular, 7.8, w_prod, s))
+            .collect();
+
+        let prod_count = wrapped_main.len() + wrapped_sub.len();
+        let max_lines = prod_count.max(wrapped_type.len()).max(1);
+        let height = (max_lines as f32 * Self::LINE_H + 2.0 * Self::PAD_Y).max(8.5);
+
+        self.ensure_header(report, height);
+        let top = report.y;
+        let bot = top - height;
+
+        if shaded {
+            report.layer.fill_gray(LEFT, bot, report.right - LEFT, height, Self::SHADE_GRAY);
+        } else if self.row_index % 2 == 1 {
+            report.layer.fill_gray(LEFT, bot, report.right - LEFT, height, 0.985);
+        }
+
+        let first_y = top - Self::PAD_Y - 3.0;
+        let font_cell = if bold_row { PdfFont::Bold } else { PdfFont::Regular };
+
+        report.layer.write_text(font_cell, 8.5, self.col_left(0) + Self::PAD_X, first_y, date_text);
+        for (idx, line) in wrapped_type.iter().enumerate() {
+            report.layer.write_text(
+                font_cell,
+                8.5,
+                self.col_left(1) + Self::PAD_X,
+                first_y - idx as f32 * Self::LINE_H,
+                line,
+            );
+        }
+        for (idx, line) in wrapped_main.iter().enumerate() {
+            report.layer.write_text(
+                title_font,
+                8.8,
+                self.col_left(2) + Self::PAD_X,
+                first_y - idx as f32 * Self::LINE_H,
+                line,
+            );
+        }
+        for (idx, line) in wrapped_sub.iter().enumerate() {
+            let y = first_y - (wrapped_main.len() + idx) as f32 * Self::LINE_H;
+            report.layer.write_text_gray(
+                PdfFont::Regular,
+                7.8,
+                self.col_left(2) + Self::PAD_X,
+                y,
+                0.38,
+                line,
+            );
+        }
+
+        report.layer.write_right(font_cell, 8.5, self.col_left(4) - Self::PAD_X, first_y, qty);
+        report.layer.write_right(font_cell, 8.5, self.col_left(5) - Self::PAD_X, first_y, rate);
+        report.layer.write_right(font_cell, 8.5, self.col_left(6) - Self::PAD_X, first_y, amount);
+        if let Some(bal) = balance {
+            if self.cols.len() == 7 {
+                report.layer.write_right(PdfFont::Bold, 8.5, report.right - Self::PAD_X, first_y, bal);
+            }
+        }
+
+        let mut x = LEFT;
+        for (i, col) in self.cols.iter().enumerate() {
+            if i > 0 {
+                report.layer.draw_line_styled(x, top, x, bot, Self::INNER_GRAY, Self::INNER_W);
+            }
+            x += col.width;
+        }
+        report.layer.draw_line_styled(LEFT, top, LEFT, bot, Self::OUTER_GRAY, Self::OUTER_W);
+        report.layer.draw_line_styled(report.right, top, report.right, bot, Self::OUTER_GRAY, Self::OUTER_W);
+        report.layer.draw_line_styled(LEFT, bot, report.right, bot, Self::OUTER_GRAY, Self::OUTER_W);
+
+        report.y = bot;
+        self.row_index += 1;
+    }
+
+    fn draw_multi_block(&mut self, report: &mut ReportPdf, entry: &CustomerLedgerEntry) {
+        let show_balance = self.cols.len() == 7;
+        let w_type = self.cols[1].width - 2.0 * Self::PAD_X;
+        let w_prod = self.cols[2].width - 2.0 * Self::PAD_X;
+        let w_summary = self.cols[2].width + self.cols[3].width + self.cols[4].width - 2.0 * Self::PAD_X;
+
+        struct PreparedItem {
+            lines: Vec<String>,
+            disc_line: Option<String>,
+            qty: String,
+            rate: String,
+            amount: String,
+            height: f32,
+        }
+
+        let mut items_prep = Vec::with_capacity(entry.items.len());
+        for it in &entry.items {
+            let mut lines = wrap_text(PdfFont::Regular, 8.3, w_prod, &it.name);
+            let disc_line = if it.discount_paise > 0 {
+                Some(format!("Disc: -{}", format_num_inr(it.discount_paise)))
+            } else {
+                None
+            };
+            if let Some(ref dl) = disc_line {
+                lines.extend(wrap_text(PdfFont::Regular, 7.6, w_prod, dl));
+            }
+            let cnt = lines.len().max(1);
+            let h = (cnt as f32 * 3.7 + 3.2).max(8.2);
+            items_prep.push(PreparedItem {
+                lines,
+                disc_line,
+                qty: format_qty(it.qty_milli, &it.unit),
+                rate: format_num_inr(it.price_paise),
+                amount: format_num_inr(it.line_total_paise),
+                height: h,
+            });
+        }
+
+        let summary_text = build_multi_summary_text(entry);
+        let summary_lines = wrap_text(PdfFont::Regular, 8.3, w_summary, &summary_text);
+        let summary_h = (summary_lines.len().max(1) as f32 * 3.85 + 3.6).max(8.0);
+
+        let total_items_h: f32 = items_prep.iter().map(|p| p.height).sum();
+        let total_block_h = total_items_h + summary_h;
+
+        let header_if_needed = if self.painted_page == report.page_num() {
+            0.0
+        } else {
+            Self::HEADER_H
+        };
+
+        // Keep multi-product block together on one page whenever it fits within a page
+        if total_block_h <= report.body_capacity() - Self::HEADER_H {
+            if report.available_height() < total_block_h + header_if_needed {
+                report.next_page();
+            }
+            if self.painted_page != report.page_num() {
+                self.draw_header(report);
+            }
+        } else {
+            self.ensure_header(report, items_prep[0].height);
+        }
+
+        let date_str = format_date_dmy(&entry.tx_date);
+        let mut type_raw = vec![entry.friendly_label.clone()];
+        if let Some(ref pm) = entry.payment_method {
+            type_raw.push(format!("Method: {}", pm.to_ascii_uppercase()));
+        }
+        let type_wrapped: Vec<String> = type_raw
+            .iter()
+            .flat_map(|t| wrap_text(PdfFont::Regular, 8.5, w_type, t))
+            .collect();
+
+        let col0_x = self.col_left(0);
+        let col1_x = self.col_left(1);
+        let col2_x = self.col_left(2);
+        let col3_x = self.col_left(3);
+        let col4_x = self.col_left(4);
+        let col5_x = self.col_left(5);
+        let col6_x = self.col_left(6);
+        let col1_w = self.cols[1].width;
+        let amt_right_x = col6_x;
+
+        let mut chunk_top = report.y;
+        let draw_chunk_frame = |report: &mut ReportPdf, c_top: f32, c_bot: f32, draw_date_type: bool, close_bottom: bool, summary_top_opt: Option<f32>| {
+            if draw_date_type {
+                let h = c_top - c_bot;
+                let mid_y = c_bot + h / 2.0 - 1.0;
+                let date_y = if h < 20.0 { c_top - 5.0 } else { mid_y };
+                report.layer.write_text(PdfFont::Regular, 8.5, col0_x + Self::PAD_X, date_y, &date_str);
+                let type_block_h = type_wrapped.len() as f32 * Self::LINE_H;
+                let type_start_y = if h < 20.0 {
+                    c_top - 5.0
+                } else {
+                    c_bot + (h + type_block_h) / 2.0 - 3.0
+                };
+                for (ti, tl) in type_wrapped.iter().enumerate() {
+                    report.layer.write_text(
+                        PdfFont::Regular,
+                        8.5,
+                        col1_x + Self::PAD_X,
+                        type_start_y - ti as f32 * Self::LINE_H,
+                        tl,
+                    );
+                }
+            }
+
+            // Full-height dividers for Date|Type, Type|Product, Amount|Balance
+            report.layer.draw_line_styled(col2_x - col1_w, c_top, col2_x - col1_w, c_bot, Self::INNER_GRAY, Self::INNER_W);
+            report.layer.draw_line_styled(col2_x, c_top, col2_x, c_bot, Self::INNER_GRAY, Self::INNER_W);
+            if show_balance {
+                report.layer.draw_line_styled(col6_x, c_top, col6_x, c_bot, Self::INNER_GRAY, Self::INNER_W);
+            }
+            // Item-area vertical dividers (Qty | Rate | Amount) stop cleanly above the summary row
+            let item_bot = summary_top_opt.unwrap_or(c_bot);
+            if c_top > item_bot {
+                report.layer.draw_line_styled(col3_x, c_top, col3_x, item_bot, Self::INNER_GRAY, Self::INNER_W);
+                report.layer.draw_line_styled(col4_x, c_top, col4_x, item_bot, Self::INNER_GRAY, Self::INNER_W);
+                report.layer.draw_line_styled(col5_x, c_top, col5_x, item_bot, Self::INNER_GRAY, Self::INNER_W);
+            } else if summary_top_opt.is_some() {
+                // Summary row also separates Amount from Qty/Rate
+                report.layer.draw_line_styled(col5_x, c_top, col5_x, c_bot, Self::INNER_GRAY, Self::INNER_W);
+            }
+            if summary_top_opt.is_some() && c_top > item_bot {
+                // On the summary row band itself, draw divider between Summary text and Amount
+                report.layer.draw_line_styled(col5_x, item_bot, col5_x, c_bot, Self::INNER_GRAY, Self::INNER_W);
+            }
+
+            report.layer.draw_line_styled(LEFT, c_top, LEFT, c_bot, Self::OUTER_GRAY, Self::OUTER_W);
+            report.layer.draw_line_styled(report.right, c_top, report.right, c_bot, Self::OUTER_GRAY, Self::OUTER_W);
+            if close_bottom {
+                report.layer.draw_line_styled(LEFT, c_bot, report.right, c_bot, Self::OUTER_GRAY, Self::OUTER_W);
+            }
+        };
+
+        let mut drew_dt_on_any_chunk = false;
+        let is_alt = self.row_index % 2 == 1;
+        for (idx, item) in items_prep.iter().enumerate() {
+            if report.available_height() < item.height {
+                draw_chunk_frame(report, chunk_top, report.y, !drew_dt_on_any_chunk, true, None);
+                drew_dt_on_any_chunk = true;
+                report.next_page();
+                self.draw_header(report);
+                chunk_top = report.y;
+            }
+            let it_top = report.y;
+            let it_bot = it_top - item.height;
+            if is_alt {
+                report.layer.fill_gray(LEFT, it_bot, report.right - LEFT, item.height, 0.985);
+            }
+            let text_y = it_top - 4.8;
+            let has_disc_at_end = item.disc_line.is_some();
+            for (li, line) in item.lines.iter().enumerate() {
+                let y = text_y - li as f32 * 3.7;
+                if has_disc_at_end && li == item.lines.len() - 1 {
+                    report.layer.write_text_gray(PdfFont::Regular, 7.6, col2_x + Self::PAD_X, y, 0.40, line);
+                } else {
+                    report.layer.write_text(PdfFont::Regular, 8.3, col2_x + Self::PAD_X, y, line);
+                }
+            }
+            report.layer.write_right(PdfFont::Regular, 8.3, col4_x - Self::PAD_X, text_y, &item.qty);
+            report.layer.write_right(PdfFont::Regular, 8.3, col5_x - Self::PAD_X, text_y, &item.rate);
+            report.layer.write_right(PdfFont::Regular, 8.3, amt_right_x - Self::PAD_X, text_y, &item.amount);
+
+            if idx + 1 < items_prep.len() {
+                report.layer.draw_line_styled(col2_x, it_bot, amt_right_x, it_bot, 0.82, 0.30);
+            }
+            report.y = it_bot;
+        }
+
+        if report.available_height() < summary_h {
+            draw_chunk_frame(report, chunk_top, report.y, !drew_dt_on_any_chunk, true, None);
+            drew_dt_on_any_chunk = true;
+            report.next_page();
+            self.draw_header(report);
+            chunk_top = report.y;
+        }
+
+        let sum_top = report.y;
+        let sum_bot = sum_top - summary_h;
+        report.layer.fill_gray(col2_x, sum_bot, report.right - col2_x, summary_h, Self::SHADE_GRAY);
+        report.layer.draw_line_styled(col2_x, sum_top, report.right, sum_top, 0.72, 0.35);
+
+        let sum_y = sum_top - 4.9;
+        for (li, line) in summary_lines.iter().enumerate() {
+            report.layer.write_text(
+                PdfFont::Regular,
+                8.3,
+                col2_x + Self::PAD_X,
+                sum_y - li as f32 * Self::LINE_H,
+                line,
+            );
+        }
+        report.layer.write_right(
+            PdfFont::Bold,
+            8.8,
+            amt_right_x - Self::PAD_X,
+            sum_y,
+            &format_num_inr(entry.amount_paise),
+        );
+        if show_balance {
+            report.layer.write_right(
+                PdfFont::Bold,
+                8.8,
+                report.right - Self::PAD_X,
+                sum_y,
+                &format_num_inr(entry.running_balance_paise),
+            );
+        }
+        report.y = sum_bot;
+
+        draw_chunk_frame(report, chunk_top, sum_bot, !drew_dt_on_any_chunk, true, Some(sum_top));
+        self.row_index += 1;
+    }
 }
 
 pub fn export_customer_history_pdf(
@@ -595,411 +1067,248 @@ pub fn export_customer_history_pdf(
     filter: &CustomerHistoryExportFilter,
 ) -> AppResult<ExportResult> {
     let data = build_customer_history_report(conn, filter)?;
-    let period = period_label(data.start_date.as_deref(), data.end_date.as_deref());
-    let mut report = ReportPdf::new(&data.business.name, "Customer Statement", &period, false);
-    report.y -= 4.0;
-    report.paragraph(PdfFont::Bold, 24.0, &data.business.name);
-    report.paragraph(PdfFont::Regular, 11.0, &period);
-    if data.has_non_date_filters {
-        report.paragraph(PdfFont::Bold, 10.5, &format!("Active Filters: {}", data.filter_summary));
-    }
-    report.rule();
-    if !data.business.gst_number.trim().is_empty() {
-        report.paragraph(PdfFont::Regular, 10.0, &format!("Business GSTIN: {}", data.business.gst_number));
-    }
-    report.paragraph(PdfFont::Regular, 10.0, &format!("Generated {}", data.generated_at));
-    report.y -= 3.0;
+    let period_dmy = format_period_dmy(data.start_date.as_deref(), data.end_date.as_deref());
+    let stmt_date = today_ist_dmy();
+    let mut report = ReportPdf::new(&data.business.name, "Customer Statement", &period_dmy, false);
 
-    // Boxed Customer Profile & Outstanding Due Panel (matching AquaSync layout)
-    let padding = 4.0;
-    let gap = 5.0;
-    let profile_width = 104.0;
-    let due_left = LEFT + profile_width + gap;
-    let due_width = report.right - due_left;
-    let inner_due_width = due_width - 2.0 * padding;
-
-    let mut profile = vec![
-        (PdfFont::Bold, 16.0, data.customer.name.clone()),
-        (PdfFont::Regular, 11.0, data.customer.business_name.clone()),
-        (PdfFont::Regular, 11.0, data.customer.address.clone()),
-    ];
-    for (label, value) in [("Phone", &data.customer.phone), ("GSTIN", &data.customer.gst_number)] {
-        if !value.trim().is_empty() {
-            profile.push((PdfFont::Regular, 11.0, format!("{label}: {value}")));
-        }
-    }
-    let profile_lines: Vec<_> = profile
-        .into_iter()
-        .filter(|(_, _, t)| !t.trim().is_empty())
-        .flat_map(|(font, size, text)| {
-            wrap_text(font, size, profile_width - 2.0 * padding, &text)
-                .into_iter()
-                .map(move |line| (font, size, line))
-        })
-        .collect();
-
-    let bal = if data.has_non_date_filters {
-        data.all_time_financials.current_balance_paise
-    } else {
-        data.closing_balance_paise
-    };
-    let due_label = if data.has_non_date_filters {
-        if bal < 0 {
-            "Overall Credit Balance"
-        } else if bal > 0 {
-            "Overall Balance Due"
-        } else {
-            "Overall Settled Balance"
-        }
-    } else if bal < 0 {
-        "Customer Credit (Payable)"
-    } else if bal > 0 {
-        "Outstanding Due (Receivable)"
-    } else {
-        "Account Settled"
-    };
-    let secondary_due_line = if data.has_non_date_filters {
-        format!(
-            "Filtered Sent: {} | Recv: {}",
-            format_inr_plain(data.filtered_product_sent_paise),
-            format_inr_plain(data.filtered_product_received_paise)
-        )
-    } else {
-        format!("Opening Balance: {}", format_balance_badge(data.opening_balance_paise))
-    };
-
-    let opening_lines = wrap_text(PdfFont::Regular, 10.5, inner_due_width, &secondary_due_line);
-    let profile_height =
-        10.0 + profile_lines.iter().map(|(_, size, _)| size / 2.85 + 1.1).sum::<f32>();
-    let due_height = 32.0 + opening_lines.len() as f32 * 4.8;
-    let panel_height = profile_height.max(due_height);
-    report.reserve(panel_height);
-    let panel_top = report.y;
-    let panel_bottom = panel_top - panel_height;
-    report.layer.outline_rect(LEFT, panel_bottom, profile_width, panel_height);
-    report.layer.fill_gray(due_left, panel_bottom, due_width, panel_height, 0.96);
-    report.layer.outline_rect(due_left, panel_bottom, due_width, panel_height);
-
-    let mut customer_y = panel_top - 9.5;
-    for (font, size, line) in profile_lines {
-        report.layer.write_text(font, size, LEFT + padding, customer_y, &line);
-        customer_y -= size / 2.85 + 1.1;
-    }
-    let due_x = due_left + padding;
-    report.layer.write_text(PdfFont::Bold, 11.0, due_x, panel_top - 8.0, due_label);
-    let balance = format_inr_plain(bal.abs());
-    let balance_size = 26.0;
-    let balance_width = text_width(PdfFont::Bold, balance_size, &balance);
-    let balance_size = balance_size * (inner_due_width / balance_width).min(1.0);
-    report.layer.write_text(PdfFont::Bold, balance_size, due_x, panel_top - 20.0, &balance);
-    report
-        .layer
-        .draw_line(due_x, panel_top - 24.5, report.right - padding, panel_top - 24.5);
-    for (index, line) in opening_lines.iter().enumerate() {
-        report.layer.write_text(
-            PdfFont::Regular,
-            10.5,
-            due_x,
-            panel_top - 31.0 - index as f32 * 4.8,
-            line,
-        );
-    }
-    report.y = panel_bottom - gap;
-
-    // Outlined Account Summary Metrics Card
-    let metrics = vec![
-        ("Product Sent", format_inr_plain(data.filtered_product_sent_paise)),
-        ("Payment Received", format_inr_plain(data.filtered_payment_received_paise)),
-        ("Product Received", format_inr_plain(data.filtered_product_received_paise)),
-        ("Payment Given", format_inr_plain(data.filtered_payment_given_paise)),
-        ("Adjustments Net", format_inr_plain(data.filtered_adjustments_net_paise)),
-        ("Closing Balance", format_balance_badge(data.closing_balance_paise)),
-    ];
-    let summary_width = report.right - LEFT;
-    let metric_width = (summary_width - 2.0 * padding - gap) / 2.0;
-    let summary_rows: Vec<_> = metrics
-        .chunks(2)
-        .map(|pair| {
-            pair.iter()
-                .map(|(label, formatted)| {
-                    let font = if matches!(*label, "Product Sent" | "Closing Balance") {
-                        PdfFont::Bold
-                    } else {
-                        PdfFont::Regular
-                    };
-                    let value = format!("{label}: {formatted}");
-                    (font, wrap_text(font, 11.0, metric_width, &value))
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let row_height = |row: &[(PdfFont, Vec<String>)]| {
-        row.iter().map(|(_, lines)| lines.len()).max().unwrap_or(1) as f32 * 4.8 + 1.0
-    };
-    let summary_height = summary_rows.iter().map(|row| row_height(row)).sum::<f32>() + 10.0;
-    report.reserve(summary_height);
-    let summary_bottom = report.y - summary_height;
-    report.layer.outline_rect(LEFT, summary_bottom, summary_width, summary_height);
-    let mut metric_y = report.y - 7.5;
-    for row in &summary_rows {
-        for (index, (font, lines)) in row.iter().enumerate() {
-            let x = LEFT + padding + index as f32 * (metric_width + gap);
-            for (line_index, line) in lines.iter().enumerate() {
-                report.layer.write_text(*font, 11.0, x, metric_y - line_index as f32 * 4.8, line);
-            }
-        }
-        metric_y -= row_height(row);
-    }
-    report.y = summary_bottom - gap;
-    if data.excluded_reversed_count > 0 {
-        report.paragraph(
-            PdfFont::Regular,
-            10.0,
-            &format!("Reversed entries excluded: {}", data.excluded_reversed_count),
-        );
-    }
-    report.paragraph(
+    // 1. Clean centered business title + period subtitle matching sample PDF
+    report.y -= 2.0;
+    let center_x = (LEFT + report.right) / 2.0;
+    report.layer.write_center(PdfFont::Bold, 16.5, center_x, report.y, &data.business.name);
+    report.y -= 7.5;
+    report.layer.write_text_gray(
         PdfFont::Regular,
-        10.0,
-        if data.has_non_date_filters {
-            "Filtered view: totals below reflect matching filtered entries only."
-        } else {
-            "Transaction amounts appear once per bill. Multi-item sub-rows show each product's quantity, unit price, and line total."
-        },
+        8.5,
+        LEFT,
+        report.y,
+        0.42,
+        &format!("CUSTOMER STATEMENT / {period_dmy}"),
     );
-    report.y -= 3.0;
-
-    let heading = format!("Posted transactions ({} posted entries)", data.ledger_entries.len());
-    if !data.has_non_date_filters {
-        let columns = [
-            Column::text("Date", 20.0),
-            Column::text("Transaction Type", 34.0),
-            Column::text("Particulars / Product", 46.0),
-            Column::number("Qty", 14.0),
-            Column::number("Unit Price", 22.0),
-            Column::number("Total", 23.0),
-            Column::number("Balance (Rs.)", 23.0).emphasized(),
-        ];
-        let mut ledger = ReportTable::new(&heading, &columns);
-        ledger.row(
-            &mut report,
-            &[
-                data.start_date.as_deref().map(display_date).unwrap_or_default(),
-                "Opening".to_owned(),
-                format!(
-                    "Opening balance brought forward ({})",
-                    balance_status_text(data.opening_balance_paise)
-                ),
-                "-".to_owned(),
-                "-".to_owned(),
-                "-".to_owned(),
-                format_num_inr(data.opening_balance_paise),
-            ],
-            true,
+    if !data.business.gst_number.trim().is_empty() {
+        report.layer.write_right_rgb(
+            PdfFont::Regular,
+            8.0,
+            report.right,
+            report.y,
+            [0.42, 0.42, 0.42],
+            &format!("GSTIN: {}", data.business.gst_number.trim()),
         );
+    }
+    report.y -= 2.5;
+    report.layer.draw_line_styled(LEFT, report.y, report.right, report.y, 0.80, 0.35);
+    report.y -= 6.5;
+
+    // 2. Customer identity + contact + statement date
+    for line in wrap_text(PdfFont::Bold, 13.5, report.right - LEFT, &data.customer.name) {
+        report.layer.write_text(PdfFont::Bold, 13.5, LEFT, report.y, &line);
+        report.y -= 5.2;
+    }
+    let mut meta_parts = Vec::new();
+    if !data.customer.business_name.trim().is_empty() {
+        meta_parts.push(data.customer.business_name.trim().to_string());
+    }
+    if !data.customer.phone.trim().is_empty() {
+        meta_parts.push(format!("Phone: {}", data.customer.phone.trim()));
+    }
+    if !data.customer.gst_number.trim().is_empty() {
+        meta_parts.push(format!("GSTIN: {}", data.customer.gst_number.trim()));
+    }
+    let meta_left = if meta_parts.is_empty() {
+        format!("Statement date: {stmt_date}")
+    } else {
+        format!("{} | Statement date: {stmt_date}", meta_parts.join(" | "))
+    };
+    for line in wrap_text(PdfFont::Regular, 9.0, report.right - LEFT, &meta_left) {
+        report.layer.write_text_gray(PdfFont::Regular, 9.0, LEFT, report.y, 0.25, &line);
+        report.y -= 4.2;
+    }
+    if !data.customer.address.trim().is_empty() {
+        for line in wrap_text(PdfFont::Regular, 8.5, report.right - LEFT, data.customer.address.trim()) {
+            report.layer.write_text_gray(PdfFont::Regular, 8.5, LEFT, report.y, 0.40, &line);
+            report.y -= 3.8;
+        }
+    }
+    if data.has_non_date_filters {
+        for line in wrap_text(PdfFont::Regular, 8.5, report.right - LEFT, &format!("Filters: {}", data.filter_summary)) {
+            report.layer.write_text_gray(PdfFont::Regular, 8.5, LEFT, report.y, 0.35, &line);
+            report.y -= 3.8;
+        }
+    }
+    report.y -= 2.5;
+
+    // 3. Outlined 4-column Summary Grid matching sample PDF
+    let box_w = report.right - LEFT;
+    let col_w = box_w / 4.0;
+    let lbl_h = 6.5;
+    let val_h = 8.0;
+    let sum_h = lbl_h + val_h;
+    report.reserve(sum_h + 6.0);
+    let box_top = report.y;
+    let box_mid = box_top - lbl_h;
+    let box_bot = box_top - sum_h;
+
+    report.layer.fill_gray(LEFT, box_mid, box_w, lbl_h, 0.955);
+    report.layer.outline_rect_styled(LEFT, box_bot, box_w, sum_h, 0.62, 0.55);
+    report.layer.draw_line_styled(LEFT, box_mid, report.right, box_mid, 0.74, 0.35);
+
+    let summary_cells = [
+        ("Product sent", format_inr_plain(data.filtered_product_sent_paise)),
+        ("Product received", format_inr_plain(data.filtered_product_received_paise)),
+        ("Payment received", format_inr_plain(data.filtered_payment_received_paise)),
+        ("Payment given", format_inr_plain(data.filtered_payment_given_paise)),
+    ];
+    for (ci, (lbl, val)) in summary_cells.iter().enumerate() {
+        let cx = LEFT + ci as f32 * col_w;
+        if ci > 0 {
+            report.layer.draw_line_styled(cx, box_top, cx, box_bot, 0.74, 0.35);
+        }
+        report.layer.write_text_gray(PdfFont::Bold, 8.5, cx + 2.5, box_top - 4.4, 0.25, lbl);
+        report.layer.write_text(PdfFont::Bold, 10.0, cx + 2.5, box_mid - 5.4, val);
+    }
+    report.y = box_bot - 6.5;
+
+    // 4. Transactions Table
+    report.reserve(18.0);
+    let heading = format!("Transactions ({})", data.ledger_entries.len());
+    report.layer.write_text(PdfFont::Bold, 12.5, LEFT, report.y, &heading);
+    if data.excluded_reversed_count > 0 {
+        report.layer.write_right_rgb(
+            PdfFont::Regular,
+            8.0,
+            report.right,
+            report.y,
+            [0.45, 0.45, 0.45],
+            &format!("{} reversed entries excluded", data.excluded_reversed_count),
+        );
+    }
+    report.y -= 4.0;
+
+    if data.ledger_entries.is_empty() && data.has_non_date_filters {
+        report.paragraph(PdfFont::Regular, 10.0, "No transactions matched the active filters.");
+    } else {
+        let show_balance = !data.has_non_date_filters;
+        let mut grid = PdfLedgerGrid::new(show_balance);
+        if show_balance && (data.opening_balance_paise != 0 || data.start_date.is_some()) {
+            let op_date = data.start_date.as_deref().map(format_date_dmy).unwrap_or_default();
+            let op_desc = format!(
+                "Opening balance brought forward ({})",
+                balance_status_text(data.opening_balance_paise)
+            );
+            let op_bal = format_num_inr(data.opening_balance_paise);
+            grid.draw_single_row(
+                &mut report,
+                &op_date,
+                &["Opening".to_string()],
+                &op_desc,
+                &[],
+                "-",
+                "-",
+                "-",
+                Some(&op_bal),
+                true,
+                true,
+            );
+        }
+
         for entry in &data.ledger_entries {
-            let mut type_cell = entry.friendly_label.clone();
+            let mut type_lines = vec![entry.friendly_label.clone()];
             if let Some(ref pm) = entry.payment_method {
-                type_cell.push_str(&format!("\nMethod: {}", pm.to_ascii_uppercase()));
+                if !entry.items.is_empty() {
+                    type_lines.push(format!("Method: {}", pm.to_ascii_uppercase()));
+                }
             }
             let details = build_entry_details(entry);
-            let total_cell = format_num_inr(entry.amount_paise);
-            let bal_cell = format_num_inr(entry.running_balance_paise);
+            let amt_str = format_num_inr(entry.amount_paise);
+            let bal_str = format_num_inr(entry.running_balance_paise);
+            let bal_opt = if show_balance { Some(bal_str.as_str()) } else { None };
 
             if entry.items.is_empty() {
-                let mut prod_lines = Vec::new();
+                let mut main_title = entry.friendly_label.clone();
+                let mut sub = Vec::new();
                 if let Some(ref pm) = entry.payment_method {
-                    prod_lines.push(pm.to_ascii_uppercase());
+                    main_title = pm.to_ascii_uppercase();
+                    sub.extend(details);
+                } else if !details.is_empty() {
+                    sub.extend(details);
                 }
-                prod_lines.extend(details);
-                if prod_lines.is_empty() {
-                    prod_lines.push(entry.friendly_label.clone());
-                }
-                ledger.row(
+                grid.draw_single_row(
                     &mut report,
-                    &[
-                        display_date(&entry.tx_date),
-                        type_cell,
-                        prod_lines.join("\n"),
-                        "-".to_owned(),
-                        "-".to_owned(),
-                        total_cell,
-                        bal_cell,
-                    ],
+                    &format_date_dmy(&entry.tx_date),
+                    &type_lines,
+                    &main_title,
+                    &sub,
+                    "-",
+                    "-",
+                    &amt_str,
+                    bal_opt,
+                    false,
                     false,
                 );
             } else if entry.items.len() == 1 {
                 let it = &entry.items[0];
-                let mut prod_lines = vec![it.name.clone()];
+                let mut sub = Vec::new();
                 if it.discount_paise > 0 {
-                    prod_lines.push(format!("Item Disc: -{}", format_inr_plain(it.discount_paise)));
+                    sub.push(format!("Item Disc: -{}", format_num_inr(it.discount_paise)));
                 }
-                prod_lines.extend(details);
-                ledger.row(
+                sub.extend(details);
+                grid.draw_single_row(
                     &mut report,
-                    &[
-                        display_date(&entry.tx_date),
-                        type_cell,
-                        prod_lines.join("\n"),
-                        format_qty(it.qty_milli, &it.unit),
-                        format_num_inr(it.price_paise),
-                        total_cell,
-                        bal_cell,
-                    ],
+                    &format_date_dmy(&entry.tx_date),
+                    &type_lines,
+                    &it.name,
+                    &sub,
+                    &format_qty(it.qty_milli, &it.unit),
+                    &format_num_inr(it.price_paise),
+                    &amt_str,
+                    bal_opt,
+                    false,
                     false,
                 );
             } else {
-                let mut hdr_lines = vec![format!("{} products", entry.items.len())];
-                hdr_lines.extend(details);
-                ledger.row(
-                    &mut report,
-                    &[
-                        display_date(&entry.tx_date),
-                        type_cell,
-                        hdr_lines.join("\n"),
-                        String::new(),
-                        String::new(),
-                        total_cell,
-                        bal_cell,
-                    ],
-                    false,
-                );
-                for it in &entry.items {
-                    let mut name = format!("* {}", it.name);
-                    if it.discount_paise > 0 {
-                        name.push_str(&format!("\nDisc: -{}", format_inr_plain(it.discount_paise)));
-                    }
-                    ledger.row(
-                        &mut report,
-                        &[
-                            String::new(),
-                            String::new(),
-                            name,
-                            format_qty(it.qty_milli, &it.unit),
-                            format_num_inr(it.price_paise),
-                            format_num_inr(it.line_total_paise),
-                            String::new(),
-                        ],
-                        false,
-                    );
-                }
+                grid.draw_multi_block(&mut report, entry);
             }
         }
-        ledger.row(
-            &mut report,
-            &[
-                data.end_date.as_deref().map(display_date).unwrap_or_default(),
-                "Closing".to_owned(),
-                format!(
-                    "Closing balance ({})",
-                    balance_status_text(data.closing_balance_paise)
-                ),
-                String::new(),
-                String::new(),
-                String::new(),
-                format_num_inr(data.closing_balance_paise),
-            ],
-            true,
-        );
-    } else {
-        let columns = [
-            Column::text("Date", 20.0),
-            Column::text("Transaction Type", 35.0),
-            Column::text("Particulars / Product", 59.0),
-            Column::number("Qty", 17.0),
-            Column::number("Unit Price", 24.0),
-            Column::number("Total", 27.0).emphasized(),
-        ];
-        if data.ledger_entries.is_empty() {
-            report.reserve(16.0);
-            report.paragraph(PdfFont::Bold, 13.0, &heading);
-            report.paragraph(PdfFont::Regular, 11.0, "No transactions matched the active filters.");
-        } else {
-            let mut ledger = ReportTable::new(&heading, &columns);
-            for entry in &data.ledger_entries {
-                let mut type_cell = entry.friendly_label.clone();
-                if let Some(ref pm) = entry.payment_method {
-                    type_cell.push_str(&format!("\nMethod: {}", pm.to_ascii_uppercase()));
-                }
-                let details = build_entry_details(entry);
-                let total_cell = format_num_inr(entry.amount_paise);
+    }
 
-                if entry.items.is_empty() {
-                    let mut prod_lines = Vec::new();
-                    if let Some(ref pm) = entry.payment_method {
-                        prod_lines.push(pm.to_ascii_uppercase());
-                    }
-                    prod_lines.extend(details);
-                    if prod_lines.is_empty() {
-                        prod_lines.push(entry.friendly_label.clone());
-                    }
-                    ledger.row(
-                        &mut report,
-                        &[
-                            display_date(&entry.tx_date),
-                            type_cell,
-                            prod_lines.join("\n"),
-                            "-".to_owned(),
-                            "-".to_owned(),
-                            total_cell,
-                        ],
-                        false,
-                    );
-                } else if entry.items.len() == 1 {
-                    let it = &entry.items[0];
-                    let mut prod_lines = vec![it.name.clone()];
-                    if it.discount_paise > 0 {
-                        prod_lines.push(format!("Item Disc: -{}", format_inr_plain(it.discount_paise)));
-                    }
-                    prod_lines.extend(details);
-                    ledger.row(
-                        &mut report,
-                        &[
-                            display_date(&entry.tx_date),
-                            type_cell,
-                            prod_lines.join("\n"),
-                            format_qty(it.qty_milli, &it.unit),
-                            format_num_inr(it.price_paise),
-                            total_cell,
-                        ],
-                        false,
-                    );
-                } else {
-                    let mut hdr_lines = vec![format!("{} products", entry.items.len())];
-                    hdr_lines.extend(details);
-                    ledger.row(
-                        &mut report,
-                        &[
-                            display_date(&entry.tx_date),
-                            type_cell,
-                            hdr_lines.join("\n"),
-                            String::new(),
-                            String::new(),
-                            total_cell,
-                        ],
-                        false,
-                    );
-                    for it in &entry.items {
-                        let mut name = format!("* {}", it.name);
-                        if it.discount_paise > 0 {
-                            name.push_str(&format!("\nDisc: -{}", format_inr_plain(it.discount_paise)));
-                        }
-                        ledger.row(
-                            &mut report,
-                            &[
-                                String::new(),
-                                String::new(),
-                                name,
-                                format_qty(it.qty_milli, &it.unit),
-                                format_num_inr(it.price_paise),
-                                format_num_inr(it.line_total_paise),
-                            ],
-                            false,
-                        );
-                    }
-                }
-            }
-        }
+    // 5. Closing Balance Footer Card & Note matching sample PDF
+    report.y -= 5.0;
+    report.reserve(16.0);
+    if !data.has_non_date_filters {
+        let closing = data.closing_balance_paise;
+        let c_label = format!(
+            "Closing balance ({})",
+            balance_status_text(closing).to_ascii_lowercase()
+        );
+        let c_val = format_inr_plain(closing.abs());
+        let bar_h = 8.5;
+        let bar_top = report.y;
+        let bar_bot = bar_top - bar_h;
+        let right_box_w = 44.0;
+        let split_x = report.right - right_box_w;
+
+        report.layer.fill_gray(LEFT, bar_bot, report.right - LEFT, bar_h, 0.955);
+        report.layer.outline_rect_styled(LEFT, bar_bot, report.right - LEFT, bar_h, 0.55, 0.55);
+        report.layer.draw_line_styled(split_x, bar_top, split_x, bar_bot, 0.72, 0.35);
+        report.layer.write_text(PdfFont::Bold, 9.5, LEFT + 2.5, bar_top - 5.7, &c_label);
+        report.layer.write_right(PdfFont::Bold, 9.5, report.right - 2.5, bar_top - 5.7, &c_val);
+        report.y = bar_bot - 4.5;
+    }
+
+    let mut foot_notes = vec![format!(
+        "Opening balance: {}. All table amounts are in INR.",
+        format_balance_badge(data.opening_balance_paise)
+    )];
+    if data.filtered_adjustments_net_paise != 0 {
+        foot_notes.push(format!(
+            "Adjustments net: {}.",
+            format_inr_plain(data.filtered_adjustments_net_paise)
+        ));
+    }
+    let foot = foot_notes.join(" ");
+    for line in wrap_text(PdfFont::Regular, 8.0, report.right - LEFT, &foot) {
+        report.reserve(4.5);
+        report.layer.write_text_gray(PdfFont::Regular, 8.0, LEFT, report.y, 0.42, &line);
+        report.y -= 3.8;
     }
 
     let bytes = report.finish();
@@ -1033,7 +1342,8 @@ fn write_iso_date_cell(
             }
         }
     }
-    ws.write_string(row, col, date_str).map_err(xlsx_err)?;
+    ws.write_string_with_format(row, col, &format_date_dmy(date_str), date_fmt)
+        .map_err(xlsx_err)?;
     Ok(())
 }
 
@@ -1042,29 +1352,55 @@ pub fn export_customer_history_xlsx(
     filter: &CustomerHistoryExportFilter,
 ) -> AppResult<ExportResult> {
     let data = build_customer_history_report(conn, filter)?;
+    let stmt_date = today_ist_dmy();
+    let period_dmy = format_period_dmy(data.start_date.as_deref(), data.end_date.as_deref());
 
     let mut wb = Workbook::new();
-    let bold = Format::new().set_bold();
-    let money_fmt = Format::new().set_num_format("#,##0.00");
-    let money_bold_fmt = Format::new().set_bold().set_num_format("#,##0.00");
-    let date_fmt = Format::new().set_num_format("yyyy-mm-dd");
+    let border_col = Color::RGB(0xCBD5E1);
+    let strong_col = Color::RGB(0x475569);
+    let shade_col = Color::RGB(0xF1F5F9);
+    let alt_col = Color::RGB(0xF8FAFC);
+
+    let title_fmt = Format::new().set_bold().set_font_size(13);
+    let section_fmt = Format::new().set_bold().set_font_size(10.5);
+    let bold_tbl = Format::new()
+        .set_bold()
+        .set_border(FormatBorder::Thin)
+        .set_border_color(border_col)
+        .set_background_color(shade_col);
+    let label_fmt = Format::new()
+        .set_bold()
+        .set_border(FormatBorder::Thin)
+        .set_border_color(border_col);
+    let val_fmt = Format::new()
+        .set_border(FormatBorder::Thin)
+        .set_border_color(border_col);
+    let money_tbl = Format::new()
+        .set_num_format("#,##0.00")
+        .set_border(FormatBorder::Thin)
+        .set_border_color(border_col);
+    let money_bold_tbl = Format::new()
+        .set_bold()
+        .set_num_format("#,##0.00")
+        .set_border(FormatBorder::Thin)
+        .set_border_color(border_col)
+        .set_background_color(shade_col);
 
     // Sheet 1: Summary & Profile
     let ws1 = wb.add_worksheet();
     ws1.set_name("Summary & Profile").map_err(xlsx_err)?;
-    ws1.set_column_width(0, 34.0).map_err(xlsx_err)?;
-    ws1.set_column_width(1, 42.0).map_err(xlsx_err)?;
-    ws1.write_string_with_format(0, 0, "Hisab — Customer Account Statement", &bold)
+    ws1.set_column_width(0, 32.0).map_err(xlsx_err)?;
+    ws1.set_column_width(1, 44.0).map_err(xlsx_err)?;
+    ws1.write_string_with_format(0, 0, &format!("{} — Customer Statement", data.business.name), &title_fmt)
         .map_err(xlsx_err)?;
-    ws1.write_string(1, 0, "Business").map_err(xlsx_err)?;
-    ws1.write_string(1, 1, &data.business.name).map_err(xlsx_err)?;
-    ws1.write_string(2, 0, "Filters Applied").map_err(xlsx_err)?;
-    ws1.write_string(2, 1, &data.filter_summary).map_err(xlsx_err)?;
-    ws1.write_string(3, 0, "Generated At").map_err(xlsx_err)?;
-    ws1.write_string(3, 1, &data.generated_at).map_err(xlsx_err)?;
+    ws1.write_string_with_format(1, 0, "Period", &label_fmt).map_err(xlsx_err)?;
+    ws1.write_string_with_format(1, 1, &period_dmy, &val_fmt).map_err(xlsx_err)?;
+    ws1.write_string_with_format(2, 0, "Filters Applied", &label_fmt).map_err(xlsx_err)?;
+    ws1.write_string_with_format(2, 1, &data.filter_summary, &val_fmt).map_err(xlsx_err)?;
+    ws1.write_string_with_format(3, 0, "Statement Date", &label_fmt).map_err(xlsx_err)?;
+    ws1.write_string_with_format(3, 1, &stmt_date, &val_fmt).map_err(xlsx_err)?;
 
-    ws1.write_string_with_format(5, 0, "Customer Information", &bold)
-        .map_err(xlsx_err)?;
+    ws1.write_string_with_format(5, 0, "Customer Information", &section_fmt).map_err(xlsx_err)?;
     let profile_rows = [
         ("Customer Name", data.customer.name.as_str()),
         ("Business Name", data.customer.business_name.as_str()),
@@ -1078,12 +1414,11 @@ pub fn export_customer_history_xlsx(
     ];
     for (idx, (k, v)) in profile_rows.iter().enumerate() {
         let r = 6 + idx as u32;
-        ws1.write_string_with_format(r, 0, *k, &bold).map_err(xlsx_err)?;
-        ws1.write_string(r, 1, *v).map_err(xlsx_err)?;
+        ws1.write_string_with_format(r, 0, *k, &bold_tbl).map_err(xlsx_err)?;
+        ws1.write_string_with_format(r, 1, *v, &val_fmt).map_err(xlsx_err)?;
     }
 
-    ws1.write_string_with_format(13, 0, "Financial Summary (INR)", &bold)
-        .map_err(xlsx_err)?;
+    ws1.write_string_with_format(13, 0, "Financial Summary (INR)", &section_fmt).map_err(xlsx_err)?;
     let metric_rows = [
         ("Opening Balance (Period)", data.opening_balance_paise, false),
         ("Product Sent", data.filtered_product_sent_paise, false),
@@ -1092,183 +1427,243 @@ pub fn export_customer_history_xlsx(
         ("Payment Given", data.filtered_payment_given_paise, false),
         ("Adjustments Net", data.filtered_adjustments_net_paise, false),
         ("Closing Period Balance", data.closing_balance_paise, true),
-        (
-            "All-Time Current Balance",
-            data.all_time_financials.current_balance_paise,
-            true,
-        ),
+        ("All-Time Current Balance", data.all_time_financials.current_balance_paise, true),
     ];
     for (idx, (label, paise, is_bold)) in metric_rows.iter().enumerate() {
         let r = 14 + idx as u32;
-        ws1.write_string_with_format(r, 0, *label, &bold)
-            .map_err(xlsx_err)?;
-        let fmt = if *is_bold { &money_bold_fmt } else { &money_fmt };
+        ws1.write_string_with_format(r, 0, *label, &bold_tbl).map_err(xlsx_err)?;
+        let fmt = if *is_bold { &money_bold_tbl } else { &money_tbl };
         ws1.write_number_with_format(r, 1, *paise as f64 / 100.0, fmt)
             .map_err(xlsx_err)?;
     }
 
-    // Sheet 2: Customer Ledger matching UI columns
+    // Sheet 2: Customer Ledger matching PDF structure & clean 7-column grid
     let ws2 = wb.add_worksheet();
     ws2.set_name("Customer Ledger").map_err(xlsx_err)?;
-    let widths = [13.0, 18.0, 38.0, 14.0, 15.0, 16.0, 16.0, 14.0, 16.0, 26.0];
+    ws2.set_paper_size(9); // A4
+    ws2.set_print_fit_to_pages(1, 0);
+    ws2.set_repeat_rows(0, 0).map_err(xlsx_err)?;
+
+    let show_balance = !data.has_non_date_filters;
+    let widths: &[f64] = if show_balance {
+        &[13.0, 20.0, 44.0, 14.0, 14.0, 16.0, 17.0]
+    } else {
+        &[13.0, 20.0, 52.0, 15.0, 15.0, 17.0]
+    };
     for (ci, w) in widths.iter().enumerate() {
         ws2.set_column_width(ci as u16, *w).map_err(xlsx_err)?;
     }
-    let l_headers = [
-        "Date",
-        "Transaction Type",
-        "Particulars / Product",
-        "Qty",
-        "Unit Price (INR)",
-        "Total (INR)",
-        "Running Balance (INR)",
-        "Payment Method",
-        "Invoice / Ref",
-        "Notes",
+
+    let hdr_fmt = Format::new()
+        .set_bold()
+        .set_font_size(10)
+        .set_background_color(shade_col)
+        .set_border(FormatBorder::Thin)
+        .set_border_color(border_col)
+        .set_border_bottom(FormatBorder::Medium)
+        .set_border_bottom_color(strong_col);
+    let hdr_right = hdr_fmt.clone().set_align(FormatAlign::Right);
+
+    let mut l_headers = vec![
+        ("Date", false),
+        ("Type", false),
+        ("Product / Details", false),
+        ("Qty", true),
+        ("Rate", true),
+        ("Amount", true),
     ];
-    for (col, h) in l_headers.iter().enumerate() {
-        ws2.write_string_with_format(0, col as u16, *h, &bold)
-            .map_err(xlsx_err)?;
+    if show_balance {
+        l_headers.push(("Balance", true));
     }
+    for (col, (h, right)) in l_headers.iter().enumerate() {
+        let f = if *right { &hdr_right } else { &hdr_fmt };
+        ws2.write_string_with_format(0, col as u16, *h, f).map_err(xlsx_err)?;
+    }
+    ws2.set_row_height(0, 21.0).map_err(xlsx_err)?;
+
+    let make_row_fmts = |bg: Option<Color>, bottom: FormatBorder, bottom_col: Color, font_sz: f64, bold_bal: bool| {
+        let base = |align: Option<FormatAlign>, is_bold: bool| {
+            let mut f = Format::new()
+                .set_font_size(font_sz)
+                .set_text_wrap()
+                .set_align(FormatAlign::Top)
+                .set_border(FormatBorder::Thin)
+                .set_border_color(border_col)
+                .set_border_bottom(bottom)
+                .set_border_bottom_color(bottom_col);
+            if let Some(bgc) = bg {
+                f = f.set_background_color(bgc);
+            }
+            if let Some(al) = align {
+                f = f.set_align(al);
+            }
+            if is_bold {
+                f = f.set_bold();
+            }
+            f
+        };
+        let date_f = base(None, false).set_num_format("dd-mm-yyyy");
+        let text_f = base(None, false);
+        let text_bold_f = base(None, true);
+        let qty_f = base(Some(FormatAlign::Right), false);
+        let num_f = base(Some(FormatAlign::Right), false).set_num_format("#,##0.00");
+        let num_bold_f = base(Some(FormatAlign::Right), true).set_num_format("#,##0.00");
+        let bal_f = base(Some(FormatAlign::Right), bold_bal).set_num_format("#,##0.00");
+        (date_f, text_f, text_bold_f, qty_f, num_f, num_bold_f, bal_f)
+    };
+
+    let (op_date, op_txt, op_txt_b, op_qty, op_num, _, op_bal) =
+        make_row_fmts(Some(shade_col), FormatBorder::Medium, strong_col, 10.0, true);
+    let (s_date, s_txt, _, s_qty, s_num, _, s_bal) =
+        make_row_fmts(None, FormatBorder::Medium, strong_col, 10.0, true);
+    let (sa_date, sa_txt, _, sa_qty, sa_num, _, sa_bal) =
+        make_row_fmts(Some(alt_col), FormatBorder::Medium, strong_col, 10.0, true);
+
+    let (m_date, m_txt, _, m_qty, m_num, _, m_bal) =
+        make_row_fmts(None, FormatBorder::Hair, border_col, 9.5, false);
+    let (sum_date, sum_txt, sum_txt_b, sum_qty, _, sum_num_b, sum_bal_b) =
+        make_row_fmts(Some(shade_col), FormatBorder::Medium, strong_col, 9.5, true);
 
     let mut row_idx = 1u32;
-    if !data.has_non_date_filters {
+
+    if show_balance && (data.opening_balance_paise != 0 || data.start_date.is_some()) {
         if let Some(ref sd) = data.start_date {
-            write_iso_date_cell(ws2, row_idx, 0, sd, &date_fmt)?;
+            write_iso_date_cell(ws2, row_idx, 0, sd, &op_date)?;
         } else {
-            ws2.write_string(row_idx, 0, "INCEPTION").map_err(xlsx_err)?;
+            ws2.write_string_with_format(row_idx, 0, "", &op_txt_b).map_err(xlsx_err)?;
         }
-        ws2.write_string_with_format(row_idx, 1, "Opening Balance", &bold)
-            .map_err(xlsx_err)?;
-        ws2.write_string(
+        ws2.write_string_with_format(row_idx, 1, "Opening", &op_txt_b).map_err(xlsx_err)?;
+        ws2.write_string_with_format(
             row_idx,
             2,
-            &format!(
-                "Opening balance ({})",
-                balance_status_text(data.opening_balance_paise)
-            ),
+            &format!("Opening balance brought forward ({})", balance_status_text(data.opening_balance_paise)),
+            &op_txt,
         )
         .map_err(xlsx_err)?;
-        ws2.write_string(row_idx, 3, "-").map_err(xlsx_err)?;
-        ws2.write_string(row_idx, 4, "-").map_err(xlsx_err)?;
-        ws2.write_number_with_format(row_idx, 5, data.opening_balance_paise as f64 / 100.0, &money_fmt)
+        ws2.write_string_with_format(row_idx, 3, "-", &op_qty).map_err(xlsx_err)?;
+        ws2.write_string_with_format(row_idx, 4, "-", &op_qty).map_err(xlsx_err)?;
+        ws2.write_number_with_format(row_idx, 5, data.opening_balance_paise as f64 / 100.0, &op_num)
             .map_err(xlsx_err)?;
-        ws2.write_number_with_format(
-            row_idx,
-            6,
-            data.opening_balance_paise as f64 / 100.0,
-            &money_bold_fmt,
-        )
-        .map_err(xlsx_err)?;
+        ws2.write_number_with_format(row_idx, 6, data.opening_balance_paise as f64 / 100.0, &op_bal)
+            .map_err(xlsx_err)?;
         row_idx += 1;
     }
 
-    for entry in &data.ledger_entries {
-        let refs = match (&entry.invoice_number, entry.reference_no.trim()) {
-            (Some(inv), "") => inv.clone(),
-            (Some(inv), rf) => format!("{inv} / {rf}"),
-            (None, rf) => rf.to_string(),
+    for (tx_idx, entry) in data.ledger_entries.iter().enumerate() {
+        let alt = tx_idx % 2 == 1;
+        let (rf_date, rf_txt, rf_qty, rf_num, rf_bal) = if alt {
+            (&sa_date, &sa_txt, &sa_qty, &sa_num, &sa_bal)
+        } else {
+            (&s_date, &s_txt, &s_qty, &s_num, &s_bal)
         };
-        let pm = entry.payment_method.as_deref().unwrap_or("");
+        let details = build_entry_details(entry);
 
         if entry.items.is_empty() {
-            let part = if !pm.is_empty() {
-                pm.to_ascii_uppercase()
-            } else if !entry.notes.trim().is_empty() {
-                entry.notes.trim().to_string()
-            } else {
-                entry.friendly_label.clone()
-            };
-            write_iso_date_cell(ws2, row_idx, 0, &entry.tx_date, &date_fmt)?;
-            ws2.write_string(row_idx, 1, &entry.friendly_label).map_err(xlsx_err)?;
-            ws2.write_string(row_idx, 2, &part).map_err(xlsx_err)?;
-            ws2.write_string(row_idx, 3, "-").map_err(xlsx_err)?;
-            ws2.write_string(row_idx, 4, "-").map_err(xlsx_err)?;
-            ws2.write_number_with_format(row_idx, 5, entry.amount_paise as f64 / 100.0, &money_fmt)
-                .map_err(xlsx_err)?;
-            ws2.write_number_with_format(
-                row_idx,
-                6,
-                entry.running_balance_paise as f64 / 100.0,
-                &money_fmt,
-            )
-            .map_err(xlsx_err)?;
-            ws2.write_string(row_idx, 7, pm).map_err(xlsx_err)?;
-            ws2.write_string(row_idx, 8, &refs).map_err(xlsx_err)?;
-            ws2.write_string(row_idx, 9, &entry.notes).map_err(xlsx_err)?;
+            let mut lines = Vec::new();
+            if let Some(ref pm) = entry.payment_method {
+                lines.push(pm.to_ascii_uppercase());
+            }
+            lines.extend(details);
+            if lines.is_empty() {
+                lines.push(entry.friendly_label.clone());
+            }
+            let body_text = lines.join("\n");
+            let line_cnt = body_text.lines().map(|l| (l.len() / 42).max(0) + 1).sum::<usize>().max(1);
+            if line_cnt > 1 {
+                ws2.set_row_height(row_idx, (line_cnt as f64) * 14.5 + 4.0).map_err(xlsx_err)?;
+            }
+            write_iso_date_cell(ws2, row_idx, 0, &entry.tx_date, rf_date)?;
+            ws2.write_string_with_format(row_idx, 1, &entry.friendly_label, rf_txt).map_err(xlsx_err)?;
+            ws2.write_string_with_format(row_idx, 2, &body_text, rf_txt).map_err(xlsx_err)?;
+            ws2.write_string_with_format(row_idx, 3, "-", rf_qty).map_err(xlsx_err)?;
+            ws2.write_string_with_format(row_idx, 4, "-", rf_qty).map_err(xlsx_err)?;
+            ws2.write_number_with_format(row_idx, 5, entry.amount_paise as f64 / 100.0, rf_num).map_err(xlsx_err)?;
+            if show_balance {
+                ws2.write_number_with_format(row_idx, 6, entry.running_balance_paise as f64 / 100.0, rf_bal)
+                    .map_err(xlsx_err)?;
+            }
+            row_idx += 1;
+        } else if entry.items.len() == 1 {
+            let it = &entry.items[0];
+            let mut lines = vec![it.name.clone()];
+            if it.discount_paise > 0 {
+                lines.push(format!("Item Disc: -{}", format_num_inr(it.discount_paise)));
+            }
+            lines.extend(details);
+            let body_text = lines.join("\n");
+            let line_cnt = body_text.lines().map(|l| (l.len() / 42).max(0) + 1).sum::<usize>().max(1);
+            if line_cnt > 1 {
+                ws2.set_row_height(row_idx, (line_cnt as f64) * 14.5 + 4.0).map_err(xlsx_err)?;
+            }
+            write_iso_date_cell(ws2, row_idx, 0, &entry.tx_date, rf_date)?;
+            ws2.write_string_with_format(row_idx, 1, &entry.friendly_label, rf_txt).map_err(xlsx_err)?;
+            ws2.write_string_with_format(row_idx, 2, &body_text, rf_txt).map_err(xlsx_err)?;
+            ws2.write_string_with_format(row_idx, 3, &format_qty(it.qty_milli, &it.unit), rf_qty).map_err(xlsx_err)?;
+            ws2.write_number_with_format(row_idx, 4, it.price_paise as f64 / 100.0, rf_num).map_err(xlsx_err)?;
+            ws2.write_number_with_format(row_idx, 5, entry.amount_paise as f64 / 100.0, rf_num).map_err(xlsx_err)?;
+            if show_balance {
+                ws2.write_number_with_format(row_idx, 6, entry.running_balance_paise as f64 / 100.0, rf_bal)
+                    .map_err(xlsx_err)?;
+            }
             row_idx += 1;
         } else {
-            let is_single = entry.items.len() == 1;
-            let mut charge_parts = Vec::new();
-            if entry.freight_paise > 0 {
-                charge_parts.push(format!("Transport: {}", format_inr_plain(entry.freight_paise)));
-            }
-            if entry.discount_paise > 0 {
-                charge_parts.push(format!("Discount: -{}", format_inr_plain(entry.discount_paise)));
-            }
-            if entry.tax_paise > 0 {
-                charge_parts.push(format!("Tax: {}", format_inr_plain(entry.tax_paise)));
-            }
-
             for (idx, it) in entry.items.iter().enumerate() {
-                let mut part = it.name.clone();
-                if idx == 0 && !charge_parts.is_empty() {
-                    part.push_str(&format!(" ({})", charge_parts.join(", ")));
-                }
-                write_iso_date_cell(ws2, row_idx, 0, &entry.tx_date, &date_fmt)?;
-                ws2.write_string(row_idx, 1, &entry.friendly_label).map_err(xlsx_err)?;
-                ws2.write_string(row_idx, 2, &part).map_err(xlsx_err)?;
-                ws2.write_string(row_idx, 3, &format_qty(it.qty_milli, &it.unit))
-                    .map_err(xlsx_err)?;
-                ws2.write_number_with_format(row_idx, 4, it.price_paise as f64 / 100.0, &money_fmt)
-                    .map_err(xlsx_err)?;
-                let line_total = if is_single {
-                    entry.amount_paise
-                } else {
-                    it.line_total_paise
-                };
-                ws2.write_number_with_format(row_idx, 5, line_total as f64 / 100.0, &money_fmt)
-                    .map_err(xlsx_err)?;
                 if idx == 0 {
-                    ws2.write_number_with_format(
-                        row_idx,
-                        6,
-                        entry.running_balance_paise as f64 / 100.0,
-                        &money_fmt,
-                    )
-                    .map_err(xlsx_err)?;
+                    write_iso_date_cell(ws2, row_idx, 0, &entry.tx_date, &m_date)?;
+                    ws2.write_string_with_format(row_idx, 1, &entry.friendly_label, &m_txt).map_err(xlsx_err)?;
+                } else {
+                    ws2.write_blank(row_idx, 0, &m_txt).map_err(xlsx_err)?;
+                    ws2.write_blank(row_idx, 1, &m_txt).map_err(xlsx_err)?;
                 }
-                ws2.write_string(row_idx, 7, pm).map_err(xlsx_err)?;
-                ws2.write_string(row_idx, 8, &refs).map_err(xlsx_err)?;
-                ws2.write_string(row_idx, 9, &entry.notes).map_err(xlsx_err)?;
+                let item_text = if it.discount_paise > 0 {
+                    format!("{}\nDisc: -{}", it.name, format_num_inr(it.discount_paise))
+                } else {
+                    it.name.clone()
+                };
+                ws2.write_string_with_format(row_idx, 2, &item_text, &m_txt).map_err(xlsx_err)?;
+                ws2.write_string_with_format(row_idx, 3, &format_qty(it.qty_milli, &it.unit), &m_qty).map_err(xlsx_err)?;
+                ws2.write_number_with_format(row_idx, 4, it.price_paise as f64 / 100.0, &m_num).map_err(xlsx_err)?;
+                ws2.write_number_with_format(row_idx, 5, it.line_total_paise as f64 / 100.0, &m_num).map_err(xlsx_err)?;
+                if show_balance {
+                    ws2.write_blank(row_idx, 6, &m_bal).map_err(xlsx_err)?;
+                }
                 row_idx += 1;
             }
+            // Lightly shaded Bill Total summary row below last product
+            let sum_txt_str = build_multi_summary_text(entry);
+            let sum_lines = sum_txt_str.lines().map(|l| (l.len() / 42).max(0) + 1).sum::<usize>().max(1);
+            if sum_lines > 1 {
+                ws2.set_row_height(row_idx, (sum_lines as f64) * 14.0 + 5.0).map_err(xlsx_err)?;
+            }
+            ws2.write_blank(row_idx, 0, &sum_date).map_err(xlsx_err)?;
+            ws2.write_blank(row_idx, 1, &sum_txt).map_err(xlsx_err)?;
+            ws2.write_string_with_format(row_idx, 2, &sum_txt_str, &sum_txt_b).map_err(xlsx_err)?;
+            ws2.write_blank(row_idx, 3, &sum_qty).map_err(xlsx_err)?;
+            ws2.write_blank(row_idx, 4, &sum_qty).map_err(xlsx_err)?;
+            ws2.write_number_with_format(row_idx, 5, entry.amount_paise as f64 / 100.0, &sum_num_b).map_err(xlsx_err)?;
+            if show_balance {
+                ws2.write_number_with_format(row_idx, 6, entry.running_balance_paise as f64 / 100.0, &sum_bal_b)
+                    .map_err(xlsx_err)?;
+            }
+            row_idx += 1;
         }
     }
 
-    // Bottom totals row
-    ws2.write_string_with_format(row_idx, 1, "TOTALS", &bold)
-        .map_err(xlsx_err)?;
-    ws2.write_string_with_format(
-        row_idx,
-        2,
-        &format!(
-            "Sent: {} | Recv: {} | Pay In: {} | Pay Out: {}",
-            format_inr_plain(data.filtered_product_sent_paise),
-            format_inr_plain(data.filtered_product_received_paise),
-            format_inr_plain(data.filtered_payment_received_paise),
-            format_inr_plain(data.filtered_payment_given_paise),
-        ),
-        &bold,
-    )
-    .map_err(xlsx_err)?;
-    ws2.write_number_with_format(
-        row_idx,
-        6,
-        data.closing_balance_paise as f64 / 100.0,
-        &money_bold_fmt,
-    )
-    .map_err(xlsx_err)?;
+    // Bottom Closing Balance row
+    if show_balance {
+        let c_label = format!(
+            "Closing balance ({})",
+            balance_status_text(data.closing_balance_paise).to_ascii_lowercase()
+        );
+        ws2.write_blank(row_idx, 0, &op_txt_b).map_err(xlsx_err)?;
+        ws2.write_string_with_format(row_idx, 1, "Closing", &op_txt_b).map_err(xlsx_err)?;
+        ws2.write_string_with_format(row_idx, 2, &c_label, &op_txt_b).map_err(xlsx_err)?;
+        ws2.write_blank(row_idx, 3, &op_qty).map_err(xlsx_err)?;
+        ws2.write_blank(row_idx, 4, &op_qty).map_err(xlsx_err)?;
+        ws2.write_blank(row_idx, 5, &op_num).map_err(xlsx_err)?;
+        ws2.write_number_with_format(row_idx, 6, data.closing_balance_paise as f64 / 100.0, &op_bal)
+            .map_err(xlsx_err)?;
+    }
 
     let bytes = wb.save_to_buffer().map_err(xlsx_err)?;
     let slug = sanitize_filename_slug(&data.customer.name);

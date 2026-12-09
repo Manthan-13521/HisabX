@@ -2038,12 +2038,25 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     // NO tiny Bill Total label under product names
     expect(screen.queryByText(/Bill Total:/i)).toBeNull();
 
-    // Compact summary line shows Subtotal, non-zero charges only, and Total aligned after last product
+    // Compact summary line shows Subtotal, non-zero charges only, and differentiated Bill Total aligned after last product
     const summaryWithAllCharges = screen.getByText("Subtotal ₹79.00 · Transport ₹10.00 · Discount -₹5.00 · GST ₹14.22");
     expect(summaryWithAllCharges).toBeInTheDocument();
     const p2El = screen.getByText("Product 2");
     expect(Boolean(p2El.compareDocumentPosition(summaryWithAllCharges) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(screen.getAllByText("Bill Total").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("₹98.22")).toBeInTheDocument();
+
+    // Preserves strictly the 7 existing ledger columns (no Balance column on CustomerDetailPage)
+    const tableHeaders = screen.getAllByRole("columnheader").map((th) => th.textContent?.trim());
+    expect(tableHeaders).toEqual([
+      "Date",
+      "Transaction Type",
+      "Particulars / Product",
+      "Qty",
+      "Unit Price",
+      "Total",
+      "Receipt",
+    ]);
 
     // Zero-value Transport and Discount are hidden on multiNoExtraTx
     const summaryZeroExtra = screen.getByText("Subtotal ₹79.00 · GST ₹14.22");

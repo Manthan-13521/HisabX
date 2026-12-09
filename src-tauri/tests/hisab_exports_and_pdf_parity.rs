@@ -193,10 +193,14 @@ fn all_pdf_and_xlsx_exports_succeed_with_expected_columns_and_totals() {
             )?;
             assert_valid_hisab_pdf(&cl_pdf);
             let cl_txt = String::from_utf8_lossy(&decode(&cl_pdf)).to_string();
-            assert!(cl_txt.contains("Transaction Type"));
-            assert!(cl_txt.contains("Particulars / Product"));
-            assert!(cl_txt.contains("Unit Price"));
+            assert!(cl_txt.contains("(Type)"));
+            assert!(cl_txt.contains("(Product / details)"));
+            assert!(cl_txt.contains("(Rate)"));
+            assert!(cl_txt.contains("(Amount)"));
+            assert!(cl_txt.contains("(Balance)"));
+            assert!(cl_txt.contains("Closing balance"));
             assert!(cl_txt.contains("Apex Wall Fan 16in"));
+            assert!(cl_txt.contains("01-04-2026"));
 
             let cl_xlsx = customer_export::export_customer_history_xlsx(
                 conn,
@@ -453,6 +457,210 @@ fn analysis_expense_and_payroll_pdfs_include_the_selected_detail_sections() {
             let bytes = decode(&result);
             let text = String::from_utf8_lossy(&bytes).replace(r"\(", "(").replace(r"\)", ")");
             for label in labels { assert!(text.contains(label), "{section} missing {label}"); }
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn customer_statement_pdf_and_xlsx_cover_single_multi_payment_return_and_carry_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_owned()).unwrap();
+    let party = state.with_conn(|conn| {
+        let c = customers::create_customer(
+            conn,
+            CreateCustomerInput {
+                name: "manthan".into(),
+                phone: Some("9880011223".into()),
+                business_name: Some("aquasync".into()),
+                gst_number: None,
+                address: None,
+                notes: None,
+                opening_balance_paise: Some(10_000),
+                opening_date: Some("2026-12-01".into()),
+            },
+        )?;
+        conn.execute(
+            "UPDATE transactions SET notes = 'Balance Carried Forward' WHERE customer_id = ?1 AND doc_kind = 'OPENING_RECEIVABLE'",
+            [&c.id],
+        )?;
+        // 1. Multi-product transaction: product 1 (34) + product 2 (45) + Transport (10) - Discount (5) + IGST (13.32) -> 97.32
+        engine::post_sale(
+            conn,
+            PostSaleInput {
+                customer_id: c.id.clone(),
+                sale_type: "sent".into(),
+                transportation_cost_paise: 1_000,
+                bill_discount_paise: 500,
+                cgst_paise: 0,
+                sgst_paise: 0,
+                igst_paise: 1_332,
+                paid_amount_paise: 0,
+                payment_method: None,
+                reference_no: "".into(),
+                date: Some("2026-12-08".into()),
+                receipt_attachment_id: None,
+                idempotency_key: "cs-multi-1".into(),
+                notes: "Multi bill".into(),
+                items: vec![
+                    SaleItemInput {
+                        product_id: None,
+                        name: "product 1".into(),
+                        unit: "Pcs".into(),
+                        qty_milli: 1_000,
+                        price_paise: 3_400,
+                        discount_paise: 0,
+                        tax_bps: 0,
+                        hsn_code: "".into(),
+                        direct_cost_paise: None,
+                    },
+                    SaleItemInput {
+                        product_id: None,
+                        name: "product 2".into(),
+                        unit: "Pcs".into(),
+                        qty_milli: 1_000,
+                        price_paise: 4_500,
+                        discount_paise: 0,
+                        tax_bps: 0,
+                        hsn_code: "".into(),
+                        direct_cost_paise: None,
+                    },
+                ],
+            },
+        )?;
+        // 2. Single-product transaction: 45 + 18% GST = 53.10
+        engine::post_sale(
+            conn,
+            PostSaleInput {
+                customer_id: c.id.clone(),
+                sale_type: "sent".into(),
+                transportation_cost_paise: 0,
+                bill_discount_paise: 0,
+                cgst_paise: 405,
+                sgst_paise: 405,
+                igst_paise: 0,
+                paid_amount_paise: 0,
+                payment_method: None,
+                reference_no: "".into(),
+                date: Some("2026-12-08".into()),
+                receipt_attachment_id: None,
+                idempotency_key: "cs-single-1".into(),
+                notes: "".into(),
+                items: vec![SaleItemInput {
+                    product_id: None,
+                    name: "single widget".into(),
+                    unit: "Pcs".into(),
+                    qty_milli: 1_000,
+                    price_paise: 4_500,
+                    discount_paise: 0,
+                    tax_bps: 0,
+                    hsn_code: "".into(),
+                    direct_cost_paise: None,
+                }],
+            },
+        )?;
+        // 3. Sales Return: 15.00
+        let ret = engine::post_sale(
+            conn,
+            PostSaleInput {
+                customer_id: c.id.clone(),
+                sale_type: "received".into(),
+                transportation_cost_paise: 0,
+                bill_discount_paise: 0,
+                cgst_paise: 0,
+                sgst_paise: 0,
+                igst_paise: 0,
+                paid_amount_paise: 0,
+                payment_method: None,
+                reference_no: "".into(),
+                date: Some("2026-12-08".into()),
+                receipt_attachment_id: None,
+                idempotency_key: "cs-ret-1".into(),
+                notes: "".into(),
+                items: vec![SaleItemInput {
+                    product_id: None,
+                    name: "returned part".into(),
+                    unit: "Pcs".into(),
+                    qty_milli: 1_000,
+                    price_paise: 1_500,
+                    discount_paise: 0,
+                    tax_bps: 0,
+                    hsn_code: "".into(),
+                    direct_cost_paise: None,
+                }],
+            },
+        )?;
+        conn.execute(
+            "UPDATE transactions SET received_kind = 'SALES_RETURN' WHERE id = ?1",
+            [&ret.tx_id],
+        )?;
+        // 4. Payment received: 50.00
+        ledger::create_payment(
+            conn,
+            CreatePaymentInput {
+                customer_id: c.id.clone(),
+                payment_type: "received".into(),
+                payment_method: "upi".into(),
+                amount_paise: 5_000,
+                reference_no: "UTR123".into(),
+                date: Some("2026-12-09".into()),
+                notes: None,
+                receipt_attachment_id: None,
+                idempotency_key: "cs-pay-1".into(),
+                allow_duplicate: true,
+            },
+        )?;
+        Ok(c)
+    }).unwrap();
+
+    // Expected closing balance: 100.00 + 97.32 + 53.10 - 15.00 - 50.00 = 185.42
+    state.with_conn(|conn| {
+        let fin = customers::compute_customer_financials(conn, &party.id)?;
+        assert_eq!(fin.current_balance_paise, 18_542);
+
+        let pdf = customer_export::export_customer_history_pdf(
+            conn,
+            &CustomerHistoryExportFilter {
+                customer_id: party.id.clone(),
+                ..Default::default()
+            },
+        )?;
+        assert_valid_hisab_pdf(&pdf);
+        let pdf_bytes = decode(&pdf);
+        let txt = String::from_utf8_lossy(&pdf_bytes).replace(r"\(", "(").replace(r"\)", ")");
+        for expected in [
+            "01-12-2026",
+            "08-12-2026",
+            "09-12-2026",
+            "Balance Carried Forward",
+            "product 1",
+            "product 2",
+            "Subtotal 79.00",
+            "Discount -5.00",
+            "GST 13.32",
+            "97.32",
+            "single widget",
+            "Sales Return",
+            "Payment Received",
+            "185.42",
+            "Closing balance (receivable)",
+        ] {
+            assert!(txt.contains(expected), "Customer PDF missing {expected}");
+        }
+
+        let xlsx = customer_export::export_customer_history_xlsx(
+            conn,
+            &CustomerHistoryExportFilter {
+                customer_id: party.id.clone(),
+                ..Default::default()
+            },
+        )?;
+        assert_valid_xlsx(&xlsx);
+        let xlsx_bytes = decode(&xlsx);
+
+        if let Some(out_dir) = std::env::var_os("HISAB_EXPORT_VALIDATION_DIR") {
+            std::fs::write(Path::new(&out_dir).join("customer_statement_sample.pdf"), &pdf_bytes).unwrap();
+            std::fs::write(Path::new(&out_dir).join("customer_statement_sample.xlsx"), &xlsx_bytes).unwrap();
         }
         Ok(())
     }).unwrap();

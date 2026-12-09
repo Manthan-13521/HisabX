@@ -4,7 +4,7 @@ use super::pdf::{wrap_text, PdfDoc, PdfFont, PdfLayer};
 use chrono::NaiveDate;
 
 pub(crate) const LEFT: f32 = 14.0;
-const BOTTOM: f32 = 19.0;
+pub(crate) const BOTTOM: f32 = 19.0;
 const LINE: f32 = 4.75;
 const BODY: f32 = 11.0;
 const PAD: f32 = 2.25;
@@ -103,7 +103,7 @@ impl ReportPdf {
         );
     }
 
-    fn next_page(&mut self) {
+    pub(crate) fn next_page(&mut self) {
         self.footer();
         let previous = std::mem::replace(&mut self.layer, PdfLayer::new());
         self.layer = self.doc.finish_page_and_next(previous);
@@ -116,6 +116,18 @@ impl ReportPdf {
             &format!("{} | {}", self.title, self.period),
         );
         self.rule();
+    }
+
+    pub(crate) fn page_num(&self) -> usize {
+        self.page
+    }
+
+    pub(crate) fn available_height(&self) -> f32 {
+        (self.y - BOTTOM).max(0.0)
+    }
+
+    pub(crate) fn body_capacity(&self) -> f32 {
+        self.top - BOTTOM - 18.0
     }
 
     pub(crate) fn finish(mut self) -> Vec<u8> {
