@@ -174,6 +174,25 @@ fn format_balance_badge(bal_paise: i64) -> String {
     }
 }
 
+pub fn build_balance_settlement_note(customer_name: &str, closing_balance_paise: i64) -> String {
+    let trimmed = customer_name.trim();
+    let name = if trimmed.is_empty() { "Customer" } else { trimmed };
+    let amt = format!("₹{}", format_num_inr(closing_balance_paise.abs()));
+    if closing_balance_paise > 0 {
+        format!(
+            "Dear {name}, we kindly request you to settle the outstanding balance of {amt} at your convenience. Thank you for your continued business."
+        )
+    } else if closing_balance_paise < 0 {
+        format!(
+            "Dear {name}, your account reflects a balance of {amt} payable to you. Thank you for your continued trust and support."
+        )
+    } else {
+        format!(
+            "Dear {name}, your account is fully settled with no outstanding balance. Thank you for your continued business."
+        )
+    }
+}
+
 fn format_period_label(start: Option<&str>, end: Option<&str>) -> String {
     match (
         start.map(str::trim).filter(|s| !s.is_empty()),
@@ -1270,11 +1289,16 @@ pub fn export_customer_history_pdf(
         }
     }
 
-    // 5. Closing Balance Footer Card & Note matching sample PDF
+    // 5. Closing Balance Footer Card, Settlement Note & Footnote
     report.y -= 5.0;
-    report.reserve(16.0);
     if !data.has_non_date_filters {
         let closing = data.closing_balance_paise;
+        let settlement_note = build_balance_settlement_note(&data.customer.name, closing);
+        let note_lines = wrap_text(PdfFont::Regular, 8.5, report.right - LEFT - 6.0, &settlement_note);
+        let note_line_h = 4.1;
+        let note_box_h = note_lines.len().max(1) as f32 * note_line_h + 4.4;
+        report.reserve(14.0 + note_box_h + 6.0);
+
         let c_label = format!(
             "Closing balance ({})",
             balance_status_text(closing).to_ascii_lowercase()
@@ -1291,7 +1315,18 @@ pub fn export_customer_history_pdf(
         report.layer.draw_line_styled(split_x, bar_top, split_x, bar_bot, 0.72, 0.35);
         report.layer.write_text(PdfFont::Bold, 9.5, LEFT + 2.5, bar_top - 5.7, &c_label);
         report.layer.write_right(PdfFont::Bold, 9.5, report.right - 2.5, bar_top - 5.7, &c_val);
-        report.y = bar_bot - 4.5;
+
+        let note_top = bar_bot - 3.0;
+        let note_bot = note_top - note_box_h;
+        report.layer.fill_gray(LEFT, note_bot, report.right - LEFT, note_box_h, 0.985);
+        report.layer.outline_rect_styled(LEFT, note_bot, report.right - LEFT, note_box_h, 0.80, 0.30);
+        for (li, line) in note_lines.iter().enumerate() {
+            let line_y = note_top - 4.7 - (li as f32 * note_line_h);
+            report.layer.write_text_gray(PdfFont::Regular, 8.5, LEFT + 3.0, line_y, 0.16, line);
+        }
+        report.y = note_bot - 4.2;
+    } else {
+        report.reserve(10.0);
     }
 
     let mut foot_notes = vec![format!(
@@ -1436,6 +1471,18 @@ pub fn export_customer_history_xlsx(
         ws1.write_number_with_format(r, 1, *paise as f64 / 100.0, fmt)
             .map_err(xlsx_err)?;
     }
+
+    let summary_note = build_balance_settlement_note(&data.customer.name, data.closing_balance_paise);
+    let note_fmt = Format::new()
+        .set_font_size(9.5)
+        .set_font_color(Color::RGB(0x1E293B))
+        .set_background_color(alt_col)
+        .set_border(FormatBorder::Thin)
+        .set_border_color(border_col)
+        .set_align(FormatAlign::VerticalCenter)
+        .set_text_wrap();
+    ws1.set_row_height(23, 36.0).map_err(xlsx_err)?;
+    ws1.merge_range(23, 0, 23, 1, &summary_note, &note_fmt).map_err(xlsx_err)?;
 
     // Sheet 2: Customer Ledger matching PDF structure & clean 7-column grid
     let ws2 = wb.add_worksheet();
@@ -1649,7 +1696,7 @@ pub fn export_customer_history_xlsx(
         }
     }
 
-    // Bottom Closing Balance row
+    // Bottom Closing Balance row & polite Balance Settlement Note
     if show_balance {
         let c_label = format!(
             "Closing balance ({})",
@@ -1662,6 +1709,13 @@ pub fn export_customer_history_xlsx(
         ws2.write_blank(row_idx, 4, &op_qty).map_err(xlsx_err)?;
         ws2.write_blank(row_idx, 5, &op_num).map_err(xlsx_err)?;
         ws2.write_number_with_format(row_idx, 6, data.closing_balance_paise as f64 / 100.0, &op_bal)
+            .map_err(xlsx_err)?;
+
+        row_idx += 1;
+        let settlement_note =
+            build_balance_settlement_note(&data.customer.name, data.closing_balance_paise);
+        ws2.set_row_height(row_idx, 28.0).map_err(xlsx_err)?;
+        ws2.merge_range(row_idx, 0, row_idx, 6, &settlement_note, &note_fmt)
             .map_err(xlsx_err)?;
     }
 
@@ -1677,4 +1731,29 @@ pub fn export_customer_history_xlsx(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         bytes,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_balance_settlement_note;
+
+    #[test]
+    fn settlement_note_formats_receivable_payable_and_zero() {
+        assert_eq!(
+            build_balance_settlement_note("Manthan", 5_000_000),
+            "Dear Manthan, we kindly request you to settle the outstanding balance of ₹50,000.00 at your convenience. Thank you for your continued business."
+        );
+        assert_eq!(
+            build_balance_settlement_note("Manthan", -5_000_000),
+            "Dear Manthan, your account reflects a balance of ₹50,000.00 payable to you. Thank you for your continued trust and support."
+        );
+        assert_eq!(
+            build_balance_settlement_note("Manthan", 0),
+            "Dear Manthan, your account is fully settled with no outstanding balance. Thank you for your continued business."
+        );
+        assert_eq!(
+            build_balance_settlement_note("  Apex Traders  ", 12_345_678),
+            "Dear Apex Traders, we kindly request you to settle the outstanding balance of ₹1,23,456.78 at your convenience. Thank you for your continued business."
+        );
+    }
 }

@@ -665,3 +665,256 @@ fn customer_statement_pdf_and_xlsx_cover_single_multi_payment_return_and_carry_f
         Ok(())
     }).unwrap();
 }
+
+fn extract_xlsx_text(xlsx_bytes: &[u8]) -> String {
+    use flate2::read::DeflateDecoder;
+    use std::io::Read;
+
+    // Parse ZIP Central Directory headers ("PK\x01\x02") so sizes work even with bit-3 data descriptors.
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i + 46 <= xlsx_bytes.len() {
+        if &xlsx_bytes[i..i + 4] == b"PK\x01\x02" {
+            let method = u16::from_le_bytes([xlsx_bytes[i + 10], xlsx_bytes[i + 11]]);
+            let comp_size = u32::from_le_bytes([
+                xlsx_bytes[i + 20],
+                xlsx_bytes[i + 21],
+                xlsx_bytes[i + 22],
+                xlsx_bytes[i + 23],
+            ]) as usize;
+            let name_len = u16::from_le_bytes([xlsx_bytes[i + 28], xlsx_bytes[i + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([xlsx_bytes[i + 30], xlsx_bytes[i + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([xlsx_bytes[i + 32], xlsx_bytes[i + 33]]) as usize;
+            let lfh_off = u32::from_le_bytes([
+                xlsx_bytes[i + 42],
+                xlsx_bytes[i + 43],
+                xlsx_bytes[i + 44],
+                xlsx_bytes[i + 45],
+            ]) as usize;
+            if lfh_off + 30 <= xlsx_bytes.len() && &xlsx_bytes[lfh_off..lfh_off + 4] == b"PK\x03\x04" {
+                let l_name_len =
+                    u16::from_le_bytes([xlsx_bytes[lfh_off + 26], xlsx_bytes[lfh_off + 27]]) as usize;
+                let l_extra_len =
+                    u16::from_le_bytes([xlsx_bytes[lfh_off + 28], xlsx_bytes[lfh_off + 29]]) as usize;
+                let data_start = lfh_off + 30 + l_name_len + l_extra_len;
+                if data_start + comp_size <= xlsx_bytes.len() {
+                    let slice = &xlsx_bytes[data_start..data_start + comp_size];
+                    if method == 0 {
+                        out.push_str(&String::from_utf8_lossy(slice));
+                    } else if method == 8 {
+                        let mut dec = DeflateDecoder::new(slice);
+                        let mut s = String::new();
+                        if dec.read_to_string(&mut s).is_ok() {
+                            out.push_str(&s);
+                        }
+                    }
+                }
+            }
+            i += 46 + name_len + extra_len + comment_len;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_pdf_joined_text(pdf_bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(pdf_bytes);
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            i += 1;
+            let mut cur = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    cur.push(bytes[i + 1] as char);
+                    i += 2;
+                } else if bytes[i] == b')' {
+                    i += 1;
+                    break;
+                } else {
+                    cur.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            if !cur.trim().is_empty() {
+                out.push(cur);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out.join(" ")
+}
+
+#[test]
+fn customer_statement_includes_polite_balance_settlement_note_for_all_states_and_periods() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+
+    state
+        .with_conn(|conn| {
+            let party = customers::create_customer(
+                conn,
+                CreateCustomerInput {
+                    name: "Manthan".into(),
+                    phone: Some("9880011223".into()),
+                    business_name: None,
+                    gst_number: None,
+                    address: None,
+                    notes: None,
+                    opening_balance_paise: Some(0),
+                    opening_date: Some("2026-04-01".into()),
+                },
+            )?;
+
+            // 1. Receivable ₹50,000.00 on 2026-05-01
+            engine::post_sale(
+                conn,
+                PostSaleInput {
+                    customer_id: party.id.clone(),
+                    sale_type: "sent".into(),
+                    transportation_cost_paise: 0,
+                    bill_discount_paise: 0,
+                    cgst_paise: 0,
+                    sgst_paise: 0,
+                    igst_paise: 0,
+                    paid_amount_paise: 0,
+                    payment_method: None,
+                    reference_no: "".into(),
+                    date: Some("2026-05-01".into()),
+                    receipt_attachment_id: None,
+                    idempotency_key: "note-sale-1".into(),
+                    notes: "".into(),
+                    items: vec![SaleItemInput {
+                        product_id: None,
+                        name: "Fan Lot".into(),
+                        unit: "Pcs".into(),
+                        qty_milli: 100_000,
+                        price_paise: 50_000,
+                        discount_paise: 0,
+                        tax_bps: 0,
+                        hsn_code: "".into(),
+                        direct_cost_paise: None,
+                    }],
+                },
+            )?;
+
+            // Period 1 (up to 2026-05-31): Closing = Receivable ₹50,000.00
+            let pdf_rec = customer_export::export_customer_history_pdf(
+                conn,
+                &CustomerHistoryExportFilter {
+                    customer_id: party.id.clone(),
+                    start_date: Some("2026-05-01".into()),
+                    end_date: Some("2026-05-31".into()),
+                    ..Default::default()
+                },
+            )?;
+            let txt_rec = extract_pdf_joined_text(&decode(&pdf_rec));
+            assert!(txt_rec.contains("Dear Manthan, we kindly request you to settle the outstanding balance of Rs. 50,000.00 at your convenience. Thank you for your continued business."));
+            let xlsx_rec = customer_export::export_customer_history_xlsx(
+                conn,
+                &CustomerHistoryExportFilter {
+                    customer_id: party.id.clone(),
+                    start_date: Some("2026-05-01".into()),
+                    end_date: Some("2026-05-31".into()),
+                    ..Default::default()
+                },
+            )?;
+            assert!(extract_xlsx_text(&decode(&xlsx_rec)).contains(
+                "Dear Manthan, we kindly request you to settle the outstanding balance of ₹50,000.00 at your convenience. Thank you for your continued business."
+            ));
+
+            // 2. Payment Received ₹50,000.00 on 2026-06-15 -> Zero balance as of 2026-06-30
+            ledger::create_payment(
+                conn,
+                CreatePaymentInput {
+                    customer_id: party.id.clone(),
+                    payment_type: "received".into(),
+                    payment_method: "bank".into(),
+                    amount_paise: 5_000_000,
+                    reference_no: "".into(),
+                    date: Some("2026-06-15".into()),
+                    notes: None,
+                    idempotency_key: "note-pay-1".into(),
+                    receipt_attachment_id: None,
+                    allow_duplicate: true,
+                },
+            )?;
+            let pdf_zero = customer_export::export_customer_history_pdf(
+                conn,
+                &CustomerHistoryExportFilter {
+                    customer_id: party.id.clone(),
+                    end_date: Some("2026-06-30".into()),
+                    ..Default::default()
+                },
+            )?;
+            let txt_zero = extract_pdf_joined_text(&decode(&pdf_zero));
+            assert!(txt_zero.contains("Dear Manthan, your account is fully settled with no outstanding balance. Thank you for your continued business."));
+            let xlsx_zero = customer_export::export_customer_history_xlsx(
+                conn,
+                &CustomerHistoryExportFilter {
+                    customer_id: party.id.clone(),
+                    end_date: Some("2026-06-30".into()),
+                    ..Default::default()
+                },
+            )?;
+            assert!(extract_xlsx_text(&decode(&xlsx_zero)).contains(
+                "Dear Manthan, your account is fully settled with no outstanding balance. Thank you for your continued business."
+            ));
+
+            // 3. Another Payment Received ₹50,000.00 on 2026-07-10 -> Payable ₹50,000.00 all-time
+            ledger::create_payment(
+                conn,
+                CreatePaymentInput {
+                    customer_id: party.id.clone(),
+                    payment_type: "received".into(),
+                    payment_method: "upi".into(),
+                    amount_paise: 5_000_000,
+                    reference_no: "".into(),
+                    date: Some("2026-07-10".into()),
+                    notes: None,
+                    idempotency_key: "note-pay-2".into(),
+                    receipt_attachment_id: None,
+                    allow_duplicate: true,
+                },
+            )?;
+            let pdf_pay = customer_export::export_customer_history_pdf(
+                conn,
+                &CustomerHistoryExportFilter {
+                    customer_id: party.id.clone(),
+                    ..Default::default()
+                },
+            )?;
+            let txt_pay = extract_pdf_joined_text(&decode(&pdf_pay));
+            assert!(txt_pay.contains("Dear Manthan, your account reflects a balance of Rs. 50,000.00 payable to you. Thank you for your continued trust and support."));
+            let xlsx_pay = customer_export::export_customer_history_xlsx(
+                conn,
+                &CustomerHistoryExportFilter {
+                    customer_id: party.id.clone(),
+                    ..Default::default()
+                },
+            )?;
+            assert!(extract_xlsx_text(&decode(&xlsx_pay)).contains(
+                "Dear Manthan, your account reflects a balance of ₹50,000.00 payable to you. Thank you for your continued trust and support."
+            ));
+
+            // Ensure earlier period (up to 2026-05-31) still reports Receivable ₹50,000.00 despite later payments
+            let pdf_period = customer_export::export_customer_history_pdf(
+                conn,
+                &CustomerHistoryExportFilter {
+                    customer_id: party.id.clone(),
+                    start_date: Some("2026-05-01".into()),
+                    end_date: Some("2026-05-31".into()),
+                    ..Default::default()
+                },
+            )?;
+            let txt_period = extract_pdf_joined_text(&decode(&pdf_period));
+            assert!(txt_period.contains("settle the outstanding balance of Rs. 50,000.00"));
+
+            Ok(())
+        })
+        .unwrap();
+}
