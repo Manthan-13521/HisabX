@@ -1967,12 +1967,12 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
       ...sampleMultiItemSale,
       id: "tx_single_ui",
       txDate: "2026-12-07",
-      amountPaise: 12000,
+      amountPaise: 14160,
       paidAmountPaise: 0,
       transportationCostPaise: 0,
       discountPaise: 0,
-      cgstPaise: 0,
-      sgstPaise: 0,
+      cgstPaise: 1080,
+      sgstPaise: 1080,
       igstPaise: 0,
       subtotalPaise: 12000,
       receiptAttachmentId: null,
@@ -2049,15 +2049,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     // NO tiny Bill Total label under product names
     expect(screen.queryByText(/Bill Total:/i)).toBeNull();
 
-    // Compact summary line shows Subtotal, non-zero charges only, and differentiated Bill Total aligned after last product
-    const summaryWithAllCharges = screen.getByText("Subtotal ₹79.00 · Transport ₹10.00 · Discount -₹5.00 · GST ₹14.22");
-    expect(summaryWithAllCharges).toBeInTheDocument();
-    const p2El = screen.getByText("Product 2");
-    expect(Boolean(p2El.compareDocumentPosition(summaryWithAllCharges) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
-    expect(screen.getAllByText("Bill Total").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText("₹98.22")).toBeInTheDocument();
-
-    // Preserves strictly the 7 existing ledger columns (no Balance column on CustomerDetailPage)
+    // Exact 8-column order including Subtotal before Total (no Balance column on CustomerDetailPage)
     const tableHeaders = screen.getAllByRole("columnheader").map((th) => th.textContent?.trim());
     expect(tableHeaders).toEqual([
       "Date",
@@ -2065,14 +2057,30 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
       "Particulars / Product",
       "Qty",
       "Unit Price",
+      "Subtotal",
       "Total",
       "Receipt",
     ]);
 
-    // Zero-value Transport and Discount are hidden on multiNoExtraTx
-    const summaryZeroExtra = screen.getByText("Subtotal ₹79.00 · GST ₹14.22");
-    expect(summaryZeroExtra).toBeInTheDocument();
+    // Single-product row displays Subtotal (before GST), GST below Subtotal, and bold final Total
+    expect(screen.getByText("₹120.00")).toBeInTheDocument();
+    expect(screen.getByText("GST ₹21.60")).toBeInTheDocument();
+    expect(screen.getByText("₹141.60")).toBeInTheDocument();
+
+    // Multi-product charge rows show individual charges in Subtotal and Bill Total row shows final Total once
+    expect(screen.getByText("Transport")).toBeInTheDocument();
+    expect(screen.getByText("Discount")).toBeInTheDocument();
+    expect(screen.getAllByText("GST").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("-₹5.00")).toBeInTheDocument();
+    expect(screen.getByText("₹10.00")).toBeInTheDocument();
+    expect(screen.getAllByText("₹14.22")).toHaveLength(2);
+    expect(screen.getAllByText("Bill Total")).toHaveLength(2);
+    expect(screen.getByText("₹98.22")).toBeInTheDocument();
     expect(screen.getByText("₹93.22")).toBeInTheDocument();
+
+    const p2El = screen.getByText("Product 2");
+    const billTotals = screen.getAllByText("Bill Total");
+    expect(Boolean(p2El.compareDocumentPosition(billTotals[0]) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
     // Single attachment & reverse action per bill (1 for multiTx + 1 for singleTx + 1 for multiNoExtraTx = 3 total)
     expect(screen.getAllByTitle("Reverse transaction")).toHaveLength(3);
@@ -2082,12 +2090,12 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     expect(screen.queryByText(/^Attach$/i)).toBeNull();
     expect(screen.queryByText(/^View$/i)).toBeNull();
 
-    const attachControls = screen.getAllByTitle("Attach Receipt");
-    expect(attachControls).toHaveLength(2);
+    const uploadControls = screen.getAllByTitle("Upload Receipt");
+    expect(uploadControls).toHaveLength(2);
     expect(screen.getAllByTitle("View Receipt")).toHaveLength(1);
 
     // Selecting a file preserves default compression (keepOriginal = false)
-    const fileInput = attachControls[0].querySelector('input[type="file"]') as HTMLInputElement;
+    const fileInput = uploadControls[0].querySelector('input[type="file"]') as HTMLInputElement;
     expect(fileInput).not.toBeNull();
     const fakeFile = new File(["hello"], "bill.png", { type: "image/png" });
     if (typeof fakeFile.arrayBuffer !== "function") {

@@ -11,15 +11,16 @@ import {
   FileSpreadsheet,
   FileText,
   Loader2,
-  Paperclip,
   Plus,
   RotateCcw,
   Scale,
   Search,
   Trash2,
+  Upload,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import {
+  calcLineAmountPaise,
   downloadExportResult,
   fileToBase64,
   formatDateDDMMYYYY,
@@ -33,7 +34,6 @@ import {
 import {
   buildLedgerDisplayRows,
   resolveDatePreset,
-  txTypeVisuals,
   type DatePresetKey,
 } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
@@ -195,20 +195,20 @@ export function CustomerDetailPage() {
           onClick={() => setViewerAttachmentId(row.receiptAttachmentId!)}
           title="View Receipt"
           aria-label="View Receipt"
-          className="inline-flex items-center justify-center p-1.5 rounded-lg bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/20 transition-colors"
+          className="inline-flex items-center justify-center p-1.5 rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 transition-colors"
         >
           <Eye className="w-3.5 h-3.5" />
         </button>
       ) : (
         <label
-          title={uploadingTxId === row.txId ? "Uploading Receipt..." : "Attach Receipt"}
-          aria-label={uploadingTxId === row.txId ? "Uploading Receipt..." : "Attach Receipt"}
+          title={uploadingTxId === row.txId ? "Uploading Receipt..." : "Upload Receipt"}
+          aria-label={uploadingTxId === row.txId ? "Uploading Receipt..." : "Upload Receipt"}
           className="inline-flex items-center justify-center p-1.5 rounded-lg text-muted hover:text-foreground hover:bg-surface-hover cursor-pointer transition-colors"
         >
           {uploadingTxId === row.txId ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-brand" />
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-foreground" />
           ) : (
-            <Paperclip className="w-3.5 h-3.5" />
+            <Upload className="w-3.5 h-3.5" />
           )}
           <input
             type="file"
@@ -615,13 +615,13 @@ export function CustomerDetailPage() {
         )}
       </div>
 
-      {/* Customer Account Ledger Table — Exact 7 columns (BUSY-inspired grid) */}
-      <div className="bg-surface border border-border rounded-2xl overflow-hidden">
+      {/* Customer Account Ledger Table — Compact 8 columns */}
+      <div className="bg-surface border border-slate-400 dark:border-slate-700 rounded-xl overflow-hidden">
         <div tabIndex={0} role="region" aria-label="Customer account ledger" className="table-wrapper">
           <table className="w-full text-sm text-left border-collapse">
-            <thead className="bg-surface-hover/90 text-[11px] text-muted uppercase tracking-wide border-b-2 border-border">
+            <thead className="bg-slate-100 dark:bg-slate-900/90 text-[11px] text-muted uppercase tracking-wide border-b-2 border-slate-700/80 dark:border-slate-500/80">
               <tr>
-                <th className="px-3 py-2 font-semibold whitespace-nowrap border-r border-border-subtle/80">
+                <th className="px-3 py-2 font-semibold whitespace-nowrap border-r border-slate-300 dark:border-slate-700/80">
                   <button
                     type="button"
                     onClick={() => toggleSort("date")}
@@ -630,7 +630,7 @@ export function CustomerDetailPage() {
                     Date <ArrowUpDown className="w-3 h-3" />
                   </button>
                 </th>
-                <th className="px-3 py-2 font-semibold whitespace-nowrap border-r border-border-subtle/80">
+                <th className="px-3 py-2 font-semibold whitespace-nowrap border-r border-slate-300 dark:border-slate-700/80">
                   <button
                     type="button"
                     onClick={() => toggleSort("type")}
@@ -639,16 +639,19 @@ export function CustomerDetailPage() {
                     Transaction Type <ArrowUpDown className="w-3 h-3" />
                   </button>
                 </th>
-                <th className="px-3 py-2 font-semibold border-r border-border-subtle/80">
+                <th className="px-3 py-2 font-semibold border-r border-slate-300 dark:border-slate-700/80">
                   Particulars / Product
                 </th>
-                <th className="px-3 py-2 font-semibold text-right whitespace-nowrap border-r border-border-subtle/80">
+                <th className="px-3 py-2 font-semibold text-right whitespace-nowrap border-r border-slate-300 dark:border-slate-700/80">
                   Qty
                 </th>
-                <th className="px-3 py-2 font-semibold text-right whitespace-nowrap border-r border-border-subtle/80">
+                <th className="px-3 py-2 font-semibold text-right whitespace-nowrap border-r border-slate-300 dark:border-slate-700/80">
                   Unit Price
                 </th>
-                <th className="px-3 py-2 font-semibold text-right whitespace-nowrap border-r border-border-subtle/80">
+                <th className="px-3 py-2 font-semibold text-right whitespace-nowrap border-r border-slate-300 dark:border-slate-700/80">
+                  Subtotal
+                </th>
+                <th className="px-3 py-2 font-semibold text-right whitespace-nowrap border-r border-slate-300 dark:border-slate-700/80">
                   <button
                     type="button"
                     onClick={() => toggleSort("amount")}
@@ -663,7 +666,7 @@ export function CustomerDetailPage() {
             {txLoading ? (
               <tbody>
                 <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-muted">
+                  <td colSpan={8} className="px-4 py-10 text-center text-muted">
                     <Loader2 className="w-4 h-4 animate-spin inline mr-2 text-brand" />
                     Loading ledger...
                   </td>
@@ -672,7 +675,7 @@ export function CustomerDetailPage() {
             ) : ledgerRows.length === 0 ? (
               <tbody>
                 <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-muted">
+                  <td colSpan={8} className="px-4 py-10 text-center text-muted">
                     No ledger entries matched the current filters.
                   </td>
                 </tr>
@@ -680,44 +683,90 @@ export function CustomerDetailPage() {
             ) : (
               ledgerGroups.map((group, groupIdx) => {
                 const isAlt = groupIdx % 2 === 1;
-                const rowTone = isAlt ? "bg-surface-hover/25" : "bg-surface";
+                const rowTone = isAlt ? "bg-slate-50/70 dark:bg-slate-900/40" : "bg-surface";
                 const isLastGroup = groupIdx === ledgerGroups.length - 1;
-                const bottomTxBorder = isLastGroup ? "" : "border-b-2 border-b-border";
+                const txSeparatorBorder = isLastGroup
+                  ? ""
+                  : "border-b-2 border-b-slate-700/80 dark:border-b-slate-500/80";
+                const colDivider = "border-r border-slate-300 dark:border-slate-700/80";
 
                 if (!group.isMultiItem) {
                   const row = group.rows[0];
-                  const vis = txTypeVisuals(row.tx);
+                  const tx = row.tx;
+                  const items = tx.items ?? [];
+                  const isSingleProduct = items.length === 1;
+                  const taxTotal = (tx.cgstPaise || 0) + (tx.sgstPaise || 0) + (tx.igstPaise || 0);
+
+                  let singleSubtotalDisplay = "—";
+                  const subtotalCharges: string[] = [];
+                  let nonChargeMeta: string[] = [];
+
+                  if (isSingleProduct) {
+                    const it = items[0];
+                    const itemLinePaise = Math.max(
+                      0,
+                      calcLineAmountPaise(it.qtyMilli, it.pricePaise) - (it.discountPaise || 0)
+                    );
+                    const storedSub =
+                      tx.subtotalPaise > 0 || taxTotal > 0 || tx.transportationCostPaise > 0
+                        ? tx.subtotalPaise
+                        : itemLinePaise;
+                    singleSubtotalDisplay = formatRupees(storedSub);
+
+                    if (taxTotal > 0) subtotalCharges.push(`GST ${formatRupees(taxTotal)}`);
+                    if (tx.transportationCostPaise > 0) {
+                      subtotalCharges.push(`Transport ${formatRupees(tx.transportationCostPaise)}`);
+                    }
+                    if (tx.discountPaise > 0) {
+                      subtotalCharges.push(`Discount -${formatRupees(tx.discountPaise)}`);
+                    }
+                    if (it.discountPaise > 0) {
+                      nonChargeMeta.push(`Line disc: -${formatRupees(it.discountPaise)}`);
+                    }
+                    if (tx.paidAmountPaise > 0 && tx.category === "SALE") {
+                      nonChargeMeta.push(
+                        `Paid (${(tx.paymentMethod || "cash").toUpperCase()}): ${formatRupees(tx.paidAmountPaise)}`
+                      );
+                    }
+                    if (tx.linkedInvoiceNumber) nonChargeMeta.push(`Invoice: ${tx.linkedInvoiceNumber}`);
+                    if (tx.referenceNo?.trim()) nonChargeMeta.push(`Ref: ${tx.referenceNo.trim()}`);
+                    if (tx.notes?.trim()) nonChargeMeta.push(tx.notes.trim());
+                  } else {
+                    nonChargeMeta = row.subDetails;
+                  }
+
                   return (
                     <tbody key={group.txId}>
-                      <tr className={`${rowTone} hover:bg-surface-hover/50 align-top ${bottomTxBorder}`}>
-                        <td className="px-3 py-1.5 text-xs text-muted whitespace-nowrap border-r border-border-subtle/80">
+                      <tr className={`${rowTone} hover:bg-surface-hover/50 align-top ${txSeparatorBorder}`}>
+                        <td className={`px-3 py-1.5 text-xs text-muted whitespace-nowrap ${colDivider}`}>
                           {formatDateDDMMYYYY(row.txDate)}
                         </td>
-                        <td className="px-3 py-1.5 whitespace-nowrap border-r border-border-subtle/80">
-                          <TxTypeBadge tx={row.tx} labelOverride={row.txTypeLabel} />
+                        <td className={`px-3 py-1.5 whitespace-nowrap ${colDivider}`}>
+                          <TxTypeBadge tx={tx} labelOverride={row.txTypeLabel} />
                         </td>
-                        <td className="px-3 py-1.5 border-r border-border-subtle/80">
-                          <div className="text-[13px] font-medium text-foreground">{row.particulars}</div>
-                          {row.subDetails.length > 0 && (
-                            <div className="flex flex-wrap gap-1 mt-0.5">
-                              {row.subDetails.map((d, i) => (
-                                <span
-                                  key={i}
-                                  className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/80 border border-border-subtle text-muted"
-                                >
-                                  {d}
-                                </span>
-                              ))}
+                        <td className={`px-3 py-1.5 ${colDivider}`}>
+                          <div className="text-sm font-semibold text-foreground">{row.particulars}</div>
+                          {nonChargeMeta.length > 0 && (
+                            <div className="text-[11px] text-muted mt-0.5 leading-snug">
+                              {nonChargeMeta.join(" · ")}
                             </div>
                           )}
                         </td>
-                        <td className="px-3 py-1.5 text-xs text-right tabular-nums text-foreground whitespace-nowrap border-r border-border-subtle/80">
+                        <td className={`px-3 py-1.5 text-xs text-right tabular-nums text-foreground whitespace-nowrap ${colDivider}`}>
                           {row.qtyDisplay}
                         </td>
-                        <td className="px-3 py-1.5 text-xs text-right tabular-nums text-foreground whitespace-nowrap border-r border-border-subtle/80">
+                        <td className={`px-3 py-1.5 text-xs text-right tabular-nums text-foreground whitespace-nowrap ${colDivider}`}>
                           {row.unitPriceDisplay}
                         </td>
-                        <td className={`px-3 py-1.5 text-[13px] text-right tabular-nums font-semibold whitespace-nowrap border-r border-border-subtle/80 ${vis.amountClass}`}>
+                        <td className={`px-3 py-1.5 text-xs text-right tabular-nums whitespace-nowrap ${colDivider}`}>
+                          <div className="font-medium text-foreground">{singleSubtotalDisplay}</div>
+                          {subtotalCharges.map((line, i) => (
+                            <div key={i} className="text-[11px] text-muted leading-tight">
+                              {line}
+                            </div>
+                          ))}
+                        </td>
+                        <td className={`px-3 py-1.5 text-sm text-right tabular-nums font-bold text-slate-950 dark:text-white whitespace-nowrap ${colDivider}`}>
                           {formatRupees(row.totalPaise)}
                         </td>
                         <td className="px-3 py-1.5 text-right whitespace-nowrap">
@@ -730,20 +779,43 @@ export function CustomerDetailPage() {
 
                 const firstRow = group.rows[0];
                 const tx = firstRow.tx;
-                const vis = txTypeVisuals(tx);
-                const itemsSubtotalPaise = group.rows.reduce((sum, r) => sum + r.totalPaise, 0);
                 const taxTotal = (tx.cgstPaise || 0) + (tx.sgstPaise || 0) + (tx.igstPaise || 0);
-                const chargeSummary: string[] = [`Subtotal ${formatRupees(itemsSubtotalPaise)}`];
+                const chargeRows: Array<{ key: string; label: string; amountText: string }> = [];
                 if (tx.transportationCostPaise > 0) {
-                  chargeSummary.push(`Transport ${formatRupees(tx.transportationCostPaise)}`);
+                  chargeRows.push({
+                    key: `${group.txId}-transport`,
+                    label: "Transport",
+                    amountText: formatRupees(tx.transportationCostPaise),
+                  });
                 }
                 if (tx.discountPaise > 0) {
-                  chargeSummary.push(`Discount -${formatRupees(tx.discountPaise)}`);
+                  chargeRows.push({
+                    key: `${group.txId}-discount`,
+                    label: "Discount",
+                    amountText: `-${formatRupees(tx.discountPaise)}`,
+                  });
                 }
                 if (taxTotal > 0) {
-                  chargeSummary.push(`GST ${formatRupees(taxTotal)}`);
+                  chargeRows.push({
+                    key: `${group.txId}-gst`,
+                    label: "GST",
+                    amountText: formatRupees(taxTotal),
+                  });
                 }
-                const blockRowSpan = group.rows.length + 1;
+
+                const summaryMeta: string[] = [];
+                if (tx.paidAmountPaise > 0 && tx.category === "SALE") {
+                  summaryMeta.push(
+                    `Paid (${(tx.paymentMethod || "cash").toUpperCase()}): ${formatRupees(tx.paidAmountPaise)}`
+                  );
+                }
+                if (tx.linkedInvoiceNumber) summaryMeta.push(`Invoice: ${tx.linkedInvoiceNumber}`);
+                if (tx.referenceNo?.trim()) summaryMeta.push(`Ref: ${tx.referenceNo.trim()}`);
+                if (tx.notes?.trim()) summaryMeta.push(tx.notes.trim());
+
+                const blockRowSpan = group.rows.length + chargeRows.length + 1;
+                const blockBorderLeft = "border-l-2 border-l-slate-900 dark:border-l-slate-200";
+                const innerItemDivider = "border-t border-slate-200 dark:border-slate-800";
 
                 return (
                   <tbody key={group.txId} className={rowTone}>
@@ -751,13 +823,13 @@ export function CustomerDetailPage() {
                       <tr
                         key={row.key}
                         className={`hover:bg-surface-hover/40 align-top transition-colors ${
-                          itemIdx > 0 ? "border-t border-border-subtle/60" : ""
+                          itemIdx > 0 ? innerItemDivider : ""
                         }`}
                       >
                         {itemIdx === 0 && (
                           <td
                             rowSpan={blockRowSpan}
-                            className={`px-3 py-1.5 text-xs text-muted whitespace-nowrap align-top border-r border-border-subtle/80 border-l-2 border-l-brand/50 ${bottomTxBorder}`}
+                            className={`px-3 py-1.5 text-xs text-muted whitespace-nowrap align-top ${colDivider} ${blockBorderLeft} ${txSeparatorBorder}`}
                           >
                             {formatDateDDMMYYYY(row.txDate)}
                           </td>
@@ -765,78 +837,64 @@ export function CustomerDetailPage() {
                         {itemIdx === 0 && (
                           <td
                             rowSpan={blockRowSpan}
-                            className={`px-3 py-1.5 whitespace-nowrap align-top border-r border-border-subtle/80 ${bottomTxBorder}`}
+                            className={`px-3 py-1.5 whitespace-nowrap align-top ${colDivider} ${txSeparatorBorder}`}
                           >
-                            <TxTypeBadge tx={row.tx} labelOverride={row.txTypeLabel} />
+                            <TxTypeBadge tx={tx} labelOverride={row.txTypeLabel} />
                           </td>
                         )}
-                        <td className="px-3 py-1 border-r border-border-subtle/80">
-                          <div className="text-xs font-medium text-foreground">{row.particulars}</div>
+                        <td className={`px-3 py-1 ${colDivider}`}>
+                          <div className="text-[13.5px] font-semibold text-foreground">{row.particulars}</div>
                           {row.subDetails.length > 0 && (
-                            <div className="flex flex-wrap gap-1 mt-0.5">
-                              {row.subDetails.map((d, i) => (
-                                <span
-                                  key={i}
-                                  className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/70 border border-border-subtle text-muted"
-                                >
-                                  {d}
-                                </span>
-                              ))}
+                            <div className="text-[11px] text-muted mt-0.5 leading-snug">
+                              {row.subDetails.join(" · ")}
                             </div>
                           )}
                         </td>
-                        <td className="px-3 py-1 text-xs text-right tabular-nums text-muted whitespace-nowrap border-r border-border-subtle/80">
+                        <td className={`px-3 py-1 text-xs text-right tabular-nums text-foreground whitespace-nowrap ${colDivider}`}>
                           {row.qtyDisplay}
                         </td>
-                        <td className="px-3 py-1 text-xs text-right tabular-nums text-muted whitespace-nowrap border-r border-border-subtle/80">
+                        <td className={`px-3 py-1 text-xs text-right tabular-nums text-foreground whitespace-nowrap ${colDivider}`}>
                           {row.unitPriceDisplay}
                         </td>
-                        <td className="px-3 py-1 text-xs text-right tabular-nums font-medium text-foreground whitespace-nowrap border-r border-border-subtle/80">
+                        <td className={`px-3 py-1 text-xs text-right tabular-nums font-medium text-foreground whitespace-nowrap ${colDivider}`}>
                           {formatRupees(row.totalPaise)}
                         </td>
+                        <td className={`px-3 py-1 text-xs text-right whitespace-nowrap ${colDivider}`} />
                         {itemIdx === 0 && (
                           <td
                             rowSpan={blockRowSpan}
-                            className={`px-3 py-1.5 text-right whitespace-nowrap align-top ${bottomTxBorder}`}
+                            className={`px-3 py-1.5 text-right whitespace-nowrap align-top ${txSeparatorBorder}`}
                           >
                             {renderReceiptActions(row)}
                           </td>
                         )}
                       </tr>
                     ))}
-                    <tr className={`bg-surface-hover/50 border-t border-border-subtle ${bottomTxBorder}`}>
-                      <td colSpan={3} className="px-3 py-1.5 border-r border-border-subtle/80">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted">
-                          <span className="font-medium text-foreground/80">{chargeSummary.join(" · ")}</span>
-                          {tx.paidAmountPaise > 0 && tx.category === "SALE" && (
-                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/80 border border-border-subtle text-muted">
-                              Paid ({(tx.paymentMethod || "cash").toUpperCase()}): {formatRupees(tx.paidAmountPaise)}
-                            </span>
-                          )}
-                          {tx.linkedInvoiceNumber && (
-                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/80 border border-border-subtle text-muted">
-                              Invoice: {tx.linkedInvoiceNumber}
-                            </span>
-                          )}
-                          {tx.referenceNo?.trim() && (
-                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/80 border border-border-subtle text-muted">
-                              Ref: {tx.referenceNo.trim()}
-                            </span>
-                          )}
-                          {tx.notes?.trim() && (
-                            <span className="inline-block text-[11px] px-1.5 py-0.5 rounded bg-background/80 border border-border-subtle text-muted">
-                              {tx.notes.trim()}
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-3 py-1.5 text-right whitespace-nowrap border-r border-border-subtle/80">
-                        <span className="text-[11px] font-semibold uppercase tracking-wide text-muted mr-1.5">
+                    {chargeRows.map((ch) => (
+                      <tr key={ch.key} className={innerItemDivider}>
+                        <td className={`px-3 py-1 text-xs text-muted ${colDivider}`}>{ch.label}</td>
+                        <td className={`px-3 py-1 ${colDivider}`} />
+                        <td className={`px-3 py-1 ${colDivider}`} />
+                        <td className={`px-3 py-1 text-xs text-right tabular-nums text-muted whitespace-nowrap ${colDivider}`}>
+                          {ch.amountText}
+                        </td>
+                        <td className={`px-3 py-1 ${colDivider}`} />
+                      </tr>
+                    ))}
+                    <tr className={`bg-slate-100/90 dark:bg-slate-800/70 border-t border-slate-300 dark:border-slate-700 ${txSeparatorBorder}`}>
+                      <td className={`px-3 py-1.5 ${colDivider}`}>
+                        <span className="text-xs font-bold uppercase tracking-wide text-slate-900 dark:text-slate-100">
                           Bill Total
                         </span>
-                        <span className={`text-[13px] font-bold tabular-nums ${vis.amountClass}`}>
-                          {formatRupees(tx.amountPaise)}
-                        </span>
+                        {summaryMeta.length > 0 && (
+                          <span className="ml-2 text-[11px] text-muted">{summaryMeta.join(" · ")}</span>
+                        )}
+                      </td>
+                      <td className={`px-3 py-1.5 ${colDivider}`} />
+                      <td className={`px-3 py-1.5 ${colDivider}`} />
+                      <td className={`px-3 py-1.5 ${colDivider}`} />
+                      <td className={`px-3 py-1.5 text-sm text-right tabular-nums font-bold text-slate-950 dark:text-white whitespace-nowrap ${colDivider}`}>
+                        {formatRupees(tx.amountPaise)}
                       </td>
                     </tr>
                   </tbody>
