@@ -758,6 +758,34 @@ export interface TrendPoint {
   netProfitPaise: number;
 }
 
+export type SalesTrendGranularity = "daily" | "weekly" | "monthly" | "yearly";
+
+export interface SalesTrendBucket {
+  key: string;
+  label: string;
+  rangeLabel: string;
+  grossSalesPaise: number;
+  salesReturnsPaise: number;
+  netSalesPaise: number;
+  salesCount: number;
+  returnsCount: number;
+}
+
+export interface SalesTrendsResponse {
+  granularity: SalesTrendGranularity;
+  periodLabel: string;
+  startDate: string;
+  endDate: string;
+  financialYearStartMonth: number;
+  totalNetSalesPaise: number;
+  totalGrossSalesPaise: number;
+  totalReturnsPaise: number;
+  totalSalesCount: number;
+  totalReturnsCount: number;
+  queryDurationUs: number;
+  buckets: SalesTrendBucket[];
+}
+
 export interface ProductStatPoint {
   name: string;
   totalRevenuePaise: number;
@@ -1264,6 +1292,8 @@ export const ipc = {
     authedInvoke<DashboardStatsResponse>("cmd_get_dashboard_stats", { filter }),
   getAnalysis: (filter: DateRangeFilter = {}) =>
     authedInvoke<AnalysisResponse>("cmd_get_analysis", { filter }),
+  getSalesTrends: (granularity: SalesTrendGranularity) =>
+    authedInvoke<SalesTrendsResponse>("cmd_get_sales_trends", { granularity }),
   getTrialBalance: (asOfDate?: string) =>
     authedInvoke<TrialBalanceResponse>("cmd_get_trial_balance", { asOfDate }),
 
@@ -1784,6 +1814,26 @@ export interface MaintenanceStatusView {
   startedAt?: string | null;
   updatedAt: string;
   completedAt?: string | null;
+}
+
+export function formatCompactINR(paise: number): string {
+  if (!Number.isFinite(paise) || paise === 0) return "₹0";
+  const sign = paise < 0 ? "-" : "";
+  const absRupees = Math.abs(paise) / 100;
+  const trimDec = (n: number, digits: number) =>
+    n.toFixed(digits).replace(/\.?0+$/, "");
+
+  if (absRupees >= 10_000_000) {
+    return `${sign}₹${trimDec(absRupees / 10_000_000, 2)}Cr`;
+  }
+  if (absRupees >= 100_000) {
+    return `${sign}₹${trimDec(absRupees / 100_000, 2)}L`;
+  }
+  if (absRupees >= 1_000) {
+    return `${sign}₹${trimDec(absRupees / 1_000, 1)}K`;
+  }
+  const whole = Math.abs(paise) % 100 === 0;
+  return `${sign}₹${whole ? Math.round(absRupees).toString() : absRupees.toFixed(2)}`;
 }
 
 export function formatBytes(bytes: number): string {

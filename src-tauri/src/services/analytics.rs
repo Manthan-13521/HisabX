@@ -3,7 +3,8 @@
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AnalysisResponse, CustomerBalancePoint, DashboardStatsResponse, DateRangeFilter,
-    ExpenseFilter, ProductStatPoint, TransactionFilter, TrendPoint,
+    ExpenseFilter, ProductStatPoint, SalesTrendBucket, SalesTrendsResponse, TransactionFilter,
+    TrendPoint,
 };
 use crate::services::accounting::{
     get_cash_disbursements, get_cash_flow, get_expense_accrual, get_profit_and_loss,
@@ -12,7 +13,11 @@ use crate::services::expenses::list_expenses;
 use crate::services::labour::get_labour_list;
 use crate::services::ledger::list_transactions;
 use crate::services::{ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms};
-use rusqlite::Connection;
+use chrono::{Datelike, Duration, NaiveDate, Utc};
+use chrono_tz::Asia::Kolkata;
+use rusqlite::{params, Connection};
+use std::collections::HashMap;
+use std::time::Instant;
 
 fn date_bounds(filter: &DateRangeFilter) -> AppResult<(Option<i64>, Option<i64>)> {
     let s = filter.start_date.as_deref().map(str::trim).filter(|v| !v.is_empty());
@@ -477,5 +482,340 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
         top_products,
         expense_summary,
         payroll_summary,
+    })
+}
+
+fn shift_year_month(year: i32, month: i32, delta_months: i32) -> (i32, u32) {
+    let total = year * 12 + (month - 1) + delta_months;
+    let ny = total.div_euclid(12);
+    let nm = total.rem_euclid(12) + 1;
+    (ny, nm as u32)
+}
+
+fn month_short(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    }
+}
+
+fn month_full(month: u32) -> &'static str {
+    match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        _ => "December",
+    }
+}
+
+fn last_day_of_month(year: i32, month: u32) -> NaiveDate {
+    let (ny, nm) = shift_year_month(year, month as i32, 1);
+    NaiveDate::from_ymd_opt(ny, nm, 1)
+        .expect("valid next month")
+        - Duration::days(1)
+}
+
+pub fn get_sales_trends(conn: &Connection, granularity: &str) -> AppResult<SalesTrendsResponse> {
+    let today_ist = Utc::now().with_timezone(&Kolkata).date_naive();
+    get_sales_trends_as_of(conn, granularity, today_ist)
+}
+
+pub fn get_sales_trends_as_of(
+    conn: &Connection,
+    granularity: &str,
+    today: NaiveDate,
+) -> AppResult<SalesTrendsResponse> {
+    let t0 = Instant::now();
+    let mode = granularity.trim().to_ascii_lowercase();
+    let fy_start: i64 = conn
+        .query_row(
+            "SELECT financial_year_start_month FROM business_profile WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(4)
+        .clamp(1, 12);
+
+    let (period_label, start_date, end_date, buckets) = match mode.as_str() {
+        "daily" => {
+            let start = today - Duration::days(6);
+            let end = today;
+            let s_str = start.format("%Y-%m-%d").to_string();
+            let e_str = end.format("%Y-%m-%d").to_string();
+            let mut by_day: HashMap<String, (i64, i64, i64, i64, i64)> = HashMap::with_capacity(7);
+            let mut stmt = conn.prepare(
+                "SELECT summary_date, gross_sales_paise, sales_returns_paise, net_sales_paise, sales_count, returns_count
+                 FROM sales_daily_summaries
+                 WHERE summary_date >= ?1 AND summary_date <= ?2",
+            )?;
+            for r in stmt.query_map(params![&s_str, &e_str], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })? {
+                let (d, g, sr, ns, sc, rc) = r?;
+                by_day.insert(d, (g, sr, ns, sc, rc));
+            }
+
+            let mut out = Vec::with_capacity(7);
+            for offset in 0..7 {
+                let d = start + Duration::days(offset);
+                let key = d.format("%Y-%m-%d").to_string();
+                let (g, sr, ns, sc, rc) = by_day.get(&key).copied().unwrap_or((0, 0, 0, 0, 0));
+                out.push(SalesTrendBucket {
+                    key,
+                    label: format!("{:02} {}", d.day(), month_short(d.month())),
+                    range_label: d.format("%d-%m-%Y").to_string(),
+                    gross_sales_paise: g,
+                    sales_returns_paise: sr,
+                    net_sales_paise: ns,
+                    sales_count: sc,
+                    returns_count: rc,
+                });
+            }
+            ("Last 7 days".to_string(), s_str, e_str, out)
+        }
+        "weekly" => {
+            let start = today - Duration::days(27);
+            let end = today;
+            let s_str = start.format("%Y-%m-%d").to_string();
+            let e_str = end.format("%Y-%m-%d").to_string();
+            let mut rows: Vec<(NaiveDate, i64, i64, i64, i64, i64)> = Vec::with_capacity(28);
+            let mut stmt = conn.prepare(
+                "SELECT summary_date, gross_sales_paise, sales_returns_paise, net_sales_paise, sales_count, returns_count
+                 FROM sales_daily_summaries
+                 WHERE summary_date >= ?1 AND summary_date <= ?2",
+            )?;
+            for r in stmt.query_map(params![&s_str, &e_str], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })? {
+                let (d_str, g, sr, ns, sc, rc) = r?;
+                if let Ok(d) = NaiveDate::parse_from_str(&d_str, "%Y-%m-%d") {
+                    rows.push((d, g, sr, ns, sc, rc));
+                }
+            }
+
+            let mut out = Vec::with_capacity(4);
+            for w in 0..4 {
+                let ws = start + Duration::days(w * 7);
+                let we = ws + Duration::days(6);
+                let (mut g, mut sr, mut ns, mut sc, mut rc) = (0i64, 0i64, 0i64, 0i64, 0i64);
+                for (d, dg, dsr, dns, dsc, drc) in &rows {
+                    if *d >= ws && *d <= we {
+                        g += *dg;
+                        sr += *dsr;
+                        ns += *dns;
+                        sc += *dsc;
+                        rc += *drc;
+                    }
+                }
+                let label = if ws.month() == we.month() {
+                    format!("{:02}–{:02} {}", ws.day(), we.day(), month_short(we.month()))
+                } else {
+                    format!(
+                        "{:02} {}–{:02} {}",
+                        ws.day(),
+                        month_short(ws.month()),
+                        we.day(),
+                        month_short(we.month())
+                    )
+                };
+                out.push(SalesTrendBucket {
+                    key: ws.format("%Y-%m-%d").to_string(),
+                    label,
+                    range_label: format!("{} to {}", ws.format("%d-%m-%Y"), we.format("%d-%m-%Y")),
+                    gross_sales_paise: g,
+                    sales_returns_paise: sr,
+                    net_sales_paise: ns,
+                    sales_count: sc,
+                    returns_count: rc,
+                });
+            }
+            ("Last 4 weeks".to_string(), s_str, e_str, out)
+        }
+        "monthly" => {
+            let (sy, sm) = shift_year_month(today.year(), today.month() as i32, -11);
+            let start = NaiveDate::from_ymd_opt(sy, sm, 1).expect("valid start month");
+            let end = last_day_of_month(today.year(), today.month());
+            let s_str = start.format("%Y-%m-%d").to_string();
+            let e_str = end.format("%Y-%m-%d").to_string();
+            let mut by_ym: HashMap<String, (i64, i64, i64, i64, i64)> = HashMap::with_capacity(12);
+            let mut stmt = conn.prepare(
+                "SELECT substr(summary_date, 1, 7) AS ym,
+                        COALESCE(SUM(gross_sales_paise), 0),
+                        COALESCE(SUM(sales_returns_paise), 0),
+                        COALESCE(SUM(net_sales_paise), 0),
+                        COALESCE(SUM(sales_count), 0),
+                        COALESCE(SUM(returns_count), 0)
+                 FROM sales_daily_summaries
+                 WHERE summary_date >= ?1 AND summary_date <= ?2
+                 GROUP BY ym",
+            )?;
+            for r in stmt.query_map(params![&s_str, &e_str], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })? {
+                let (ym, g, sr, ns, sc, rc) = r?;
+                by_ym.insert(ym, (g, sr, ns, sc, rc));
+            }
+
+            let mut out = Vec::with_capacity(12);
+            for offset in 0..12 {
+                let (my, mm) = shift_year_month(sy, sm as i32, offset);
+                let key = format!("{my:04}-{mm:02}");
+                let (g, sr, ns, sc, rc) = by_ym.get(&key).copied().unwrap_or((0, 0, 0, 0, 0));
+                out.push(SalesTrendBucket {
+                    key,
+                    label: format!("{} '{:02}", month_short(mm), my.rem_euclid(100)),
+                    range_label: format!("{} {:04}", month_full(mm), my),
+                    gross_sales_paise: g,
+                    sales_returns_paise: sr,
+                    net_sales_paise: ns,
+                    sales_count: sc,
+                    returns_count: rc,
+                });
+            }
+            ("Last 12 months".to_string(), s_str, e_str, out)
+        }
+        "yearly" => {
+            let curr_fy = if i64::from(today.month()) >= fy_start {
+                today.year()
+            } else {
+                today.year() - 1
+            };
+            let first_fy = curr_fy - 9;
+            let start = NaiveDate::from_ymd_opt(first_fy, fy_start as u32, 1).expect("valid fy start");
+            let end = NaiveDate::from_ymd_opt(curr_fy + 1, fy_start as u32, 1)
+                .expect("valid fy end")
+                - Duration::days(1);
+            let s_str = start.format("%Y-%m-%d").to_string();
+            let e_str = end.format("%Y-%m-%d").to_string();
+
+            let mut by_fy: HashMap<i32, (i64, i64, i64, i64, i64)> = HashMap::with_capacity(10);
+            let mut stmt = conn.prepare(
+                "SELECT substr(summary_date, 1, 7) AS ym,
+                        COALESCE(SUM(gross_sales_paise), 0),
+                        COALESCE(SUM(sales_returns_paise), 0),
+                        COALESCE(SUM(net_sales_paise), 0),
+                        COALESCE(SUM(sales_count), 0),
+                        COALESCE(SUM(returns_count), 0)
+                 FROM sales_daily_summaries
+                 WHERE summary_date >= ?1 AND summary_date <= ?2
+                 GROUP BY ym",
+            )?;
+            for r in stmt.query_map(params![&s_str, &e_str], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })? {
+                let (ym, g, sr, ns, sc, rc) = r?;
+                if ym.len() == 7 {
+                    if let (Ok(y), Ok(m)) = (ym[0..4].parse::<i32>(), ym[5..7].parse::<i64>()) {
+                        let fy = if m >= fy_start { y } else { y - 1 };
+                        let acc = by_fy.entry(fy).or_insert((0, 0, 0, 0, 0));
+                        acc.0 += g;
+                        acc.1 += sr;
+                        acc.2 += ns;
+                        acc.3 += sc;
+                        acc.4 += rc;
+                    }
+                }
+            }
+
+            let mut out = Vec::with_capacity(10);
+            for fy in first_fy..=curr_fy {
+                let fs = NaiveDate::from_ymd_opt(fy, fy_start as u32, 1).expect("valid fy fs");
+                let fe = NaiveDate::from_ymd_opt(fy + 1, fy_start as u32, 1)
+                    .expect("valid fy fe")
+                    - Duration::days(1);
+                let (g, sr, ns, sc, rc) = by_fy.get(&fy).copied().unwrap_or((0, 0, 0, 0, 0));
+                let (key, label) = if fy_start == 1 {
+                    (format!("{fy:04}"), format!("{fy:04}"))
+                } else {
+                    (
+                        format!("FY {fy:04}-{:02}", (fy + 1).rem_euclid(100)),
+                        format!("FY '{:02}–{:02}", fy.rem_euclid(100), (fy + 1).rem_euclid(100)),
+                    )
+                };
+                out.push(SalesTrendBucket {
+                    key,
+                    label,
+                    range_label: format!("{} to {}", fs.format("%d-%m-%Y"), fe.format("%d-%m-%Y")),
+                    gross_sales_paise: g,
+                    sales_returns_paise: sr,
+                    net_sales_paise: ns,
+                    sales_count: sc,
+                    returns_count: rc,
+                });
+            }
+            ("Last 10 years".to_string(), s_str, e_str, out)
+        }
+        other => {
+            return Err(AppError::Validation(format!(
+                "Invalid sales trends granularity '{other}'. Expected daily, weekly, monthly, or yearly."
+            )));
+        }
+    };
+
+    let total_gross_sales_paise = buckets.iter().map(|b| b.gross_sales_paise).sum();
+    let total_returns_paise = buckets.iter().map(|b| b.sales_returns_paise).sum();
+    let total_net_sales_paise = buckets.iter().map(|b| b.net_sales_paise).sum();
+    let total_sales_count = buckets.iter().map(|b| b.sales_count).sum();
+    let total_returns_count = buckets.iter().map(|b| b.returns_count).sum();
+
+    Ok(SalesTrendsResponse {
+        granularity: mode,
+        period_label,
+        start_date,
+        end_date,
+        financial_year_start_month: fy_start,
+        total_net_sales_paise,
+        total_gross_sales_paise,
+        total_returns_paise,
+        total_sales_count,
+        total_returns_count,
+        query_duration_us: t0.elapsed().as_micros() as u64,
+        buckets,
     })
 }

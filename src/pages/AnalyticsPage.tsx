@@ -13,8 +13,10 @@ import {
 import { useAuth } from "../lib/auth";
 import { ExportActionButtons } from "../components/ExportActionButtons";
 import { DateInput } from "../components/DateInput";
+import { SalesTrendsTab } from "../components/SalesTrendsTab";
 
 type TabId =
+  | "trends"
   | "overview"
   | "pnl"
   | "cashflow"
@@ -24,6 +26,7 @@ type TabId =
   | "sales";
 
 const TABS: { id: TabId; label: string }[] = [
+  { id: "trends", label: "Sales Trends" },
   { id: "overview", label: "Business Overview" },
   { id: "pnl", label: "Profit & Loss" },
   { id: "cashflow", label: "Cash Flow" },
@@ -38,7 +41,7 @@ export function AnalyticsPage() {
   const { profile } = useAuth();
   const fyStart = profile?.financialYearStartMonth || 4;
 
-  const [activeTab, setActiveTab] = useState<TabId>("overview");
+  const [activeTab, setActiveTab] = useState<TabId>("trends");
   const [datePreset, setDatePreset] = useState<DatePresetKey>("this_fy");
   const localToday = localTodayDate();
   const currentCalYear = Number(localToday.slice(0, 4));
@@ -74,14 +77,18 @@ export function AnalyticsPage() {
     };
   }, [datePreset, customStart, customEnd, fyStart, selectedFyYear, selectedCalYear, localToday]);
 
+  const isTrendsTab = activeTab === "trends";
+
   const { data, isLoading } = useQuery({
     queryKey: ["hisab-analysis", dateRange],
     queryFn: () => ipc.getAnalysis(dateRange),
+    enabled: !isTrendsTab,
   });
 
   const { data: tb } = useQuery({
     queryKey: ["trial-balance-check", dateRange.endDate],
     queryFn: () => ipc.getTrialBalance(dateRange.endDate),
+    enabled: !isTrendsTab,
   });
 
   return (
@@ -94,7 +101,8 @@ export function AnalyticsPage() {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        {!isTrendsTab && (
+          <div className="flex flex-wrap items-center gap-2">
           <select
             aria-label="Analysis period"
             value={datePreset}
@@ -157,10 +165,11 @@ export function AnalyticsPage() {
                 : ipc.exportAnalysisPdf({ section: activeTab, ...dateRange })
             }
           />
-        </div>
+          </div>
+        )}
       </div>
 
-      {datePreset === "custom" && (
+      {!isTrendsTab && datePreset === "custom" && (
         <div className="flex gap-3 p-3 rounded-xl bg-surface border border-border text-xs">
           <DateInput
             value={customStart}
@@ -205,7 +214,11 @@ export function AnalyticsPage() {
         })}
       </div>
 
-      {isLoading || !data ? (
+      {isTrendsTab ? (
+        <div role="tabpanel" aria-labelledby="tab-trends">
+          <SalesTrendsTab />
+        </div>
+      ) : isLoading || !data ? (
         <div className="p-12 flex items-center justify-center gap-2 text-sm text-muted">
           <Loader2 className="w-4 h-4 animate-spin text-brand" /> Loading financial analysis...
         </div>

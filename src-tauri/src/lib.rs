@@ -725,6 +725,20 @@ fn cmd_get_analysis(
 }
 
 #[tauri::command]
+fn cmd_get_sales_trends(
+    token: String,
+    granularity: String,
+    state: tauri::State<AppState>,
+) -> Result<SalesTrendsResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            analytics::get_sales_trends(conn, &granularity)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
 fn cmd_get_trial_balance(
     token: String,
     as_of_date: Option<String>,
@@ -2035,6 +2049,7 @@ pub fn run() {
             cmd_reverse_labour_advance,
             cmd_get_dashboard_stats,
             cmd_get_analysis,
+            cmd_get_sales_trends,
             cmd_get_trial_balance,
             cmd_store_attachment_base64,
             cmd_get_attachment_preview,

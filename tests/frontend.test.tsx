@@ -556,6 +556,39 @@ function installDefaultInvokeMocks() {
             createdAt: "2026-12-03T10:05:00Z",
           },
         ]);
+      case "cmd_get_sales_trends": {
+        const g = (args as { granularity?: string })?.granularity ?? "daily";
+        const presets: Record<string, { label: string; buckets: number; net: number }> = {
+          daily: { label: "Last 7 days", buckets: 7, net: 45_234_782 },
+          weekly: { label: "Last 4 weeks", buckets: 4, net: 1_250_000_000 },
+          monthly: { label: "Last 12 months", buckets: 12, net: 25_000_000 },
+          yearly: { label: "Last 10 years", buckets: 10, net: 4_500_000 },
+        };
+        const p = presets[g] ?? presets.daily;
+        return Promise.resolve({
+          granularity: g,
+          periodLabel: p.label,
+          startDate: "2026-12-04",
+          endDate: "2026-12-10",
+          financialYearStartMonth: 4,
+          totalNetSalesPaise: p.net,
+          totalGrossSalesPaise: p.net,
+          totalReturnsPaise: 0,
+          totalSalesCount: p.buckets,
+          totalReturnsCount: 0,
+          queryDurationUs: 120,
+          buckets: Array.from({ length: p.buckets }, (_, idx) => ({
+            key: `b-${idx}`,
+            label: `P${idx + 1}`,
+            rangeLabel: `Range ${idx + 1}`,
+            grossSalesPaise: idx === p.buckets - 1 ? p.net : 0,
+            salesReturnsPaise: 0,
+            netSalesPaise: idx === p.buckets - 1 ? p.net : 0,
+            salesCount: idx === p.buckets - 1 ? 1 : 0,
+            returnsCount: 0,
+          })),
+        });
+      }
       case "cmd_get_analysis":
         return Promise.resolve({
           startDate: "2026-04-01",
@@ -1697,6 +1730,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
 
   it("renders Financial Year (FY) and This Year presets on AnalyticsPage and passes FY/CY boundaries", async () => {
     wrap(<AnalyticsPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Business Overview" }));
     const periodSelect = await screen.findByLabelText("Analysis period");
     expect(screen.getByRole("option", { name: /Financial Year \(FY\)/i })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: /This Year \(Jan–Dec\)/i })).toBeInTheDocument();
@@ -1816,6 +1850,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     });
 
     wrap(<AnalyticsPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Business Overview" }));
     expect(await screen.findByText("Net Revenue")).toBeInTheDocument();
     expect(screen.queryByText(/Sales \+ Recoveries/i)).toBeNull();
     expect(screen.getByText(/Net Profit \(Incomplete — Missing Cost\)/i)).toBeInTheDocument();
@@ -2106,5 +2141,97 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     fireEvent.change(fileInput, { target: { files: [fakeFile] } });
     await waitFor(() => expect(attachedReceiptCalled).toBe(true));
     expect(capturedKeepOriginal).toBe(false);
+  });
+
+  it("Sales Trends is first/default tab in Business Analysis, skips heavy get_analysis, hides accounting filters, and formats INR accurately", async () => {
+    const { formatCompactINR } = await import("../src/lib/ipc");
+    expect(formatCompactINR(4_500_000)).toBe("₹45K");
+    expect(formatCompactINR(25_000_000)).toBe("₹2.5L");
+    expect(formatCompactINR(45_234_782)).toBe("₹4.52L");
+    expect(formatCompactINR(1_250_000_000)).toBe("₹1.25Cr");
+    expect(formatCompactINR(125_000_000)).toBe("₹12.5L");
+    expect(formatCompactINR(-1_250_000)).toBe("-₹12.5K");
+    expect(formatCompactINR(0)).toBe("₹0");
+
+    invokeMock.mockClear();
+    wrap(<AnalyticsPage />);
+
+    const tabs = await screen.findAllByRole("tab");
+    expect(tabs[0]).toHaveTextContent("Sales Trends");
+    expect(tabs[0]).toHaveAttribute("aria-selected", "true");
+    expect(tabs.map((t) => t.textContent)).toEqual([
+      "Sales Trends",
+      "Business Overview",
+      "Profit & Loss",
+      "Cash Flow",
+      "Customer Balances",
+      "Expenses",
+      "Payroll",
+      "Sales Analysis",
+    ]);
+
+    expect(await screen.findByText("Total sales · Last 7 days")).toBeInTheDocument();
+    expect(screen.getByText("₹4.52L")).toBeInTheDocument();
+    expect(screen.getByTitle(/₹4,52,347\.82/)).toBeInTheDocument();
+
+    // Accounting period filters & exports hidden on Sales Trends; heavy get_analysis NOT called
+    expect(screen.queryByLabelText("Analysis period")).toBeNull();
+    expect(invokeMock.mock.calls.filter((c) => c[0] === "cmd_get_analysis")).toHaveLength(0);
+    expect(invokeMock.mock.calls.filter((c) => c[0] === "cmd_get_sales_trends")).toHaveLength(1);
+
+    // Switch through Weekly, Monthly, Yearly
+    fireEvent.click(screen.getByRole("button", { name: "Weekly" }));
+    expect(await screen.findByText("Total sales · Last 4 weeks")).toBeInTheDocument();
+    expect(screen.getByText("₹1.25Cr")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Monthly" }));
+    expect(await screen.findByText("Total sales · Last 12 months")).toBeInTheDocument();
+    expect(screen.getByText("₹2.5L")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Yearly" }));
+    expect(await screen.findByText("Total sales · Last 10 years")).toBeInTheDocument();
+    expect(screen.getByText("₹45K")).toBeInTheDocument();
+
+    // Switching to Business Overview brings back period filter and runs cmd_get_analysis
+    fireEvent.click(screen.getByRole("tab", { name: "Business Overview" }));
+    expect(await screen.findByLabelText("Analysis period")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(invokeMock.mock.calls.some((c) => c[0] === "cmd_get_analysis")).toBe(true),
+    );
+
+    // Negative net sales & zero-sales periods render safely in fresh Sales Trends view
+    const baseImpl = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, args: unknown) => {
+      if (cmd === "cmd_get_sales_trends") {
+        return {
+          granularity: "daily",
+          periodLabel: "Last 7 days",
+          startDate: "2026-12-04",
+          endDate: "2026-12-10",
+          financialYearStartMonth: 4,
+          totalNetSalesPaise: -2_500_000,
+          totalGrossSalesPaise: 1_000_000,
+          totalReturnsPaise: 3_500_000,
+          totalSalesCount: 1,
+          totalReturnsCount: 1,
+          queryDurationUs: 85,
+          buckets: [
+            {
+              key: "2026-12-10",
+              label: "10 Dec",
+              rangeLabel: "10-12-2026",
+              grossSalesPaise: 1_000_000,
+              salesReturnsPaise: 3_500_000,
+              netSalesPaise: -2_500_000,
+              salesCount: 1,
+              returnsCount: 1,
+            },
+          ],
+        };
+      }
+      return baseImpl(cmd, args);
+    });
+    wrap(<AnalyticsPage />);
+    expect(await screen.findByText("-₹25K")).toBeInTheDocument();
   });
 });

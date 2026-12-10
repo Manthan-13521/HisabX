@@ -116,6 +116,7 @@ export function PartyLedgerCleanupModal({
       void qc.invalidateQueries({ queryKey: ["customer-data-status", customerId] });
       void qc.invalidateQueries({ queryKey: ["maintenance-status"] });
       void qc.invalidateQueries({ queryKey: ["hisab-analysis"] });
+      void qc.invalidateQueries({ queryKey: ["sales-trends"] });
       void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
       onClose();
     },

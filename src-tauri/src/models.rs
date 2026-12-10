@@ -930,6 +930,36 @@ pub struct TrendPoint {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SalesTrendBucket {
+    pub key: String,
+    pub label: String,
+    pub range_label: String,
+    pub gross_sales_paise: i64,
+    pub sales_returns_paise: i64,
+    pub net_sales_paise: i64,
+    pub sales_count: i64,
+    pub returns_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SalesTrendsResponse {
+    pub granularity: String,
+    pub period_label: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub financial_year_start_month: i64,
+    pub total_net_sales_paise: i64,
+    pub total_gross_sales_paise: i64,
+    pub total_returns_paise: i64,
+    pub total_sales_count: i64,
+    pub total_returns_count: i64,
+    pub query_duration_us: u64,
+    pub buckets: Vec<SalesTrendBucket>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProductStatPoint {
     pub name: String,
     pub total_revenue_paise: i64,

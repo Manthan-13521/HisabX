@@ -91,6 +91,54 @@ fn validate_attachment_if_present(tx: &Connection, att_id: &Option<String>) -> A
     Ok(())
 }
 
+pub(crate) fn apply_sales_daily_delta_in_tx(
+    tx: &Connection,
+    tx_date: &str,
+    gross_delta: i64,
+    returns_delta: i64,
+    sales_count_delta: i64,
+    returns_count_delta: i64,
+    now: &str,
+) -> AppResult<()> {
+    if gross_delta == 0 && returns_delta == 0 && sales_count_delta == 0 && returns_count_delta == 0 {
+        return Ok(());
+    }
+    let net_delta = gross_delta - returns_delta;
+    tx.execute(
+        "INSERT INTO sales_daily_summaries (
+            summary_date, gross_sales_paise, sales_returns_paise,
+            net_sales_paise, sales_count, returns_count, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(summary_date) DO UPDATE SET
+            gross_sales_paise = gross_sales_paise + excluded.gross_sales_paise,
+            sales_returns_paise = sales_returns_paise + excluded.sales_returns_paise,
+            net_sales_paise = net_sales_paise + excluded.net_sales_paise,
+            sales_count = MAX(sales_count + excluded.sales_count, 0),
+            returns_count = MAX(returns_count + excluded.returns_count, 0),
+            updated_at = excluded.updated_at",
+        params![
+            tx_date,
+            gross_delta,
+            returns_delta,
+            net_delta,
+            sales_count_delta,
+            returns_count_delta,
+            now
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM sales_daily_summaries
+         WHERE summary_date = ?1
+           AND gross_sales_paise = 0
+           AND sales_returns_paise = 0
+           AND net_sales_paise = 0
+           AND sales_count = 0
+           AND returns_count = 0",
+        [tx_date],
+    )?;
+    Ok(())
+}
+
 pub fn post_sale(conn: &mut Connection, input: PostSaleInput) -> AppResult<EngineResult> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let res = post_sale_in_tx(&tx, input)?;
@@ -365,6 +413,12 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
         params![inc_purchase, inc_paid, inc_due, now, input.customer_id],
     )?;
 
+    if tx_type == "sent" {
+        apply_sales_daily_delta_in_tx(tx, &tx_date, net_subtotal, 0, 1, 0, &now)?;
+    } else if is_sales_return {
+        apply_sales_daily_delta_in_tx(tx, &tx_date, 0, net_subtotal, 0, 1, &now)?;
+    }
+
     // Post internal balanced double-entry journal
     let mut gl_lines = Vec::new();
     let cash_acc = cash_or_bank_account(payment_method.as_deref());
@@ -613,10 +667,11 @@ pub fn reverse_transaction_in_tx(tx: &Connection, input: ReverseTransactionInput
         return Err(AppError::Validation("Reversal reason is required".into()));
     }
 
-    let orig: Option<(String, String, String, String, String, i64, i64, i64, Option<String>)> = tx
+    let orig: Option<(String, String, String, String, String, i64, i64, i64, Option<String>, i64, Option<String>)> = tx
         .query_row(
             "SELECT customer_id, tx_date, category, transaction_type, doc_kind,
-                    amount_paise, paid_amount_paise, is_reversed, payment_method
+                    amount_paise, paid_amount_paise, is_reversed, payment_method,
+                    subtotal_paise, received_kind
              FROM transactions WHERE id = ?1",
             [&input.original_tx_id],
             |r| {
@@ -630,12 +685,14 @@ pub fn reverse_transaction_in_tx(tx: &Connection, input: ReverseTransactionInput
                     r.get(6)?,
                     r.get(7)?,
                     r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
                 ))
             },
         )
         .optional()?;
 
-    let Some((cust_id, orig_date, cat, ttype, doc_kind, amt, paid, is_rev, pm)) = orig else {
+    let Some((cust_id, orig_date, cat, ttype, doc_kind, amt, paid, is_rev, pm, orig_subtotal, orig_received_kind)) = orig else {
         return Err(AppError::NotFound("Original transaction not found".into()));
     };
     if is_rev != 0 || doc_kind == "REVERSAL" {
@@ -721,6 +778,15 @@ pub fn reverse_transaction_in_tx(tx: &Connection, input: ReverseTransactionInput
          WHERE id = ?5",
         params![dec_purchase, dec_paid, due_delta, now, cust_id],
     )?;
+
+    if cat == "SALE" && ttype == "sent" {
+        apply_sales_daily_delta_in_tx(tx, &orig_date, -orig_subtotal, 0, -1, 0, &now)?;
+    } else if cat == "SALE"
+        && ttype == "received"
+        && orig_received_kind.as_deref() == Some("SALES_RETURN")
+    {
+        apply_sales_daily_delta_in_tx(tx, &orig_date, 0, -orig_subtotal, 0, -1, &now)?;
+    }
 
     // Reverse linked GL entry
     let source_type = match (cat.as_str(), ttype.as_str(), doc_kind.as_str()) {

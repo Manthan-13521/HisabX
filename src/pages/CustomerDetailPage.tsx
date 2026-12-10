@@ -243,6 +243,7 @@ export function CustomerDetailPage() {
     void qc.invalidateQueries({ queryKey: ["customers"] });
     void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
     void qc.invalidateQueries({ queryKey: ["hisab-analysis"] });
+    void qc.invalidateQueries({ queryKey: ["sales-trends"] });
   };
 
   const adjMutation = useMutation({

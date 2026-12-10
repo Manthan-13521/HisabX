@@ -149,6 +149,7 @@ export function SettingsPage() {
     onSuccess: async () => {
       toast.success("Business settings saved");
       await refreshProfile();
+      void qc.invalidateQueries({ queryKey: ["sales-trends"] });
     },
     onError: (err) => toast.error(parseIpcError(err)),
   });

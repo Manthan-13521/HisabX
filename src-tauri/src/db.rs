@@ -26,7 +26,9 @@ const HISAB_MIGRATION_011_SQL: &str =
     include_str!("../migrations/011_hisab_statutory_archive_and_carry_forward.sql");
 const HISAB_MIGRATION_012_SQL: &str =
     include_str!("../migrations/012_hisab_accounting_audit_fixes.sql");
-pub const SCHEMA_VERSION: i64 = 12;
+const HISAB_MIGRATION_013_SQL: &str =
+    include_str!("../migrations/013_hisab_sales_daily_summaries.sql");
+pub const SCHEMA_VERSION: i64 = 13;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -475,6 +477,86 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![12, "012_hisab_accounting_audit_fixes", now_str],
+                )?;
+            }
+            if current_version < 13 {
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute_batch(HISAB_MIGRATION_013_SQL)?;
+                tx.execute("DELETE FROM sales_daily_summaries", [])?;
+                tx.execute(
+                    "INSERT INTO sales_daily_summaries (
+                        summary_date, gross_sales_paise, sales_returns_paise,
+                        net_sales_paise, sales_count, returns_count, updated_at
+                    )
+                    SELECT
+                        d,
+                        SUM(g),
+                        SUM(r),
+                        SUM(g) - SUM(r),
+                        SUM(sc),
+                        SUM(rc),
+                        ?1
+                    FROM (
+                        SELECT
+                            tx_date AS d,
+                            CASE WHEN transaction_type = 'sent' THEN subtotal_paise ELSE 0 END AS g,
+                            CASE WHEN transaction_type = 'received' AND received_kind = 'SALES_RETURN' THEN subtotal_paise ELSE 0 END AS r,
+                            CASE WHEN transaction_type = 'sent' THEN 1 ELSE 0 END AS sc,
+                            CASE WHEN transaction_type = 'received' AND received_kind = 'SALES_RETURN' THEN 1 ELSE 0 END AS rc
+                        FROM transactions
+                        WHERE is_reversed = 0
+                          AND doc_kind != 'REVERSAL'
+                          AND category = 'SALE'
+                          AND (transaction_type = 'sent'
+                               OR (transaction_type = 'received' AND received_kind = 'SALES_RETURN'))
+                        UNION ALL
+                        SELECT
+                            summary_date AS d,
+                            sales_sent_subtotal_paise AS g,
+                            sales_returns_subtotal_paise AS r,
+                            sales_sent_count AS sc,
+                            0 AS rc
+                        FROM historical_tx_daily_summaries
+                        WHERE sales_sent_subtotal_paise <> 0
+                           OR sales_returns_subtotal_paise <> 0
+                           OR sales_sent_count <> 0
+                    )
+                    GROUP BY d
+                    HAVING SUM(g) <> 0 OR SUM(r) <> 0 OR SUM(sc) <> 0 OR SUM(rc) <> 0",
+                    rusqlite::params![now_str],
+                )?;
+
+                let (exp_gross, exp_returns): (i64, i64) = tx.query_row(
+                    "SELECT
+                        COALESCE((SELECT SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN subtotal_paise ELSE 0 END)
+                                  FROM transactions WHERE is_reversed = 0 AND doc_kind != 'REVERSAL'), 0)
+                        + COALESCE((SELECT SUM(sales_sent_subtotal_paise) FROM historical_tx_daily_summaries), 0),
+                        COALESCE((SELECT SUM(CASE WHEN category = 'SALE' AND transaction_type = 'received' AND received_kind = 'SALES_RETURN' THEN subtotal_paise ELSE 0 END)
+                                  FROM transactions WHERE is_reversed = 0 AND doc_kind != 'REVERSAL'), 0)
+                        + COALESCE((SELECT SUM(sales_returns_subtotal_paise) FROM historical_tx_daily_summaries), 0)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let (act_gross, act_returns, act_net): (i64, i64, i64) = tx.query_row(
+                    "SELECT COALESCE(SUM(gross_sales_paise), 0),
+                            COALESCE(SUM(sales_returns_paise), 0),
+                            COALESCE(SUM(net_sales_paise), 0)
+                     FROM sales_daily_summaries",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                if act_gross != exp_gross
+                    || act_returns != exp_returns
+                    || act_net != exp_gross - exp_returns
+                {
+                    return Err(AppError::DatabaseCorrupted(format!(
+                        "Sales daily summary backfill parity failed (expected gross={exp_gross}, returns={exp_returns}; actual gross={act_gross}, returns={act_returns}, net={act_net})"
+                    )));
+                }
+
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![13, "013_hisab_sales_daily_summaries", now_str],
                 )?;
             }
             tx.commit()?;
