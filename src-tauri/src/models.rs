@@ -372,6 +372,109 @@ pub struct CreatePaymentInput {
     pub allow_duplicate: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSaleInput {
+    pub tx_id: String,
+    pub customer_id: String,
+    pub sale_type: String,
+    pub items: Vec<SaleItemInput>,
+    #[serde(default)]
+    pub transportation_cost_paise: i64,
+    #[serde(default)]
+    pub bill_discount_paise: i64,
+    #[serde(default)]
+    pub cgst_paise: i64,
+    #[serde(default)]
+    pub sgst_paise: i64,
+    #[serde(default)]
+    pub igst_paise: i64,
+    #[serde(default)]
+    pub reference_no: String,
+    pub date: Option<String>,
+    pub receipt_attachment_id: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePaymentInput {
+    pub tx_id: String,
+    pub customer_id: String,
+    pub payment_type: String,
+    pub payment_method: String,
+    pub amount_paise: i64,
+    #[serde(default)]
+    pub reference_no: String,
+    pub date: Option<String>,
+    pub notes: Option<String>,
+    pub receipt_attachment_id: Option<String>,
+    #[serde(default)]
+    pub allow_duplicate: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryActivityFilter {
+    pub mode: Option<String>, // "day" | "week"
+    pub date_ist: Option<String>,
+    pub sort_dir: Option<String>, // "desc" | "asc"
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+    pub cursor_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryActivityItem {
+    pub entry_seq: i64,
+    pub entry_date_ist: String,
+    pub entered_at: String,
+    pub can_edit: bool,
+    pub edit_disabled_reason: Option<String>,
+    #[serde(flatten)]
+    pub tx: TransactionRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryDayTab {
+    pub date_ist: String,
+    pub label: String,
+    pub weekday: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryActivitySummary {
+    pub product_sent_paise: i64,
+    pub payment_received_paise: i64,
+    pub product_received_paise: i64,
+    pub payment_given_paise: i64,
+    pub total_entries: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryActivityResponse {
+    pub mode: String,
+    pub selected_date_ist: String,
+    pub window_start_ist: String,
+    pub window_end_ist: String,
+    pub available_days: Vec<EntryDayTab>,
+    pub summary: EntryActivitySummary,
+    pub data: Vec<EntryActivityItem>,
+    pub total: i64,
+    pub page: i64,
+    pub limit: i64,
+    pub total_pages: i64,
+    pub next_cursor_seq: Option<i64>,
+    pub has_more: bool,
+    pub query_elapsed_us: i64,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransactionFilter {

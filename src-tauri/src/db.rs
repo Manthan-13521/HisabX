@@ -28,7 +28,9 @@ const HISAB_MIGRATION_012_SQL: &str =
     include_str!("../migrations/012_hisab_accounting_audit_fixes.sql");
 const HISAB_MIGRATION_013_SQL: &str =
     include_str!("../migrations/013_hisab_sales_daily_summaries.sql");
-pub const SCHEMA_VERSION: i64 = 13;
+const HISAB_MIGRATION_014_SQL: &str =
+    include_str!("../migrations/014_hisab_entry_activity_log.sql");
+pub const SCHEMA_VERSION: i64 = 14;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -557,6 +559,14 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![13, "013_hisab_sales_daily_summaries", now_str],
+                )?;
+            }
+            if current_version < 14 {
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute_batch(HISAB_MIGRATION_014_SQL)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![14, "014_hisab_entry_activity_log", now_str],
                 )?;
             }
             tx.commit()?;

@@ -13,6 +13,7 @@ import {
   type CreatePaymentInput,
   type DuplicatePaymentCheckResult,
   type PaymentMethod,
+  type TransactionRecord,
 } from "../lib/ipc";
 import { useAuth } from "../lib/auth";
 import { Modal } from "./Modal";
@@ -24,6 +25,7 @@ interface PaymentTransactionModalProps {
   onClose: () => void;
   fixedCustomer?: { id: string; name: string };
   initialType?: "received" | "paid";
+  editingTransaction?: TransactionRecord | null;
   onSaved?: () => void;
 }
 
@@ -32,10 +34,12 @@ export function PaymentTransactionModal({
   onClose,
   fixedCustomer,
   initialType = "received",
+  editingTransaction = null,
   onSaved,
 }: PaymentTransactionModalProps) {
   const qc = useQueryClient();
   const { profile } = useAuth();
+  const isEditing = Boolean(editingTransaction);
 
   const paymentMethods = (profile?.paymentMethods?.length
     ? profile.paymentMethods
@@ -74,6 +78,26 @@ export function PaymentTransactionModal({
 
   useEffect(() => {
     if (!open) return;
+    if (editingTransaction) {
+      setCustomerId(editingTransaction.customerId);
+      setPaymentType(editingTransaction.transactionType === "received" ? "received" : "paid");
+      setPaymentMethod((editingTransaction.paymentMethod as PaymentMethod) || "upi");
+      setAmount(
+        editingTransaction.amountPaise > 0
+          ? (editingTransaction.amountPaise / 100).toFixed(2).replace(/\.?0+$/, "")
+          : ""
+      );
+      setDate(editingTransaction.txDate);
+      setReferenceNo(editingTransaction.referenceNo || "");
+      setNotes(editingTransaction.notes || "");
+      setReceiptId(editingTransaction.receiptAttachmentId || undefined);
+      setReceiptName(editingTransaction.receiptAttachmentId ? "Existing receipt attached" : "");
+      setKeepOriginalReceipt(false);
+      setDupAttNotice(null);
+      setDuplicateReview(null);
+      lastAttempt.current = null;
+      return;
+    }
     setCustomerId(fixedCustomer?.id || "");
     setPaymentType(initialType);
     setPaymentMethod("upi");
@@ -87,20 +111,48 @@ export function PaymentTransactionModal({
     setDupAttNotice(null);
     setDuplicateReview(null);
     lastAttempt.current = null;
-  }, [open, fixedCustomer?.id, initialType]);
+  }, [open, fixedCustomer?.id, initialType, editingTransaction]);
+
+  const invalidateRelated = () => {
+    void qc.invalidateQueries({ queryKey: ["entry-activity"] });
+    void qc.invalidateQueries({ queryKey: ["payments-register"] });
+    void qc.invalidateQueries({ queryKey: ["customers"] });
+    void qc.invalidateQueries({ queryKey: ["customer-detail"] });
+    void qc.invalidateQueries({ queryKey: ["customer-ledger"] });
+    void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+    void qc.invalidateQueries({ queryKey: ["hisab-analysis"] });
+    void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
+    void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
+  };
 
   const createMutation = useMutation({
     mutationFn: (input: CreatePaymentInput) => ipc.createPayment(input),
     onSuccess: () => {
       toast.success("Payment saved");
-      void qc.invalidateQueries({ queryKey: ["payments-register"] });
-      void qc.invalidateQueries({ queryKey: ["customers"] });
-      void qc.invalidateQueries({ queryKey: ["customer-detail"] });
-      void qc.invalidateQueries({ queryKey: ["customer-ledger"] });
-      void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
-      void qc.invalidateQueries({ queryKey: ["hisab-analysis"] });
-      void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
-      void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
+      invalidateRelated();
+      onSaved?.();
+      onClose();
+    },
+    onError: (err) => toast.error(parseIpcError(err)),
+  });
+
+  const updateMutation = useMutation({
+    mutationFn: (allowDuplicate: boolean) =>
+      ipc.updatePayment({
+        txId: editingTransaction!.id,
+        customerId: draft.customerId,
+        paymentType: draft.paymentType,
+        paymentMethod: draft.paymentMethod,
+        amountPaise: draft.amountPaise,
+        referenceNo: draft.referenceNo,
+        date: draft.date,
+        notes: draft.notes,
+        receiptAttachmentId: draft.receiptAttachmentId,
+        allowDuplicate,
+      }),
+    onSuccess: () => {
+      toast.success("Payment updated");
+      invalidateRelated();
       onSaved?.();
       onClose();
     },
@@ -147,11 +199,18 @@ export function PaymentTransactionModal({
           txDate: draft.date,
           referenceNo: draft.referenceNo || undefined,
           attachmentId: draft.receiptAttachmentId,
+          excludeTxId: editingTransaction?.id,
         }).catch(() => null);
         if (warning?.hasPotentialDuplicate) {
           setDuplicateReview({ draftKey, warning });
           return;
         }
+      }
+      if (editingTransaction) {
+        await updateMutation
+          .mutateAsync(Boolean(dupPayWarning))
+          .catch(() => { /* The mutation displays the backend error. */ });
+        return;
       }
       if (lastAttempt.current?.draftKey !== draftKey) {
         lastAttempt.current = { draftKey, idempotencyKey: generateIdempotencyKey() };
@@ -167,10 +226,12 @@ export function PaymentTransactionModal({
     }
   };
 
+  const isSaving = createMutation.isPending || updateMutation.isPending;
+
   return (
-    <Modal open={open} onClose={onClose} title="Record Payment">
+    <Modal open={open} onClose={onClose} title={isEditing ? "Edit Payment" : "Record Payment"}>
       <form onSubmit={handleSubmit}>
-        <fieldset disabled={checkingDuplicate || createMutation.isPending} className="min-w-0 space-y-4">
+        <fieldset disabled={checkingDuplicate || isSaving} className="min-w-0 space-y-4">
         <div>
           <span className="block text-xs text-muted mb-1">Customer *</span>
           {fixedCustomer ? (
@@ -183,6 +244,7 @@ export function PaymentTransactionModal({
           ) : (
             <CustomerSearchSelect
               value={customerId}
+              initialLabel={editingTransaction?.customerName}
               required
               onSelect={(c) => setCustomerId(c?.id || "")}
             />
@@ -340,15 +402,17 @@ export function PaymentTransactionModal({
           </button>
           <button
             type="submit"
-            disabled={createMutation.isPending}
+            disabled={isSaving}
             className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold disabled:opacity-50"
           >
-            {createMutation.isPending
+            {isSaving
               ? "Saving..."
               : checkingDuplicate
               ? "Checking..."
               : dupPayWarning
               ? "Confirm Separate Payment"
+              : isEditing
+              ? "Save Changes"
               : "Save Payment"}
           </button>
         </div>

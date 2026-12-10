@@ -249,6 +249,21 @@ fn cmd_post_sale(
 }
 
 #[tauri::command]
+fn cmd_update_sale(
+    token: String,
+    input: UpdateSaleInput,
+    state: tauri::State<AppState>,
+) -> Result<TransactionRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let res: EngineResult = engine::update_sale(conn, input)?;
+            ledger::get_transaction_by_id(conn, &res.tx_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
 fn cmd_create_adjustment(
     token: String,
     input: CreateAdjustmentInput,
@@ -288,6 +303,34 @@ fn cmd_create_payment(
             auth::require_session(conn, &token)?;
             let (tx, _) = ledger::create_payment(conn, input)?;
             Ok(tx)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_payment(
+    token: String,
+    input: UpdatePaymentInput,
+    state: tauri::State<AppState>,
+) -> Result<TransactionRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            ledger::update_payment(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_entry_activity(
+    token: String,
+    filter: Option<EntryActivityFilter>,
+    state: tauri::State<AppState>,
+) -> Result<EntryActivityResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            ledger::get_entry_activity(conn, &filter.unwrap_or_default())
         })
         .map_err(|e| e.to_ipc_string())
 }
@@ -1771,18 +1814,20 @@ fn cmd_check_duplicate_payment(
     tx_date: String,
     reference_no: Option<String>,
     attachment_id: Option<String>,
+    exclude_tx_id: Option<String>,
     state: tauri::State<AppState>,
 ) -> Result<storage::DuplicatePaymentCheckResult, String> {
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
-            storage::find_duplicate_payment_candidates(
+            storage::find_duplicate_payment_candidates_excluding(
                 conn,
                 &customer_id,
                 amount_paise,
                 &tx_date,
                 reference_no.as_deref().unwrap_or(""),
                 attachment_id.as_deref(),
+                exclude_tx_id.as_deref(),
             )
         })
         .map_err(|e| e.to_ipc_string())
@@ -2018,9 +2063,12 @@ pub fn run() {
             cmd_update_customer,
             cmd_get_customer_detail,
             cmd_post_sale,
+            cmd_update_sale,
             cmd_create_adjustment,
             cmd_reverse_transaction,
             cmd_create_payment,
+            cmd_update_payment,
+            cmd_get_entry_activity,
             cmd_list_transactions,
             cmd_list_sales_register,
             cmd_list_payments,

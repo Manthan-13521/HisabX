@@ -635,6 +635,36 @@ pub fn reverse_journal_by_source_in_tx(
     Ok(Some(rev_id))
 }
 
+/// Safely reverses any prior active GL journal linked to `(old_source_type, tx_id)` on its
+/// original accounting date and posts the updated balanced GL entry so historical journal
+/// lines remain immutable, Trial Balance stays balanced on every as-of date, and future
+/// reversals/consolidations continue to resolve against the active `(source_type, source_id)`.
+pub fn supersede_and_post_journal_for_edit_in_tx(
+    tx: &Connection,
+    old_source_type: &str,
+    tx_id: &str,
+    old_date: &str,
+    old_epoch_ms: i64,
+    new_input: Option<PostJournalInput>,
+) -> AppResult<Option<String>> {
+    reverse_journal_by_source_in_tx(
+        tx,
+        old_source_type,
+        tx_id,
+        old_date,
+        old_epoch_ms,
+        "Transaction edited",
+    )?;
+    if let Some(mut input) = new_input {
+        if input.lines.iter().filter(|l| l.debit_paise > 0 || l.credit_paise > 0).count() >= 2 {
+            input.idempotency_key = Some(format!("gl_edit_{}_{}", tx_id, Uuid::new_v4()));
+            let new_id = post_journal_entry_in_tx(tx, input)?;
+            return Ok(Some(new_id));
+        }
+    }
+    Ok(None)
+}
+
 pub fn get_trial_balance(conn: &Connection, as_of_date: Option<&str>) -> AppResult<TrialBalanceResponse> {
     ensure_system_accounts_in_tx(conn)?;
     let end_ms = match as_of_date.map(str::trim).filter(|s| !s.is_empty()) {

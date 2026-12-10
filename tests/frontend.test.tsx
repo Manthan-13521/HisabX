@@ -10,6 +10,7 @@ import { PaymentTransactionModal } from "../src/components/PaymentTransactionMod
 import { QuickNavModal } from "../src/components/QuickNavModal";
 import { ShortcutHelpModal } from "../src/components/ShortcutHelpModal";
 import { DashboardPage } from "../src/pages/DashboardPage";
+import { EntryPage } from "../src/pages/EntryPage";
 import { CustomersPage } from "../src/pages/CustomersPage";
 import { CustomerDetailPage } from "../src/pages/CustomerDetailPage";
 import { SalesPage } from "../src/pages/SalesPage";
@@ -993,8 +994,8 @@ describe("Hisab ledger display & date preset helpers", () => {
   });
 });
 
-describe("Hisab strict navigation scope (only 9 primary pages)", () => {
-  it("renders strictly the 9 Hisab sidebar destinations and omits excluded ERP modules", () => {
+describe("Hisab strict navigation scope (10 primary pages with Entry)", () => {
+  it("renders strictly the 10 Hisab sidebar destinations with Entry below Dashboard and omits excluded ERP modules", () => {
     wrap(
       <AppShell>
         <div>Page Content</div>
@@ -1004,6 +1005,7 @@ describe("Hisab strict navigation scope (only 9 primary pages)", () => {
 
     const expectedNav = [
       "Dashboard",
+      "Entry",
       "Customers",
       "Sales",
       "Payments",
@@ -1016,6 +1018,9 @@ describe("Hisab strict navigation scope (only 9 primary pages)", () => {
     for (const label of expectedNav) {
       expect(screen.getAllByText(label).length).toBeGreaterThan(0);
     }
+
+    const navLinks = within(screen.getByRole("navigation", { name: "Main navigation" })).getAllByRole("link");
+    expect(navLinks.map((a) => a.textContent?.trim())).toEqual(expectedNav);
 
     const forbidden = ["Stock", "Inventory", "Manufacturing", "BOM", "Orders", "Dispatch", "Suppliers", "Approvals"];
     for (const term of forbidden) {
@@ -2233,5 +2238,238 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     });
     wrap(<AnalyticsPage />);
     expect(await screen.findByText("-₹25K")).toBeInTheDocument();
+  });
+});
+
+describe("EntryPage chronological log, Day/Week navigation & safe editing", () => {
+  it("renders 10 columns, Day/Week switch, 7 selectable days, summary cards, and prefilled Sale/Payment edit modals", async () => {
+    const baseImpl = invokeMock.getMockImplementation()!;
+    const mockEntryResponse = (mode: "day" | "week" = "day") => ({
+      mode,
+      selectedDateIst: "2026-12-11",
+      windowStartIst: "2026-12-05",
+      windowEndIst: "2026-12-11",
+      availableDays: [
+        { dateIst: "2026-12-05", label: "05-12-2026", weekday: "Sat", count: 0 },
+        { dateIst: "2026-12-06", label: "06-12-2026", weekday: "Sun", count: 0 },
+        { dateIst: "2026-12-07", label: "07-12-2026", weekday: "Mon", count: 0 },
+        { dateIst: "2026-12-08", label: "08-12-2026", weekday: "Tue", count: 0 },
+        { dateIst: "2026-12-09", label: "09-12-2026", weekday: "Wed", count: 0 },
+        { dateIst: "2026-12-10", label: "Yesterday", weekday: "Thu", count: 1 },
+        { dateIst: "2026-12-11", label: "Today", weekday: "Fri", count: 2 },
+      ],
+      summary: {
+        productSentPaise: 118_000,
+        paymentReceivedPaise: 50_000,
+        productReceivedPaise: 0,
+        paymentGivenPaise: 0,
+        totalEntries: mode === "week" ? 3 : 2,
+      },
+      data: [
+        {
+          id: "tx-sale-1",
+          customerId: "cust-1",
+          customerName: "Rajeshwari Traders",
+          txDate: "2026-12-08",
+          category: "SALE",
+          transactionType: "sent",
+          docKind: "SALE",
+          receivedKind: null,
+          amountPaise: 118_000,
+          paidAmountPaise: 0,
+          transportationCostPaise: 0,
+          discountPaise: 0,
+          cgstPaise: 9_000,
+          sgstPaise: 9_000,
+          igstPaise: 0,
+          subtotalPaise: 100_000,
+          paymentMethod: null,
+          referenceNo: "",
+          notes: "Backdated entry test",
+          receiptAttachmentId: null,
+          isReversed: false,
+          reversalOfTxId: null,
+          totalDirectCostPaise: 70_000,
+          grossProfitPaise: 30_000,
+          costStatus: "COSTED",
+          linkedInvoiceNumber: null,
+          items: [
+            {
+              productId: "prod-1",
+              name: "Brass Valve",
+              unit: "Pcs",
+              qtyMilli: 2000,
+              pricePaise: 50_000,
+              discountPaise: 0,
+              taxBps: 0,
+              hsnCode: "8481",
+              directCostPaise: 35_000,
+            },
+          ],
+          createdAt: "2026-12-11T11:30:00+05:30",
+          entrySeq: 12,
+          entryDateIst: "2026-12-11",
+          enteredAt: "2026-12-11T23:30:00+05:30",
+          canEdit: true,
+          editDisabledReason: null,
+        },
+        {
+          id: "tx-pay-1",
+          customerId: "cust-1",
+          customerName: "Rajeshwari Traders",
+          txDate: "2026-12-11",
+          category: "PAYMENT",
+          transactionType: "received",
+          docKind: "PAYMENT",
+          receivedKind: null,
+          amountPaise: 50_000,
+          paidAmountPaise: 50_000,
+          transportationCostPaise: 0,
+          discountPaise: 0,
+          cgstPaise: 0,
+          sgstPaise: 0,
+          igstPaise: 0,
+          subtotalPaise: 0,
+          paymentMethod: "upi",
+          referenceNo: "UTR-991",
+          notes: "Part payment",
+          receiptAttachmentId: null,
+          isReversed: false,
+          reversalOfTxId: null,
+          totalDirectCostPaise: 0,
+          grossProfitPaise: 0,
+          costStatus: "NOT_APPLICABLE",
+          linkedInvoiceNumber: null,
+          items: [],
+          createdAt: "2026-12-11T10:15:00+05:30",
+          entrySeq: 11,
+          entryDateIst: "2026-12-11",
+          enteredAt: "2026-12-11T22:15:00+05:30",
+          canEdit: true,
+          editDisabledReason: null,
+        },
+        ...(mode === "week"
+          ? [
+              {
+                id: "tx-inv-locked",
+                customerId: "cust-1",
+                customerName: "Rajeshwari Traders",
+                txDate: "2026-12-10",
+                category: "SALE",
+                transactionType: "sent",
+                docKind: "SALE",
+                receivedKind: null,
+                amountPaise: 59_000,
+                paidAmountPaise: 0,
+                transportationCostPaise: 0,
+                discountPaise: 0,
+                cgstPaise: 4_500,
+                sgstPaise: 4_500,
+                igstPaise: 0,
+                subtotalPaise: 50_000,
+                paymentMethod: null,
+                referenceNo: "",
+                notes: "",
+                receiptAttachmentId: null,
+                isReversed: false,
+                reversalOfTxId: null,
+                totalDirectCostPaise: 0,
+                grossProfitPaise: 0,
+                costStatus: "MISSING_COST",
+                linkedInvoiceNumber: "INV-001",
+                items: [
+                  {
+                    productId: null,
+                    name: "Locked Item",
+                    unit: "Pcs",
+                    qtyMilli: 1000,
+                    pricePaise: 50_000,
+                    discountPaise: 0,
+                    taxBps: 0,
+                    hsnCode: "",
+                    directCostPaise: null,
+                  },
+                ],
+                createdAt: "2026-12-10T09:00:00+05:30",
+                entrySeq: 9,
+                entryDateIst: "2026-12-10",
+                enteredAt: "2026-12-10T14:30:00+05:30",
+                canEdit: false,
+                editDisabledReason: "Linked to statutory invoice INV-001",
+              },
+            ]
+          : []),
+      ],
+      total: mode === "week" ? 3 : 2,
+      page: 1,
+      limit: 200,
+      totalPages: 1,
+      nextCursorSeq: null,
+      hasMore: false,
+      queryElapsedUs: 120,
+    });
+
+    invokeMock.mockImplementation(async (cmd: string, args: unknown) => {
+      if (cmd === "cmd_get_entry_activity") {
+        const filter = (args as { filter?: { mode?: "day" | "week" } })?.filter;
+        return mockEntryResponse(filter?.mode || "day");
+      }
+      if (cmd === "cmd_check_duplicate_payment") {
+        return { hasPotentialDuplicate: false, hasExactUtrMatch: false, historicalFingerprintMatch: false, candidates: [] };
+      }
+      if (cmd === "cmd_update_sale" || cmd === "cmd_update_payment") {
+        return { id: "tx-sale-1" };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    wrap(<EntryPage />, "/entry");
+
+    // Verify exact 10 columns & summary cards
+    expect(await screen.findByText("Brass Valve")).toBeInTheDocument();
+    const table = screen.getByRole("table");
+    const headers = within(table).getAllByRole("columnheader").map((th) => th.textContent?.trim());
+    expect(headers).toEqual([
+      "Entry Added",
+      "Date",
+      "Customer / Supplier",
+      "Transaction Type",
+      "Particulars / Product",
+      "Qty",
+      "Unit Price",
+      "Subtotal",
+      "Total",
+      "Receipt",
+    ]);
+
+    // Entry Added shows IST 12h time + Date shows original backdated date (08-12-2026)
+    expect(screen.getByText(/11:30\s*PM/i)).toBeInTheDocument();
+    expect(within(table).getByText("08-12-2026")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Today/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Yesterday/i })).toBeInTheDocument();
+
+    // Edit Sale opens prefilled modal & calls cmd_update_sale
+    const editButtons = screen.getAllByRole("button", { name: "Edit transaction" });
+    fireEvent.click(editButtons[0]);
+    expect(await screen.findByText("Edit Product Transaction")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() =>
+      expect(invokeMock.mock.calls.some((c) => c[0] === "cmd_update_sale")).toBe(true),
+    );
+
+    // Edit Payment opens prefilled modal & passes excludeTxId to duplicate check
+    fireEvent.click(editButtons[1]);
+    expect(await screen.findByText("Edit Payment")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() =>
+      expect(invokeMock.mock.calls.some((c) => c[0] === "cmd_update_payment")).toBe(true),
+    );
+    const dupCheckCall = invokeMock.mock.calls.find((c) => c[0] === "cmd_check_duplicate_payment");
+    expect((dupCheckCall?.[1] as { excludeTxId?: string })?.excludeTxId).toBe("tx-pay-1");
+
+    // Switch to Week mode -> displays date group headings & disabled Edit button on invoice-linked sale
+    fireEvent.click(screen.getByRole("tab", { name: "Week" }));
+    expect(await screen.findByText("10-12-2026 — Thursday")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Linked to statutory invoice INV-001" })).toBeDisabled();
   });
 });

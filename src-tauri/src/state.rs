@@ -255,6 +255,10 @@ impl AppState {
                     startup_warnings.push(format!("Automatic housekeeping warning: {err}"));
                 }
 
+                if let Err(err) = crate::services::ledger::purge_expired_entry_activity_if_needed(&conn) {
+                    startup_warnings.push(format!("Entry metadata cleanup warning: {err}"));
+                }
+
                 if let Err(err) = backup::cleanup_finished_restores(&paths.data_dir) {
                     startup_warnings.push(format!("Restore staging cleanup could not finish: {err}"));
                 } else if let Err(err) = backup::enforce_managed_retention(&paths) {
@@ -508,7 +512,21 @@ impl AppState {
                 let reopened = open_existing_connection(&self.paths.db_path);
                 *lease = Some(shared);
                 match reopened {
-                    Ok(conn) => *guard = Some(conn),
+                    Ok(mut conn) => {
+                        let post_restore = if restored.is_ok() {
+                            run_migrations(&mut conn, &self.paths.db_path, &self.paths.backups_dir)
+                                .and_then(|_| {
+                                    crate::services::ledger::purge_expired_entry_activity_if_needed(&conn)?;
+                                    Ok(())
+                                })
+                        } else {
+                            Ok(())
+                        };
+                        *guard = Some(conn);
+                        if let Err(err) = post_restore {
+                            return Err(err);
+                        }
+                    }
                     Err(error) if restored.is_ok() => return Err(error),
                     Err(_) => (),
                 }

@@ -2,17 +2,127 @@
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CreatePaymentInput, PaginatedResponse, PaymentSummaryStats, PaymentsPageResponse,
-    SalesRegisterResponse, TransactionFilter, TransactionItemDto, TransactionRecord,
+    CreatePaymentInput, EntryActivityFilter, EntryActivityItem, EntryActivityResponse,
+    EntryActivitySummary, EntryDayTab, PaginatedResponse, PaymentSummaryStats,
+    PaymentsPageResponse, SalesRegisterResponse, TransactionFilter, TransactionItemDto,
+    TransactionRecord, UpdatePaymentInput,
 };
 use crate::services::accounting::{
-    cash_or_bank_account, post_journal_entry_in_tx, JournalLineInput, PostJournalInput, ACC_AR,
+    cash_or_bank_account, post_journal_entry_in_tx, supersede_and_post_journal_for_edit_in_tx,
+    JournalLineInput, PostJournalInput, ACC_AR,
 };
-use crate::services::engine::normalize_payment_method;
+use crate::services::engine::{
+    ensure_customer_unlocked_in_tx, ensure_no_linked_invoice_in_tx, normalize_payment_method,
+    validate_attachment_if_present,
+};
 use crate::services::{ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms, parse_tx_date};
-use chrono::Utc;
+use chrono::{Datelike, Duration, NaiveDate, Utc};
+use chrono_tz::Asia::Kolkata;
 use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension, TransactionBehavior};
+use serde_json::json;
+use std::collections::HashMap;
+use std::time::Instant;
 use uuid::Uuid;
+
+pub(crate) fn entry_cutoff_date_ist(today_ist: NaiveDate) -> String {
+    (today_ist - Duration::days(6)).format("%Y-%m-%d").to_string()
+}
+
+pub fn purge_expired_entry_activity_at(
+    conn: &Connection,
+    today_ist: NaiveDate,
+) -> AppResult<usize> {
+    let cutoff = entry_cutoff_date_ist(today_ist);
+    let has_expired: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM entry_activity_log WHERE entry_date_ist < ?1 LIMIT 1)",
+            [&cutoff],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_expired {
+        return Ok(0);
+    }
+    let deleted = conn.execute(
+        "DELETE FROM entry_activity_log WHERE entry_date_ist < ?1",
+        [&cutoff],
+    )?;
+    Ok(deleted)
+}
+
+/// Runs rolling 7-day temporary Entry metadata expiration only if expired rows exist.
+/// Never touches `transactions`, `journal_entries`, `attachments`, `invoices`, or summaries.
+pub fn purge_expired_entry_activity_if_needed(conn: &Connection) -> AppResult<usize> {
+    let today_ist = Utc::now().with_timezone(&Kolkata).date_naive();
+    purge_expired_entry_activity_at(conn, today_ist)
+}
+
+pub(crate) fn record_entry_activity_at_in_tx(
+    tx: &Connection,
+    tx_id: &str,
+    entry_date_ist: &str,
+    entered_at: &str,
+) -> AppResult<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO entry_activity_log (tx_id, entry_date_ist, entered_at)
+         VALUES (?1, ?2, ?3)",
+        params![tx_id, entry_date_ist, entered_at],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn record_entry_activity_in_tx(tx: &Connection, tx_id: &str) -> AppResult<()> {
+    let now_ist = Utc::now().with_timezone(&Kolkata);
+    purge_expired_entry_activity_at(tx, now_ist.date_naive())?;
+    let entry_date_ist = now_ist.date_naive().format("%Y-%m-%d").to_string();
+    let entered_at = now_ist.to_rfc3339();
+    record_entry_activity_at_in_tx(tx, tx_id, &entry_date_ist, &entered_at)
+}
+
+pub fn load_transaction_items_batch(
+    conn: &Connection,
+    tx_ids: &[String],
+) -> AppResult<HashMap<String, Vec<TransactionItemDto>>> {
+    let mut map: HashMap<String, Vec<TransactionItemDto>> = HashMap::new();
+    if tx_ids.is_empty() {
+        return Ok(map);
+    }
+    for chunk in tx_ids.chunks(400) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT transaction_id, product_id, name, unit, qty_milli, price_paise,
+                    discount_paise, tax_bps, hsn_code, direct_cost_paise
+             FROM transaction_items
+             WHERE transaction_id IN ({placeholders})
+             ORDER BY transaction_id ASC, line_order ASC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                TransactionItemDto {
+                    product_id: r.get(1)?,
+                    name: r.get(2)?,
+                    unit: r.get(3)?,
+                    qty_milli: r.get(4)?,
+                    price_paise: r.get(5)?,
+                    discount_paise: r.get(6)?,
+                    tax_bps: r.get(7)?,
+                    hsn_code: r.get(8)?,
+                    direct_cost_paise: r.get(9)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (tid, dto) = row?;
+            map.entry(tid).or_default().push(dto);
+        }
+    }
+    Ok(map)
+}
 
 pub fn load_transaction_items(conn: &Connection, tx_id: &str) -> AppResult<Vec<TransactionItemDto>> {
     let mut stmt = conn.prepare_cached(
@@ -212,7 +322,230 @@ pub fn create_payment_in_tx(
         },
     )?;
 
+    record_entry_activity_in_tx(conn, &tx_id)?;
+
     Ok((get_transaction_by_id(conn, &tx_id)?, true))
+}
+
+fn payment_customer_deltas(payment_type: &str, amount_paise: i64) -> (i64, i64) {
+    if payment_type == "received" {
+        (amount_paise, -amount_paise)
+    } else {
+        (0, amount_paise)
+    }
+}
+
+pub fn update_payment(
+    conn: &mut Connection,
+    input: UpdatePaymentInput,
+) -> AppResult<TransactionRecord> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let rec = update_payment_in_tx(&tx, input)?;
+    tx.commit()?;
+    Ok(rec)
+}
+
+pub fn update_payment_in_tx(
+    tx: &Connection,
+    input: UpdatePaymentInput,
+) -> AppResult<TransactionRecord> {
+    let tx_id = input.tx_id.trim().to_string();
+    if tx_id.is_empty() {
+        return Err(AppError::Validation("Transaction ID is required".into()));
+    }
+    if input.amount_paise <= 0 {
+        return Err(AppError::Validation("Payment amount must be positive".into()));
+    }
+    if !matches!(input.payment_type.as_str(), "received" | "paid") {
+        return Err(AppError::Validation(
+            "paymentType must be 'received' or 'paid'".into(),
+        ));
+    }
+
+    let old_opt: Option<(
+        String, String, i64, String, String, String,
+        i64, Option<String>, String, String, Option<String>, i64,
+    )> = tx
+        .query_row(
+            "SELECT customer_id, tx_date, tx_date_epoch_ms, category, transaction_type, doc_kind,
+                    amount_paise, payment_method, reference_no, notes, receipt_attachment_id, is_reversed
+             FROM transactions WHERE id = ?1",
+            [&tx_id],
+            |r| {
+                Ok((
+                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                    r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        old_cust_id, old_tx_date, old_tx_epoch_ms, old_cat, old_ttype, old_doc_kind,
+        old_amount, old_pm, old_ref, old_notes, old_att_id, old_is_rev,
+    )) = old_opt else {
+        return Err(AppError::NotFound("Payment transaction not found".into()));
+    };
+
+    if old_is_rev != 0 || old_doc_kind == "REVERSAL" {
+        return Err(AppError::Conflict("Reversed transactions cannot be edited.".into()));
+    }
+    if old_cat != "PAYMENT" || !matches!(old_ttype.as_str(), "received" | "paid" | "sent") {
+        return Err(AppError::Validation(
+            "Only Payment Received / Payment Given transactions can be edited here.".into(),
+        ));
+    }
+
+    ensure_no_linked_invoice_in_tx(tx, &tx_id)?;
+    crate::services::ensure_date_not_in_closed_period(tx, &old_tx_date)?;
+    let _ = ensure_customer_unlocked_in_tx(tx, &old_cust_id)?;
+    let new_cust_name = ensure_customer_unlocked_in_tx(tx, &input.customer_id)?;
+
+    let method = normalize_payment_method(input.amount_paise, Some(&input.payment_method))?
+        .unwrap_or_else(|| "cash".to_string());
+    validate_attachment_if_present(tx, &input.receipt_attachment_id)?;
+
+    let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref())?;
+    crate::services::ensure_date_not_in_closed_period(tx, &tx_date)?;
+    let now = Utc::now().to_rfc3339();
+    let notes = input.notes.unwrap_or_default().trim().to_string();
+    let ref_no = input.reference_no.trim().chars().take(80).collect::<String>();
+
+    if !input.allow_duplicate {
+        let dup = crate::storage::find_duplicate_payment_candidates_excluding(
+            tx,
+            &input.customer_id,
+            input.amount_paise,
+            &tx_date,
+            &ref_no,
+            input.receipt_attachment_id.as_deref(),
+            Some(&tx_id),
+        )?;
+        if dup.has_potential_duplicate {
+            let summary = dup
+                .candidates
+                .first()
+                .map(|c| format!("{} ({})", c.match_reason, c.tx_date))
+                .unwrap_or_else(|| "Matching recent payment found".to_string());
+            return Err(AppError::Conflict(format!(
+                "Potential duplicate payment blocked: {}. Confirm duplicate override to proceed.",
+                summary
+            )));
+        }
+    }
+
+    let (old_paid_inc, old_due_delta) = payment_customer_deltas(&old_ttype, old_amount);
+    let (new_paid_inc, new_due_delta) = payment_customer_deltas(&input.payment_type, input.amount_paise);
+
+    if old_cust_id == input.customer_id {
+        tx.execute(
+            "UPDATE customers
+             SET total_paid_paise = total_paid_paise + ?1,
+                 current_due_paise = current_due_paise + ?2,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![new_paid_inc - old_paid_inc, new_due_delta - old_due_delta, now, input.customer_id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE customers
+             SET total_paid_paise = total_paid_paise - ?1,
+                 current_due_paise = current_due_paise - ?2,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![old_paid_inc, old_due_delta, now, old_cust_id],
+        )?;
+        tx.execute(
+            "UPDATE customers
+             SET total_paid_paise = total_paid_paise + ?1,
+                 current_due_paise = current_due_paise + ?2,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![new_paid_inc, new_due_delta, now, input.customer_id],
+        )?;
+    }
+
+    tx.execute(
+        "UPDATE transactions
+         SET customer_id = ?1, tx_date = ?2, tx_date_epoch_ms = ?3,
+             transaction_type = ?4, amount_paise = ?5, paid_amount_paise = ?5,
+             payment_method = ?6, reference_no = ?7, notes = ?8, receipt_attachment_id = ?9,
+             updated_at = ?10
+         WHERE id = ?11",
+        params![
+            input.customer_id,
+            tx_date,
+            tx_date_epoch_ms,
+            input.payment_type,
+            input.amount_paise,
+            method,
+            ref_no,
+            notes,
+            input.receipt_attachment_id,
+            now,
+            tx_id
+        ],
+    )?;
+
+    let cash_acc = cash_or_bank_account(Some(&method));
+    let gl_lines = if input.payment_type == "received" {
+        vec![
+            JournalLineInput::debit(cash_acc, Some(input.customer_id.clone()), input.amount_paise),
+            JournalLineInput::credit(ACC_AR, Some(input.customer_id.clone()), input.amount_paise),
+        ]
+    } else {
+        vec![
+            JournalLineInput::debit(ACC_AR, Some(input.customer_id.clone()), input.amount_paise),
+            JournalLineInput::credit(cash_acc, Some(input.customer_id.clone()), input.amount_paise),
+        ]
+    };
+    supersede_and_post_journal_for_edit_in_tx(
+        tx,
+        "PAYMENT",
+        &tx_id,
+        &old_tx_date,
+        old_tx_epoch_ms,
+        Some(PostJournalInput {
+            entry_date: tx_date.clone(),
+            entry_date_epoch_ms: tx_date_epoch_ms,
+            source_type: "PAYMENT".to_string(),
+            source_id: Some(tx_id.clone()),
+            narration: format!("Payment {} (Edited) — {}", input.payment_type, new_cust_name),
+            is_complete_cost: true,
+            idempotency_key: None,
+            lines: gl_lines,
+        }),
+    )?;
+
+    let audit_details = json!({
+        "before": {
+            "customerId": old_cust_id,
+            "txDate": old_tx_date,
+            "paymentType": old_ttype,
+            "amountPaise": old_amount,
+            "paymentMethod": old_pm,
+            "referenceNo": old_ref,
+            "notes": old_notes,
+            "receiptAttachmentId": old_att_id,
+        },
+        "after": {
+            "customerId": input.customer_id,
+            "txDate": tx_date,
+            "paymentType": input.payment_type,
+            "amountPaise": input.amount_paise,
+            "paymentMethod": method,
+            "referenceNo": ref_no,
+            "notes": notes,
+            "receiptAttachmentId": input.receipt_attachment_id,
+        }
+    });
+    tx.execute(
+        "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
+         VALUES ('TX_EDITED', 'transaction', ?1, ?2, ?3)",
+        params![tx_id, audit_details.to_string(), now],
+    )?;
+
+    get_transaction_by_id(tx, &tx_id)
 }
 
 pub fn build_transaction_where_clause(
@@ -737,4 +1070,308 @@ pub fn get_transaction_by_id(conn: &Connection, id: &str) -> AppResult<Transacti
         rec.items = load_transaction_items(conn, &rec.id)?;
     }
     Ok(rec)
+}
+
+fn short_weekday_ist(d: NaiveDate) -> &'static str {
+    match d.weekday() {
+        chrono::Weekday::Mon => "Mon",
+        chrono::Weekday::Tue => "Tue",
+        chrono::Weekday::Wed => "Wed",
+        chrono::Weekday::Thu => "Thu",
+        chrono::Weekday::Fri => "Fri",
+        chrono::Weekday::Sat => "Sat",
+        chrono::Weekday::Sun => "Sun",
+    }
+}
+
+pub fn get_entry_activity(
+    conn: &Connection,
+    filter: &EntryActivityFilter,
+) -> AppResult<EntryActivityResponse> {
+    let today_ist = Utc::now().with_timezone(&Kolkata).date_naive();
+    get_entry_activity_as_of(conn, filter, today_ist)
+}
+
+pub fn get_entry_activity_as_of(
+    conn: &Connection,
+    filter: &EntryActivityFilter,
+    today_ist: NaiveDate,
+) -> AppResult<EntryActivityResponse> {
+    let t0 = Instant::now();
+    purge_expired_entry_activity_at(conn, today_ist)?;
+
+    let window_start = today_ist - Duration::days(6);
+    let window_start_ist = window_start.format("%Y-%m-%d").to_string();
+    let window_end_ist = today_ist.format("%Y-%m-%d").to_string();
+
+    let mode = match filter
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("week") => "week".to_string(),
+        _ => "day".to_string(),
+    };
+
+    let selected_date = match filter
+        .date_ist
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let parsed = NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
+                AppError::Validation("Invalid entry date format. Expected YYYY-MM-DD.".into())
+            })?;
+            if parsed < window_start || parsed > today_ist {
+                today_ist
+            } else {
+                parsed
+            }
+        }
+        None => today_ist,
+    };
+    let selected_date_ist = selected_date.format("%Y-%m-%d").to_string();
+
+    let (query_start, query_end) = if mode == "week" {
+        (&window_start_ist, &window_end_ist)
+    } else {
+        (&selected_date_ist, &selected_date_ist)
+    };
+
+    // Query 1: Indexed per-day active counts across the 7-day rolling window
+    let mut day_counts: HashMap<String, i64> = HashMap::with_capacity(7);
+    {
+        let mut st_days = conn.prepare(
+            "SELECT e.entry_date_ist, COUNT(*)
+             FROM entry_activity_log e
+             JOIN transactions t ON t.id = e.tx_id
+             WHERE e.entry_date_ist >= ?1 AND e.entry_date_ist <= ?2
+               AND t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
+             GROUP BY e.entry_date_ist",
+        )?;
+        for r in st_days.query_map(params![&window_start_ist, &window_end_ist], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (d, cnt) = r?;
+            day_counts.insert(d, cnt);
+        }
+    }
+
+    let mut available_days = Vec::with_capacity(7);
+    for offset in (0..=6).rev() {
+        let d = today_ist - Duration::days(offset);
+        let date_str = d.format("%Y-%m-%d").to_string();
+        let label = if offset == 0 {
+            "Today".to_string()
+        } else if offset == 1 {
+            "Yesterday".to_string()
+        } else {
+            d.format("%d-%m-%Y").to_string()
+        };
+        available_days.push(EntryDayTab {
+            count: day_counts.get(&date_str).copied().unwrap_or(0),
+            date_ist: date_str,
+            label,
+            weekday: short_weekday_ist(d).to_string(),
+        });
+    }
+
+    // Query 2: Period-wide 4 summary totals + exact matching row count (including inline paid amounts)
+    let (product_sent_paise, payment_received_paise, product_received_paise, payment_given_paise, total): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE
+                WHEN t.category = 'PAYMENT' AND t.transaction_type = 'received' THEN t.amount_paise
+                WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.paid_amount_paise
+                ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN t.category = 'SALE' AND t.transaction_type = 'received' THEN t.amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE
+                WHEN t.category = 'PAYMENT' AND t.transaction_type IN ('paid', 'sent') THEN t.amount_paise
+                WHEN t.category = 'SALE' AND t.transaction_type = 'received' THEN t.paid_amount_paise
+                ELSE 0 END), 0),
+            COUNT(*)
+         FROM entry_activity_log e
+         JOIN transactions t ON t.id = e.tx_id
+         WHERE e.entry_date_ist >= ?1 AND e.entry_date_ist <= ?2
+           AND t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'",
+        params![query_start, query_end],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+
+    let is_asc = filter
+        .sort_dir
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("asc"));
+    let limit = filter.limit.unwrap_or(200).clamp(1, 500);
+    let page = filter.page.unwrap_or(1).max(1);
+    let total_pages = if total == 0 {
+        1
+    } else {
+        (total + limit - 1) / limit
+    };
+
+    // Load closed financial periods once (in memory) to evaluate edit eligibility with zero N+1 queries
+    let closed_periods: Vec<(String, String, String)> = {
+        let mut cp_st = conn.prepare(
+            "SELECT label, start_date, end_date FROM closed_financial_periods ORDER BY end_date DESC",
+        )?;
+        let rows = cp_st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    let (cursor_clause, binds, offset) = match filter.cursor_seq {
+        Some(cseq) => {
+            let op = if is_asc { ">" } else { "<" };
+            (
+                format!("AND e.entry_seq {op} ?3"),
+                vec![
+                    SqlValue::Text(query_start.clone()),
+                    SqlValue::Text(query_end.clone()),
+                    SqlValue::Integer(cseq),
+                    SqlValue::Integer(limit + 1),
+                ],
+                None,
+            )
+        }
+        None => {
+            let off = crate::services::calc_page_offset(page, limit)?;
+            (
+                String::new(),
+                vec![
+                    SqlValue::Text(query_start.clone()),
+                    SqlValue::Text(query_end.clone()),
+                    SqlValue::Integer(limit + 1),
+                    SqlValue::Integer(off),
+                ],
+                Some(off),
+            )
+        }
+    };
+
+    let order_sql = if mode == "week" {
+        let dir = if is_asc { "ASC" } else { "DESC" };
+        format!("e.entry_date_ist {dir}, e.entry_seq {dir}")
+    } else if is_asc {
+        "e.entry_seq ASC".to_string()
+    } else {
+        "e.entry_seq DESC".to_string()
+    };
+
+    let limit_offset_sql = if offset.is_some() {
+        "LIMIT ?3 OFFSET ?4"
+    } else {
+        "LIMIT ?4"
+    };
+
+    // Query 3: Single indexed join query for Entry items (no N+1 customer/invoice queries)
+    let page_sql = format!(
+        "SELECT {TX_SELECT_COLS}, e.entry_seq, e.entry_date_ist, e.entered_at, c.legal_hold
+         FROM entry_activity_log e
+         JOIN transactions t ON t.id = e.tx_id
+         JOIN customers c ON c.id = t.customer_id
+         WHERE e.entry_date_ist >= ?1 AND e.entry_date_ist <= ?2
+           AND t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
+           {cursor_clause}
+         ORDER BY {order_sql}
+         {limit_offset_sql}"
+    );
+
+    let mut page_stmt = conn.prepare(&page_sql)?;
+    let mut fetched: Vec<(i64, String, String, i64, TransactionRecord)> = page_stmt
+        .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+            let rec = map_tx_row(r)?;
+            let entry_seq: i64 = r.get(27)?;
+            let entry_date_ist: String = r.get(28)?;
+            let entered_at: String = r.get(29)?;
+            let legal_hold: i64 = r.get(30)?;
+            Ok((entry_seq, entry_date_ist, entered_at, legal_hold, rec))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let has_more = (fetched.len() as i64) > limit;
+    if has_more {
+        fetched.truncate(limit as usize);
+    }
+
+    // Query 4: Batch-load all SALE transaction_items in one query
+    let sale_ids: Vec<String> = fetched
+        .iter()
+        .filter(|(_, _, _, _, r)| r.category == "SALE")
+        .map(|(_, _, _, _, r)| r.id.clone())
+        .collect();
+    let mut items_map = load_transaction_items_batch(conn, &sale_ids)?;
+
+    let mut items = Vec::with_capacity(fetched.len());
+    for (entry_seq, entry_date_ist, entered_at, legal_hold, mut rec) in fetched {
+        if rec.category == "SALE" {
+            if let Some(lines) = items_map.remove(&rec.id) {
+                rec.items = lines;
+            }
+        }
+        let edit_disabled_reason = if rec.is_reversed || rec.doc_kind == "REVERSAL" {
+            Some("Reversed transactions cannot be edited".to_string())
+        } else if !matches!(rec.category.as_str(), "SALE" | "PAYMENT") {
+            Some("Adjustments and opening balances must be reversed instead of edited".to_string())
+        } else if let Some(ref inv) = rec.linked_invoice_number {
+            Some(format!("Linked to statutory invoice {inv}"))
+        } else if legal_hold != 0 {
+            Some("Customer is under Legal Hold".to_string())
+        } else if let Some((label, _, _)) = closed_periods
+            .iter()
+            .find(|(_, start, end)| rec.tx_date >= *start && rec.tx_date <= *end)
+        {
+            Some(format!("Locked inside closed period '{label}'"))
+        } else {
+            None
+        };
+        let can_edit = edit_disabled_reason.is_none();
+        items.push(EntryActivityItem {
+            entry_seq,
+            entry_date_ist,
+            entered_at,
+            can_edit,
+            edit_disabled_reason,
+            tx: rec,
+        });
+    }
+
+    let next_cursor_seq = if has_more {
+        items.last().map(|it| it.entry_seq)
+    } else {
+        None
+    };
+
+    Ok(EntryActivityResponse {
+        mode,
+        selected_date_ist,
+        window_start_ist,
+        window_end_ist,
+        available_days,
+        summary: EntryActivitySummary {
+            product_sent_paise,
+            payment_received_paise,
+            product_received_paise,
+            payment_given_paise,
+            total_entries: total,
+        },
+        data: items,
+        total,
+        page,
+        limit,
+        total_pages,
+        next_cursor_seq,
+        has_more,
+        query_elapsed_us: t0.elapsed().as_micros() as i64,
+    })
 }

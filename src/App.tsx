@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from "./lib/auth";
 import { AppShell } from "./components/AppShell";
 import { LoginPage, ReplaceDefaultPinPage } from "./pages/LoginPage";
 import { DashboardPage } from "./pages/DashboardPage";
+import { EntryPage } from "./pages/EntryPage";
 import { CustomersPage } from "./pages/CustomersPage";
 import { CustomerDetailPage } from "./pages/CustomerDetailPage";
 import { SalesPage } from "./pages/SalesPage";
@@ -45,6 +46,7 @@ function RootRouter() {
         <Routes>
           <Route path="/" element={<Navigate to="/dashboard" replace />} />
           <Route path="/dashboard" element={<DashboardPage />} />
+          <Route path="/entry" element={<EntryPage />} />
           <Route path="/customers" element={<CustomersPage />} />
           <Route path="/customers/:customerId" element={<CustomerDetailPage />} />
           <Route path="/sales" element={<SalesPage />} />

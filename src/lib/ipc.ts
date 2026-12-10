@@ -358,6 +358,84 @@ export interface CreatePaymentInput {
   allowDuplicate?: boolean;
 }
 
+export interface UpdateSaleInput {
+  txId: string;
+  customerId: string;
+  saleType: "sent" | "received" | "sales_return" | "received_other";
+  items: SaleItemInput[];
+  transportationCostPaise?: number;
+  billDiscountPaise?: number;
+  cgstPaise?: number;
+  sgstPaise?: number;
+  igstPaise?: number;
+  referenceNo?: string;
+  date?: string;
+  receiptAttachmentId?: string;
+  notes?: string;
+}
+
+export interface UpdatePaymentInput {
+  txId: string;
+  customerId: string;
+  paymentType: "received" | "paid";
+  paymentMethod: PaymentMethod;
+  amountPaise: number;
+  referenceNo?: string;
+  date?: string;
+  notes?: string;
+  receiptAttachmentId?: string;
+  allowDuplicate?: boolean;
+}
+
+export interface EntryActivityFilter {
+  mode?: "day" | "week";
+  dateIst?: string;
+  sortDir?: "desc" | "asc";
+  page?: number;
+  limit?: number;
+  cursorSeq?: number;
+}
+
+export type EntryActivityItem = TransactionRecord & {
+  entrySeq: number;
+  entryDateIst: string;
+  enteredAt: string;
+  canEdit: boolean;
+  editDisabledReason?: string | null;
+};
+
+export interface EntryDayTab {
+  dateIst: string;
+  label: string;
+  weekday: string;
+  count: number;
+}
+
+export interface EntryActivitySummary {
+  productSentPaise: number;
+  paymentReceivedPaise: number;
+  productReceivedPaise: number;
+  paymentGivenPaise: number;
+  totalEntries: number;
+}
+
+export interface EntryActivityResponse {
+  mode: "day" | "week";
+  selectedDateIst: string;
+  windowStartIst: string;
+  windowEndIst: string;
+  availableDays: EntryDayTab[];
+  summary: EntryActivitySummary;
+  data: EntryActivityItem[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  nextCursorSeq?: number | null;
+  hasMore: boolean;
+  queryElapsedUs: number;
+}
+
 export interface TransactionFilter {
   customerId?: string;
   productId?: string;
@@ -1182,12 +1260,17 @@ export const ipc = {
 
   // Sales, Adjustments, Reversals & Payments
   postSale: (input: PostSaleInput) => authedInvoke<TransactionRecord>("cmd_post_sale", { input }),
+  updateSale: (input: UpdateSaleInput) => authedInvoke<TransactionRecord>("cmd_update_sale", { input }),
   createAdjustment: (input: CreateAdjustmentInput) =>
     authedInvoke<TransactionRecord>("cmd_create_adjustment", { input }),
   reverseTransaction: (input: ReverseTransactionInput) =>
     authedInvoke<EngineResult>("cmd_reverse_transaction", { input }),
   createPayment: (input: CreatePaymentInput) =>
     authedInvoke<TransactionRecord>("cmd_create_payment", { input }),
+  updatePayment: (input: UpdatePaymentInput) =>
+    authedInvoke<TransactionRecord>("cmd_update_payment", { input }),
+  getEntryActivity: (filter: EntryActivityFilter = {}) =>
+    authedInvoke<EntryActivityResponse>("cmd_get_entry_activity", { filter }),
   listTransactions: (filter: TransactionFilter = {}) =>
     authedInvoke<PaginatedResponse<TransactionRecord>>("cmd_list_transactions", { filter }),
   listSalesRegister: (filter: TransactionFilter = {}) =>
@@ -1359,6 +1442,7 @@ export const ipc = {
     txDate: string;
     referenceNo?: string;
     attachmentId?: string;
+    excludeTxId?: string;
   }) => authedInvoke<DuplicatePaymentCheckResult>("cmd_check_duplicate_payment", params),
 
   // Dual Cloud Backup & Disaster Recovery
@@ -1694,6 +1778,28 @@ export function formatDateTimeDDMMYYYY(value?: string | null): string {
   const datePart = formatDateDDMMYYYY(raw);
   const timeMatch = raw.match(/[T\s](\d{2}:\d{2})/);
   return timeMatch ? `${datePart} ${timeMatch[1]}` : datePart;
+}
+
+export function formatTime12hIST(value?: string | null): string {
+  const raw = (value ?? "").trim();
+  if (!raw) return "";
+  const parsed = new Date(raw);
+  if (!Number.isNaN(parsed.getTime())) {
+    const formatted = new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+    }).format(parsed);
+    return formatted.toUpperCase();
+  }
+  const timeMatch = raw.match(/[T\s](\d{2}):(\d{2})/);
+  if (!timeMatch) return "";
+  const h24 = Number(timeMatch[1]);
+  const mins = timeMatch[2];
+  const suffix = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, "0")}:${mins} ${suffix}`;
 }
 
 export function parseDateToISO(input: string): string | null {

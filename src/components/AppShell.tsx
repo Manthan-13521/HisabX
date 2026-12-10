@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { NavLink } from "react-router-dom";
 import {
   LayoutDashboard,
+  Clock,
   Users,
   ShoppingCart,
   CreditCard,
@@ -26,6 +27,7 @@ import { CalculatorWidget } from "./CalculatorWidget";
 
 const HISAB_NAV_ITEMS = [
   { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard, shortcutId: "dashboard" },
+  { to: "/entry", label: "Entry", icon: Clock, shortcutId: "" },
   { to: "/customers", label: "Customers", icon: Users, shortcutId: "customer_search" },
   { to: "/sales", label: "Sales", icon: ShoppingCart, shortcutId: "new_sale" },
   { to: "/payments", label: "Payments", icon: CreditCard, shortcutId: "new_payment" },

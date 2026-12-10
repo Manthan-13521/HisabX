@@ -718,6 +718,27 @@ pub fn find_duplicate_payment_candidates(
     reference_no: &str,
     attachment_id: Option<&str>,
 ) -> AppResult<DuplicatePaymentCheckResult> {
+    find_duplicate_payment_candidates_excluding(
+        conn,
+        customer_id,
+        amount_paise,
+        tx_date,
+        reference_no,
+        attachment_id,
+        None,
+    )
+}
+
+pub fn find_duplicate_payment_candidates_excluding(
+    conn: &Connection,
+    customer_id: &str,
+    amount_paise: i64,
+    tx_date: &str,
+    reference_no: &str,
+    attachment_id: Option<&str>,
+    exclude_tx_id: Option<&str>,
+) -> AppResult<DuplicatePaymentCheckResult> {
+    let excl = exclude_tx_id.map(str::trim).filter(|s| !s.is_empty());
     let ref_trimmed = reference_no.trim();
     let mut candidates = Vec::new();
     let mut has_exact_utr_match = false;
@@ -729,7 +750,7 @@ pub fn find_duplicate_payment_candidates(
              JOIN customers c ON c.id = t.customer_id
              WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
                AND t.reference_no != '' AND LOWER(t.reference_no) = LOWER(?1)
-             LIMIT 5",
+             LIMIT 6",
         )?;
         for r in st
             .query_map([ref_trimmed], |r| {
@@ -746,6 +767,9 @@ pub fn find_duplicate_payment_candidates(
             })?
             .flatten()
         {
+            if excl == Some(r.tx_id.as_str()) {
+                continue;
+            }
             has_exact_utr_match = true;
             candidates.push(r);
         }
@@ -757,7 +781,7 @@ pub fn find_duplicate_payment_candidates(
          JOIN customers c ON c.id = t.customer_id
          WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
            AND t.customer_id = ?1 AND t.amount_paise = ?2 AND t.tx_date = ?3
-         LIMIT 5",
+         LIMIT 6",
     )?;
     for r in st2
         .query_map(params![customer_id, amount_paise, tx_date], |r| {
@@ -774,6 +798,9 @@ pub fn find_duplicate_payment_candidates(
         })?
         .flatten()
     {
+        if excl == Some(r.tx_id.as_str()) {
+            continue;
+        }
         if !candidates.iter().any(|c| c.tx_id == r.tx_id) {
             candidates.push(r);
         }
@@ -791,7 +818,7 @@ pub fn find_duplicate_payment_candidates(
                      WHERE a.attachment_id = ?1
                  )
              )
-             LIMIT 5",
+             LIMIT 6",
         )?;
         for r in st3
             .query_map([aid], |r| {
@@ -808,6 +835,9 @@ pub fn find_duplicate_payment_candidates(
             })?
             .flatten()
         {
+            if excl == Some(r.tx_id.as_str()) {
+                continue;
+            }
             if !candidates.iter().any(|c| c.tx_id == r.tx_id) {
                 candidates.push(r);
             }

@@ -5,6 +5,7 @@ import { ipc, type CustomerRecord } from "../lib/ipc";
 
 interface CustomerSearchSelectProps {
   value: string;
+  initialLabel?: string;
   onSelect: (customer: CustomerRecord | null) => void;
   placeholder?: string;
   required?: boolean;
@@ -13,6 +14,7 @@ interface CustomerSearchSelectProps {
 
 export function CustomerSearchSelect({
   value,
+  initialLabel,
   onSelect,
   placeholder = "Search customer by name, business or phone...",
   required = false,
@@ -21,7 +23,7 @@ export function CustomerSearchSelect({
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [debounced, setDebounced] = useState("");
-  const [selectedLabel, setSelectedLabel] = useState("");
+  const [selectedLabel, setSelectedLabel] = useState(initialLabel || "");
   const boxRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -32,8 +34,10 @@ export function CustomerSearchSelect({
   useEffect(() => {
     if (!value) {
       setSelectedLabel("");
+    } else if (initialLabel) {
+      setSelectedLabel(initialLabel);
     }
-  }, [value]);
+  }, [value, initialLabel]);
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {

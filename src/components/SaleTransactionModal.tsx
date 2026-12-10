@@ -14,6 +14,7 @@ import {
   rupeesToPaise,
   todayIST,
   type ProductCatalogItem,
+  type TransactionRecord,
 } from "../lib/ipc";
 import { Modal } from "./Modal";
 import { CustomerSearchSelect } from "./CustomerSearchSelect";
@@ -190,11 +191,39 @@ function TaxRateDropdown({
   );
 }
 
+function paiseToInputStr(paise: number): string {
+  if (!paise) return "";
+  return (paise / 100).toFixed(2).replace(/\.?0+$/, "");
+}
+
+function milliToQtyStr(milli: number): string {
+  if (!milli) return "1";
+  return (milli / 1000).toFixed(3).replace(/\.?0+$/, "");
+}
+
+function inferTaxPctString(taxPaise: number, taxableBasePaise: number, presets: readonly string[]): string {
+  if (taxPaise <= 0 || taxableBasePaise <= 0) return "0";
+  for (const preset of presets) {
+    if (calcTaxPaise(taxableBasePaise, pctToBps(preset)) === taxPaise) {
+      return preset;
+    }
+  }
+  const approxBps = Math.round((taxPaise * 10_000) / taxableBasePaise);
+  for (const delta of [0, -1, 1]) {
+    const candidate = Math.max(0, Math.min(10_000, approxBps + delta));
+    if (calcTaxPaise(taxableBasePaise, candidate) === taxPaise) {
+      return (candidate / 100).toFixed(2).replace(/\.?0+$/, "");
+    }
+  }
+  return ((taxPaise * 100) / taxableBasePaise).toFixed(2).replace(/\.?0+$/, "");
+}
+
 interface SaleTransactionModalProps {
   open: boolean;
   onClose: () => void;
   fixedCustomer?: { id: string; name: string };
   initialDirection?: "sent" | "received";
+  editingTransaction?: TransactionRecord | null;
   onSaved?: () => void;
 }
 
@@ -203,9 +232,11 @@ export function SaleTransactionModal({
   onClose,
   fixedCustomer,
   initialDirection = "sent",
+  editingTransaction = null,
   onSaved,
 }: SaleTransactionModalProps) {
   const qc = useQueryClient();
+  const isEditing = Boolean(editingTransaction);
 
   const [txDate, setTxDate] = useState(todayIST());
   const [saleType, setSaleType] = useState<"sent" | "received">(initialDirection);
@@ -225,6 +256,60 @@ export function SaleTransactionModal({
 
   useEffect(() => {
     if (!open) return;
+    if (editingTransaction) {
+      setTxDate(editingTransaction.txDate);
+      const isSent = editingTransaction.transactionType === "sent";
+      setSaleType(isSent ? "sent" : "received");
+      setReceivedKind(
+        editingTransaction.receivedKind === "SALES_RETURN"
+          ? "sales_return"
+          : editingTransaction.receivedKind === "OTHER"
+          ? "other"
+          : "purchase"
+      );
+      setCustomerId(editingTransaction.customerId);
+      const mappedLines: DraftSaleLine[] =
+        editingTransaction.items.length > 0
+          ? editingTransaction.items.map((it, i) => {
+              const u = it.unit?.trim() || "Pcs";
+              const isPreset = (STANDARD_UNIT_OPTIONS as readonly string[]).includes(u);
+              return {
+                key: `${editingTransaction.id}_${i}_${Date.now()}`,
+                productId: it.productId ?? null,
+                name: it.name,
+                unit: u,
+                isCustomUnit: !isPreset,
+                qty: milliToQtyStr(it.qtyMilli),
+                unitPrice: paiseToInputStr(it.pricePaise),
+                discount: paiseToInputStr(it.discountPaise || 0),
+                hsnCode: it.hsnCode || "",
+                directCost: it.directCostPaise != null ? paiseToInputStr(it.directCostPaise) : "",
+              };
+            })
+          : [emptyLine()];
+      const lineDiscSum = editingTransaction.items.reduce(
+        (acc, it) => acc + (it.discountPaise || 0),
+        0
+      );
+      const inferredBillDisc = Math.max(0, (editingTransaction.discountPaise || 0) - lineDiscSum);
+      const taxableBase = Math.max(
+        0,
+        (editingTransaction.subtotalPaise || 0) + (editingTransaction.transportationCostPaise || 0)
+      );
+      setLines(mappedLines);
+      setTransport(paiseToInputStr(editingTransaction.transportationCostPaise || 0));
+      setBillDiscount(paiseToInputStr(inferredBillDisc));
+      setCgstPct(inferTaxPctString(editingTransaction.cgstPaise || 0, taxableBase, CGST_SGST_PRESETS));
+      setSgstPct(inferTaxPctString(editingTransaction.sgstPaise || 0, taxableBase, CGST_SGST_PRESETS));
+      setIgstPct(inferTaxPctString(editingTransaction.igstPaise || 0, taxableBase, IGST_PRESETS));
+      setNotes(editingTransaction.notes || "");
+      setReceiptId(editingTransaction.receiptAttachmentId || undefined);
+      setReceiptName(editingTransaction.receiptAttachmentId ? "Existing receipt attached" : "");
+      setKeepOriginalReceipt(false);
+      setShowUnitCost(editingTransaction.items.some((it) => it.directCostPaise != null));
+      return;
+    }
+
     const saved = loadSavedGstRates();
     setTxDate(todayIST());
     setSaleType(initialDirection);
@@ -241,13 +326,15 @@ export function SaleTransactionModal({
     setReceiptName("");
     setKeepOriginalReceipt(false);
     setShowUnitCost(false);
-  }, [open, fixedCustomer?.id, initialDirection]);
+  }, [open, fixedCustomer?.id, initialDirection, editingTransaction]);
 
   const updateTaxRates = (next: SavedGstRates) => {
     setCgstPct(next.cgstPct);
     setSgstPct(next.sgstPct);
     setIgstPct(next.igstPct);
-    persistGstRates(next);
+    if (!isEditing) {
+      persistGstRates(next);
+    }
   };
 
   const handleCgstChange = (val: string) => {
@@ -313,7 +400,9 @@ export function SaleTransactionModal({
         hsnCode: l.hsnCode.trim(),
         directCostPaise: l.directCost.trim() ? rupeesToPaise(l.directCost) : undefined,
       }));
-      persistGstRates({ cgstPct, sgstPct, igstPct });
+      if (!isEditing) {
+        persistGstRates({ cgstPct, sgstPct, igstPct });
+      }
       const effectiveSaleType =
         saleType === "sent"
           ? "sent"
@@ -322,6 +411,22 @@ export function SaleTransactionModal({
           : receivedKind === "other"
           ? "received_other"
           : "received";
+      if (editingTransaction) {
+        return ipc.updateSale({
+          txId: editingTransaction.id,
+          customerId: targetCustomerId,
+          saleType: effectiveSaleType,
+          items: payloadLines,
+          transportationCostPaise: transport.trim() ? rupeesToPaise(transport) : 0,
+          billDiscountPaise: billDiscount.trim() ? rupeesToPaise(billDiscount) : 0,
+          cgstPaise: computedPreview.cgstPaise,
+          sgstPaise: computedPreview.sgstPaise,
+          igstPaise: computedPreview.igstPaise,
+          date: txDate,
+          receiptAttachmentId: receiptId,
+          notes: notes.trim(),
+        });
+      }
       return ipc.postSale({
         customerId: targetCustomerId,
         saleType: effectiveSaleType,
@@ -340,12 +445,15 @@ export function SaleTransactionModal({
     },
     onSuccess: () => {
       toast.success(
-        saleType === "sent"
+        isEditing
+          ? "Transaction updated"
+          : saleType === "sent"
           ? "Product Sent recorded"
           : receivedKind === "sales_return"
           ? "Sales Return recorded"
           : "Product Received recorded"
       );
+      void qc.invalidateQueries({ queryKey: ["entry-activity"] });
       void qc.invalidateQueries({ queryKey: ["sales-register"] });
       void qc.invalidateQueries({ queryKey: ["product-catalog"] });
       void qc.invalidateQueries({ queryKey: ["customers"] });
@@ -413,7 +521,12 @@ export function SaleTransactionModal({
   };
 
   return (
-    <Modal open={open} onClose={onClose} title="New Product Transaction" maxWidthClass="max-w-3xl">
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={isEditing ? "Edit Product Transaction" : "New Product Transaction"}
+      maxWidthClass="max-w-3xl"
+    >
       <form onSubmit={handleSubmit} className="space-y-3">
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
@@ -471,6 +584,7 @@ export function SaleTransactionModal({
             ) : (
               <CustomerSearchSelect
                 value={customerId}
+                initialLabel={editingTransaction?.customerName}
                 required
                 onSelect={(c) => setCustomerId(c?.id || "")}
               />
@@ -752,7 +866,11 @@ export function SaleTransactionModal({
             disabled={postMutation.isPending}
             className="px-4 py-2 rounded-xl bg-brand hover:opacity-90 transition-opacity text-white text-sm font-semibold disabled:opacity-50"
           >
-            {postMutation.isPending ? "Saving..." : "Save Transaction"}
+            {postMutation.isPending
+              ? "Saving..."
+              : isEditing
+              ? "Save Changes"
+              : "Save Transaction"}
           </button>
         </div>
       </form>

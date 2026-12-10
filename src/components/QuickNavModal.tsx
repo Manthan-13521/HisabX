@@ -6,6 +6,7 @@ import { useShortcuts } from "../lib/shortcuts";
 
 const DESTINATIONS = [
   { label: "Dashboard", to: "/dashboard", hint: "F11" },
+  { label: "Entry", to: "/entry", hint: "" },
   { label: "Customers", to: "/customers", hint: "F3 / F7" },
   { label: "Sales", to: "/sales", hint: "F4" },
   { label: "Payments", to: "/payments", hint: "F5" },
