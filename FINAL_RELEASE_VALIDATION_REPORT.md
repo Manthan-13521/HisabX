@@ -4,7 +4,7 @@ Campaign baseline `5c01b9d`, Schema v15. This report records the December 11, 20
 
 ## 1. Executive decision
 
-**NO-GO for a validated commercial release.** Both requested scale workloads completed. Whole-application conditional-control coverage, installer lifecycle, native Windows and live-provider gates remain open. Payments and search exceeded their performance targets at 3M active records. The controlled-pilot release assets remain the published artifacts.
+**NO-GO for a validated commercial release.** The targeted follow-up below improves Payments and search without new indexes or accounting changes and completes the isolated Windows ARM installer lifecycle. Native Intel/AMD Windows, live isolated providers, complete conditional-control coverage and unresolved performance targets remain release gates. Historical results below are preserved; the follow-up supersedes the earlier installer blocker. The controlled-pilot release assets remain published.
 
 ## 2. Functional, UI and IPC coverage
 
@@ -260,3 +260,65 @@ Fourteen ignored opt-in cases in the standard run comprised four adaptive/histor
 The SQLite shared-memory sidecar changed across the VM reboot. Normal data files and modification timestamps matched. The original app session ended during the unexpected VM reboot. That interruption is recorded as an environment failure. No proof establishes the installer as its root cause.
 
 **Final disposition.** All locally executed passing workloads are recorded with their limits. The commercial verdict remains **NO-GO**. Source synchronization does not authorize final-release promotion while the installer lifecycle, complete Windows coverage, live provider tests and performance gates remain open. The prior release is available at [controlled-pilot v1.0.0](https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.0).
+
+## 22. Targeted Payments/search and installed Windows follow-up
+
+**Scope and source.** Continues from committed campaign `77fb31ab8370749498faf2cf503b6c608e5d28db`. Only production changes are read-query planning in `services/ledger.rs`. Payments now selects the existing Schema v15 covering index for its active global register; party-specific queries retain their own planner choice. Search builds uncorrelated party/item match sets rather than joining customers and probing transaction items for every outer row. Existing substring, wildcard, case, reverse-record, pagination and integer-paise summary semantics remain in force. No schema, index, accounting, backup, retention or UI changes were made. No persistent search cache or additional database allocation was introduced. The prior statutory automatic-purge restriction is preserved.
+
+### Targeted regression and performance evidence
+
+- **PASS: 22 distinct targeted Rust tests.** The register legacy-result oracle, transactions/reconciliation, accounting audit, v15 acceptance, release accounting and export/parity suites passed. The strengthened oracle covers two parties, receipts/disbursements, inline payments in both directions, reversed rows, duplicate item names, nine search inputs including wildcards and mixed case, and cursor/offset parity. Its final focused rerun passed. The query-only fixtures use direct synthetic SQL setup; production posting correctness remains covered by the accounting suites.
+- The prior **123 standard Rust tests, 46 frontend tests and TypeScript** results remain historical evidence. The standard suite and frontend tests were not unnecessarily rerun for this backend query-only change. The installer build's TypeScript/build step passed.
+- A separate export compilation initially crashed after a temporary host LLVM library-path override. Removing that override resolved the toolchain problem; all six export tests then passed. The failed attempt is retained in its log and is not classified as a test pass.
+- The matched 300,000-row diagnostic changed Payments P95 from **607.249 ms to 23.707 ms** and Sales search from **443.188 ms to 298.288 ms** (five samples; P95 is the maximum). The initial baseline produced valid timing observations but then failed an incomplete test oracle: the expected search count omitted note matches. The oracle was corrected to include both notes and products and subsequently passed. Do not treat that initial run as a complete passing test.
+- An experimental UNION search was slower (**352.945 ms P95**) and was not used in production. Detailed investigation logs remain supporting evidence.
+
+The targeted **3,000,000-row query-only follow-up completed**, with correct independently expected payment/search counts and integer-paise totals. Performance gates did **not** pass:
+
+| Query | P50 ms | P95 / maximum ms | Existing P95 target | Result |
+| --- | ---: | ---: | ---: | --- |
+| Payments | 246.302 | 897.187 | < 500 ms | **FAIL** |
+| Sales substring search | 4770.045 | 14611.217 | < 300 ms | **FAIL** |
+
+Five samples were taken per query. The same fixture's diagnostic UNION alternative was slower at median 7855.843 ms and P95 12440.111 ms, so it was not adopted. The follow-up fixture uses one party rather than the historical multi-party distribution; cache state and sample variability were not controlled. No like-for-like 3M speedup or native Windows latency is claimed. Global summaries and arbitrary substring matches still scan substantial active data; the small rewrite does not meet the largest-data release target. Introducing cached financial totals or a new text index without a separately verified design was deliberately avoided. The profile passed correctness assertions, **not latency acceptance**. It ran in 1,358.45 seconds including synthetic setup, with 132,841,472-byte peak process RSS. The temporary large database was automatically released. The already completed 20-year and full multi-tier campaigns were not repeated.
+
+### Installed Windows application and recovery
+
+**PASS in Windows 11 ARM running the x64 payload under emulation.** Eleven scenario executions passed, including one predecessor setup and ten candidate scenarios. Silent NSIS setup was actually executed; these are installed-executable results, distinct from the earlier extracted-payload tests.
+
+| Gate | Actual follow-up result |
+| --- | --- |
+| Published predecessor installation | Installer exited 0; isolated setup and opening/sale fixture passed. |
+| Candidate upgrade | Installer exited 0; installed payload hash matched. Schema v15, 18,590 paise due and exact customer/transaction/journal/expense/payroll/receipt/invoice snapshot parity passed. |
+| Candidate fresh install | Installer exited 0; empty Schema v15 profile and required PIN replacement passed. |
+| Payments and search | UI posted a 2,555-paise receipt; independently verified 16,035-paise party due, exactly one new transaction and balanced journals. Reference, notes, party-name, missing-term and product-name searches, receipt summaries and no unintended read-query writes passed. |
+| Managed local backup and recovery | Actual UI backup, later synthetic write, wrong-PIN rejection with exact unchanged business snapshot, correct restore, reauthentication and exact earlier financial snapshot passed. |
+| Uninstall and reinstall | Silent uninstall and reinstall preserved hashes of the isolated database, attachments and backups. Reinstalled app reopened those records and showed the correct Payments summary. Final uninstall again preserved the dataset. |
+| Entry, Trends, shortcuts, themes, System Health and Downloads | Scoped controls, PDF/Excel generation, native CF_HDROP clipboard, file-open/Explorer invocation and 100 navigation parity checks passed. The ten app-only samples ranged from 79,749,120 to 79,900,672 working-set bytes with 536 handles throughout. External viewer rendering, WebView2 child memory and long-duration leak freedom are not established by this sample. |
+| Existing real installation and data | Before/after normal database and WAL hashes, sizes and modification times matched. Desktop shortcut hash and normal app PID/path matched. VM boot time remained unchanged during this follow-up. |
+
+Installers ran under the isolated SYSTEM profile with explicit disposable `C:\Temp\hisab_qa_query_20261212` destinations. A stale SYSTEM-only registration pointing to an absent old QA directory initially blocked setup. It was exported, temporarily removed for the isolated run and restored afterward. The normal user's installation registration was never changed. The test task script execution policy was scoped to those helper processes; no system execution-policy setting changed. Follow-up scheduled tasks were removed and all QA app processes were closed. Disposable fixtures and supporting evidence remain available for reproduction.
+
+### Candidate integrity and publication gate
+
+- Candidate: `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Hisab_1.0.0_x64-setup.exe`; preserved evidence copy: `work/hisab-schema15-release-qa/query-setup.exe` under the existing campaign workspace.
+- Installer size: **6,496,388 bytes (6.20 MiB)**. SHA-256: `001f812416e91d92f364a2763eff6fc7bc571b0808f1b09b96d13225bf7a39b2`.
+- Installed/extracted payload SHA-256: `d5cd43b96d029729044167ded40c88ebd0155eb10dbfe0080656100a389dcc7a`.
+- PE machine **AMD64 / 0x8664**; PE file/product version **1.0.0.0**; NSIS archive integrity passed. The PE Authenticode security directory is empty: this remains an unsigned candidate.
+- Verified production ledger source SHA-256: `b4a2adedcb46612a2d3cd5a8b9f8553804b51d120157e448d171a895736f85d9`. Later edits in this follow-up were test/report-only and do not change that payload.
+
+### Remaining release gates
+
+| Gate | Status and boundary |
+| --- | --- |
+| Native Intel/AMD Windows latest-installer acceptance | **BLOCKED:** only the ARM VM is available in this workspace. Historical native tests on older revisions do not certify this payload. |
+| Live isolated Google Drive and R2 upload/rotation/recovery | **BLOCKED:** no dedicated provider grant, folder/bucket namespace or corresponding QA credentials are configured. Host provider environment checks returned absent; the fresh Windows test profiles deliberately use memory credentials. Production credentials and the attached desktop client JSON were not reused. No live provider pass is claimed. |
+| Every command branch and conditional control state | **UNVERIFIED beyond recorded scope:** the prior 127-command/356-control inventory is not complete acceptance coverage. This follow-up closes the specified installed query/recovery/lifecycle paths, not every unrelated control or previously excluded Payroll/attendance campaign. |
+| Latest Payments/search performance | **FAIL:** 897.187 ms and 14,611.217 ms P95 respectively in the focused 3M fixture; see measurement limits above. |
+| Prior Dashboard30d/System Health performance misses | **UNRESOLVED historical measurements:** outside these two query changes; no fresh pass is claimed. |
+| Signing | **BLOCKED:** candidate remains unsigned; no signing certificate supplied. |
+| Statutory deletion eligibility | **NOT ENABLED:** records remain protected until reliable eligibility is established. |
+
+Evidence is stored in the existing `work/hisab-schema15-release-qa` directory: `query-targeted-regression.log`, `query-parity-final.log`, `query-export-regression-retry.log`, `query-profile-before.log`, `query-profile-after-unique.log`, `query-profile-3m.log`, `query-release-integrity.json`, `query-ui-evidence.zip`, the extracted eleven JSON evidence files, the staged helper scripts and `query-windows-before.json` / `query-windows-after.json`. The earlier overlapping `query-profile-after.log` was not used as final evidence.
+
+**Decision: NO-GO for commercial release.** Preserve the current controlled-pilot `v1.0.0` assets. Commit/push the verified source and this evidence update; do not replace release assets or imply that blocked/unverified gates passed.

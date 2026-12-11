@@ -654,8 +654,9 @@ pub fn build_transaction_where_clause(
             let pat = format!("%{}%", trimmed.to_lowercase());
             let idx = bind_vals.len() + 1;
             clauses.push(format!(
-                "(c.name_lower LIKE ?{idx} OR LOWER(t.notes) LIKE ?{idx} OR LOWER(t.reference_no) LIKE ?{idx}
-                  OR EXISTS (SELECT 1 FROM transaction_items ti WHERE ti.transaction_id = t.id AND LOWER(ti.name) LIKE ?{idx}))"
+                "(t.customer_id IN (SELECT id FROM customers WHERE name_lower LIKE ?{idx})
+                  OR LOWER(t.notes) LIKE ?{idx} OR LOWER(t.reference_no) LIKE ?{idx}
+                  OR t.id IN (SELECT transaction_id FROM transaction_items WHERE LOWER(name) LIKE ?{idx}))"
             ));
             bind_vals.push(SqlValue::Text(pat));
         }
@@ -736,12 +737,18 @@ const TX_SELECT_COLS: &str = "
     t.revision,
     t.tx_date_epoch_ms";
 
-fn has_customer_search(filter: &TransactionFilter) -> bool {
-    filter
-        .search
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
+// The active Payments predicate exactly matches the existing covering index.
+// Prefer it for full-register scans; a party-specific lookup can use its own index.
+fn transaction_from(filter: &TransactionFilter) -> &'static str {
+    if !filter.include_reversed.unwrap_or(true)
+        && !filter.only_payments.unwrap_or(false)
+        && filter.category.as_deref().is_some_and(|category| category.eq_ignore_ascii_case("PAYMENT_OR_INLINE"))
+        && filter.customer_id.as_deref().is_none_or(|id| id.trim().is_empty())
+    {
+        "FROM transactions t INDEXED BY idx_tx_active_payments_view"
+    } else {
+        "FROM transactions t"
+    }
 }
 
 pub fn list_transactions(
@@ -767,16 +774,11 @@ fn query_transactions(
     };
 
     let (where_sql, bind_vals) = build_transaction_where_clause(filter)?;
-    let needs_customer_join = has_customer_search(filter);
+    let from_sql = transaction_from(filter);
     let total: i64 = if let Some(t) = known_total {
         t
     } else {
-        let count_from = if needs_customer_join {
-            "FROM transactions t JOIN customers c ON c.id = t.customer_id"
-        } else {
-            "FROM transactions t"
-        };
-        let count_sql = format!("SELECT COUNT(*) {count_from} {where_sql}");
+        let count_sql = format!("SELECT COUNT(*) {from_sql} {where_sql}");
         conn.query_row(
             &count_sql,
             rusqlite::params_from_iter(bind_vals.iter()),
@@ -861,7 +863,7 @@ fn query_transactions(
 
     let query_sql = format!(
         "SELECT {TX_SELECT_COLS}
-         FROM transactions t
+         {from_sql}
          JOIN customers c ON c.id = t.customer_id
          {query_where}
          ORDER BY {order_sql}
@@ -962,11 +964,7 @@ fn sales_register(
     let mut sum_filter = sale_filter.clone();
     sum_filter.include_reversed = Some(false);
     let (sum_where_sql, sum_binds) = build_transaction_where_clause(&sum_filter)?;
-    let sum_from = if has_customer_search(&sum_filter) {
-        "FROM transactions t JOIN customers c ON c.id = t.customer_id"
-    } else {
-        "FROM transactions t"
-    };
+    let sum_from = transaction_from(&sum_filter);
 
     let (
         active_count,
@@ -1095,11 +1093,7 @@ fn payments_register(
     let mut sum_filter = pay_filter.clone();
     sum_filter.include_reversed = Some(false);
     let (sum_where_sql, sum_binds) = build_transaction_where_clause(&sum_filter)?;
-    let sum_from = if has_customer_search(&sum_filter) {
-        "FROM transactions t JOIN customers c ON c.id = t.customer_id"
-    } else {
-        "FROM transactions t"
-    };
+    let sum_from = transaction_from(&sum_filter);
     let (active_count, total_receipts_paise, total_disbursements_paise): (i64, i64, i64) = conn.query_row(
         &format!(
             "SELECT

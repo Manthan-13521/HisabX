@@ -657,3 +657,120 @@ fn sales_register_exports_1k_10k_50k() {
         Ok(())
     }).unwrap();
 }
+
+
+#[test]
+#[ignore = "targeted register query profiling"]
+fn targeted_register_query_profile() {
+    let dir = TempDir::new().unwrap();
+    let state = AppState::initialize_with_secrets(
+        dir.path().to_path_buf(), Arc::new(MemorySecretStore::new()),
+    ).unwrap();
+    let rows = std::env::var("HISAB_QUERY_PROFILE_ROWS").unwrap_or_else(|_| "300000".into()).parse::<i64>().unwrap();
+    let day = Utc::now().with_timezone(&Kolkata).date_naive();
+    state.with_conn(|conn| {
+        let customer = customers::create_customer(conn, hisab_desktop_lib::models::CreateCustomerInput {
+            name: "Profile Customer".into(), phone:None,business_name:None,gst_number:None,address:None,notes:None,
+            opening_balance_paise:None,opening_date:None,
+        })?;
+        for start in (0..rows).step_by(50_000) {
+            seed_up_to(conn, &[customer.id.clone()], start, (start+50_000).min(rows), false, day);
+        }
+        let filter = TransactionFilter { include_reversed:Some(false),limit:Some(50),..Default::default() };
+        measure(rows, "payments", 5, || ledger::list_payments_with_summary(conn,&filter))?;
+        let search = TransactionFilter { search:Some("Ceiling Fan".into()),..filter.clone() };
+        measure(rows, "search", 5, || ledger::list_sales_register(conn,&search))?;
+        let payments=ledger::list_payments_with_summary(conn,&filter)?;
+        assert_eq!(payments.total,(rows+2)/3);
+        assert_eq!(payments.summary.total_receipts_paise,((rows+2)/3)*25_000);
+        let candidates="t.id IN (
+            SELECT id FROM transactions WHERE LOWER(notes) LIKE '%ceiling fan%' OR LOWER(reference_no) LIKE '%ceiling fan%'
+            UNION SELECT t.id FROM customers c JOIN transactions t ON t.customer_id=c.id WHERE c.name_lower LIKE '%ceiling fan%'
+            UNION SELECT transaction_id FROM transaction_items WHERE LOWER(name) LIKE '%ceiling fan%'
+        )";
+        measure(rows,"search-candidate-union",5, || conn.query_row(
+            &format!("SELECT COUNT(*),SUM(amount_paise) FROM transactions t WHERE t.is_reversed=0 AND t.doc_kind!='REVERSAL' AND t.category='SALE' AND {candidates}"),
+            [],|row|Ok::<_,rusqlite::Error>((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?)),
+        ))?;
+        let result=ledger::list_sales_register(conn,&search)?;
+        let expected=(0..rows).filter(|i| i%3!=0 && (i%20==0 || i%50==0)).count() as i64;
+        assert_eq!(result.total,expected);
+        assert_eq!(result.sent_total_paise,expected*50_000);
+        let (where_sql,binds)=ledger::build_transaction_where_clause(&TransactionFilter {
+            category:Some("PAYMENT_OR_INLINE".into()),..filter
+        })?;
+        for hint in ["", " INDEXED BY idx_tx_active_payments_view"] {
+            let sql=format!("EXPLAIN QUERY PLAN SELECT COUNT(*),SUM(amount_paise) FROM transactions t{hint} {where_sql}");
+            let mut stmt=conn.prepare(&sql)?;
+            let plans=stmt.query_map(rusqlite::params_from_iter(binds.iter()),|row|row.get::<_,String>(3))?.collect::<Result<Vec<_>,_>>()?;
+            eprintln!("QUERY_PLAN {hint:?} {plans:?}");
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn register_search_and_payment_queries_preserve_legacy_results() {
+    let dir=TempDir::new().unwrap();
+    let state=AppState::initialize_with_secrets(dir.path().to_path_buf(),Arc::new(MemorySecretStore::new())).unwrap();
+    state.with_conn(|conn| {
+        let party=customers::create_customer(conn,hisab_desktop_lib::models::CreateCustomerInput {
+            name:"Mixed CASE ceiling customer".into(),phone:None,business_name:None,gst_number:None,address:None,notes:None,
+            opening_balance_paise:None,opening_date:None,
+        })?;
+        let other=customers::create_customer(conn,hisab_desktop_lib::models::CreateCustomerInput {
+            name:"Other Query Party".into(),phone:None,business_name:None,gst_number:None,address:None,notes:None,
+            opening_balance_paise:None,opening_date:None,
+        })?;
+        seed_up_to(conn,&[party.id.clone(),other.id.clone()],0,180,false,Utc::now().with_timezone(&Kolkata).date_naive());
+        conn.execute("UPDATE transactions SET transaction_type='paid' WHERE id IN ('sc-00000006','sc-00000009')",[])?;
+        conn.execute("UPDATE transactions SET transaction_type='received' WHERE id='sc-00000002'",[])?;
+        conn.execute("UPDATE transactions SET paid_amount_paise=1234 WHERE category='SALE' AND id IN ('sc-00000001','sc-00000002')",[])?;
+        conn.execute("UPDATE transactions SET is_reversed=1 WHERE id IN ('sc-00000003','sc-00000004')",[])?;
+        conn.execute("INSERT INTO transaction_items (transaction_id,line_order,name,unit,qty_milli,price_paise) VALUES ('sc-00000020',1,'Copper Ceiling Fan','Pcs',1000,25000)",[])?;
+        let legacy_search="(c.name_lower LIKE ?1 OR LOWER(t.notes) LIKE ?1 OR LOWER(t.reference_no) LIKE ?1 OR EXISTS (SELECT 1 FROM transaction_items ti WHERE ti.transaction_id=t.id AND LOWER(ti.name) LIKE ?1))";
+        for term in ["ceiling","CEILING","Copper","UTR","dispatch","not present","%","_", "  ceiling  "] {
+            for include_reversed in [false,true] {
+                for category in ["SALE","PAYMENT_OR_INLINE"] {
+                    let filter=TransactionFilter { search:Some(term.into()), category:Some(category.into()),include_reversed:Some(include_reversed),limit:Some(200),..Default::default() };
+                    let mut expected_stmt=conn.prepare(&format!(
+                        "SELECT t.id FROM transactions t JOIN customers c ON c.id=t.customer_id WHERE {legacy_search}
+                         AND (?2 OR (t.is_reversed=0 AND t.doc_kind!='REVERSAL'))
+                         AND ((?3='SALE' AND t.category='SALE') OR (?3='PAYMENT_OR_INLINE' AND (t.category='PAYMENT' OR (t.category='SALE' AND t.paid_amount_paise>0))))
+                         ORDER BY t.tx_date_epoch_ms DESC,t.created_at DESC,t.id DESC"
+                    ))?;
+                    let expected=expected_stmt.query_map(params![format!("%{}%",term.trim().to_lowercase()),include_reversed,category],|row|row.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+                    let actual=ledger::list_transactions(conn,&filter)?;
+                    assert_eq!(actual.total,expected.len() as i64,"{term} {include_reversed} {category}");
+                    assert_eq!(actual.data.iter().map(|row|row.id.clone()).collect::<Vec<_>>(),expected);
+                    if category=="PAYMENT_OR_INLINE" {
+                        let pay=ledger::list_payments_with_summary(conn,&filter)?;
+                        assert_eq!(pay.total,expected.len() as i64);
+                        let pat=format!("%{}%",term.trim().to_lowercase());
+                        let sums:(i64,i64)=conn.query_row(&format!(
+                            "SELECT
+                             COALESCE(SUM(CASE WHEN t.category='PAYMENT' AND t.transaction_type='received' THEN t.amount_paise WHEN t.category='SALE' AND t.transaction_type='sent' THEN t.paid_amount_paise ELSE 0 END),0),
+                             COALESCE(SUM(CASE WHEN t.category='PAYMENT' AND t.transaction_type='paid' THEN t.amount_paise WHEN t.category='SALE' AND t.transaction_type='received' THEN t.paid_amount_paise ELSE 0 END),0)
+                             FROM transactions t JOIN customers c ON c.id=t.customer_id WHERE {legacy_search}
+                             AND t.is_reversed=0 AND t.doc_kind!='REVERSAL'
+                             AND (t.category='PAYMENT' OR (t.category='SALE' AND t.paid_amount_paise>0))"
+                        ),[pat],|row|Ok((row.get(0)?,row.get(1)?)))?;
+                        assert_eq!(pay.summary.total_receipts_paise,sums.0);
+                        assert_eq!(pay.summary.total_disbursements_paise,sums.1);
+                        assert_eq!(pay.summary.net_cashflow_paise,sums.0-sums.1);
+                    }
+                }
+            }
+        }
+        let filter=TransactionFilter {include_reversed:Some(false),limit:Some(15),..Default::default()};
+        let first=ledger::list_payments_with_summary(conn,&filter)?;
+        assert_eq!(first.total,61);
+        let cursor=first.next_cursor.unwrap();
+        let next=ledger::list_payments_with_summary(conn,&TransactionFilter {
+            page:Some(2),cursor_epoch_ms:Some(cursor.epoch_ms),cursor_created_at:Some(cursor.created_at),cursor_id:Some(cursor.id),cursor_dir:Some("next".into()),..filter.clone()
+        })?;
+        let offset=ledger::list_payments_with_summary(conn,&TransactionFilter {page:Some(2),..filter})?;
+        assert_eq!(next.data.iter().map(|row|&row.id).collect::<Vec<_>>(),offset.data.iter().map(|row|&row.id).collect::<Vec<_>>());
+        Ok(())
+    }).unwrap();
+}
