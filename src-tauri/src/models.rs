@@ -1313,6 +1313,26 @@ pub struct ExportResult {
     pub data_b64: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadEntry {
+    pub id: String,
+    pub filename: String,
+    pub file_path: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub downloaded_at: String,
+    #[serde(default)]
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveDownloadResult {
+    pub entry: DownloadEntry,
+    pub entries: Vec<DownloadEntry>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupEntry {

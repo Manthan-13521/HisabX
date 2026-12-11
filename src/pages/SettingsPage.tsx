@@ -19,13 +19,13 @@ import toast from "react-hot-toast";
 import { CloudBackupSection } from "../components/CloudBackupSection";
 import { Modal } from "../components/Modal";
 import {
-  downloadExportResult,
   formatDateTimeDDMMYYYY,
   formatRupees,
   ipc,
   parseIpcError,
   rupeesToPaise,
 } from "../lib/ipc";
+import { runTrackedExport } from "../lib/downloads";
 import { useAuth } from "../lib/auth";
 import { useShortcuts } from "../lib/shortcuts";
 
@@ -565,8 +565,11 @@ export function SettingsPage() {
               type="button"
               onClick={async () => {
                 try {
-                  const res = await ipc.exportFullJson();
-                  downloadExportResult(res);
+                  await runTrackedExport(
+                    "Full JSON snapshot",
+                    () => ipc.exportFullJson(),
+                    (r) => r
+                  );
                   toast.success("JSON snapshot exported");
                 } catch (e) {
                   toast.error(parseIpcError(e));

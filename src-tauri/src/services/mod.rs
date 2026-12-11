@@ -4,6 +4,7 @@ pub mod business;
 pub mod customer_export;
 pub mod customers;
 pub mod data_management;
+pub mod downloads;
 pub mod engine;
 pub mod expenses;
 pub mod exports;

@@ -21,8 +21,8 @@ use crate::error::AppError;
 use crate::models::*;
 use crate::services::engine::EngineResult;
 use crate::services::{
-    accounting, analytics, business, customer_export, customers, engine, expenses, exports,
-    health, housekeeping, labour, ledger, product_catalog, report_exports, system_health,
+    accounting, analytics, business, customer_export, customers, downloads, engine, expenses,
+    exports, health, housekeeping, labour, ledger, product_catalog, report_exports, system_health,
 };
 use crate::state::AppState;
 use std::path::PathBuf;
@@ -1356,6 +1356,121 @@ fn cmd_export_worker_statement_xlsx(
         .map_err(|e| e.to_ipc_string())
 }
 
+fn resolve_app_downloads_dir(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> error::AppResult<PathBuf> {
+    use tauri::Manager;
+    downloads::resolve_downloads_dir(app.path().download_dir().ok(), &state.paths.data_dir)
+}
+
+#[tauri::command]
+fn cmd_save_and_register_download(
+    token: String,
+    filename: String,
+    mime_type: String,
+    data_b64: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<SaveDownloadResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let dir = resolve_app_downloads_dir(&app, &state)?;
+            downloads::save_and_register_download(conn, &dir, &filename, &mime_type, &data_b64)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_recent_downloads(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<Vec<DownloadEntry>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            downloads::list_recent_downloads(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_clear_download_history(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            downloads::clear_download_history(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_open_downloaded_file(
+    token: String,
+    id: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let dir = resolve_app_downloads_dir(&app, &state)?;
+            downloads::open_downloaded_file(conn, &dir, &id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_show_downloaded_file_in_folder(
+    token: String,
+    id: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let dir = resolve_app_downloads_dir(&app, &state)?;
+            downloads::show_downloaded_file_in_folder(conn, &dir, &id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_open_downloads_folder(
+    token: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let dir = resolve_app_downloads_dir(&app, &state)?;
+            downloads::open_downloads_folder(&dir)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_copy_downloaded_file_to_clipboard(
+    token: String,
+    id: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let dir = resolve_app_downloads_dir(&app, &state)?;
+            downloads::copy_downloaded_file_to_clipboard(conn, &dir, &id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // CLOUD BACKUP & DISASTER RECOVERY
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2265,6 +2380,13 @@ pub fn run() {
             cmd_run_maintenance_scheduler,
             cmd_get_maintenance_status,
             cmd_retry_maintenance,
+            cmd_save_and_register_download,
+            cmd_list_recent_downloads,
+            cmd_clear_download_history,
+            cmd_open_downloaded_file,
+            cmd_show_downloaded_file_in_folder,
+            cmd_open_downloads_folder,
+            cmd_copy_downloaded_file_to_clipboard,
             ];
             handler(invoke)
         })
@@ -2334,7 +2456,9 @@ mod privileged_command_tests {
             date: None, notes: None, receipt_attachment_id: None, idempotency_key: "qa-unauthenticated".into(),
             allow_duplicate: true,
         }, app.state()).unwrap_err();
-        for error in [cleanup, payment] {
+        let list_dl = cmd_list_recent_downloads(String::new(), app.state()).unwrap_err();
+        let clear_dl = cmd_clear_download_history(String::new(), app.state()).unwrap_err();
+        for error in [cleanup, payment, list_dl, clear_dl] {
             let payload: serde_json::Value = serde_json::from_str(&error).unwrap();
             assert_eq!(payload["code"], "UNAUTHORIZED");
         }

@@ -6,7 +6,6 @@ import toast from "react-hot-toast";
 import {
   calcLineAmountPaise,
   calcTaxPaise,
-  downloadExportResult,
   formatDateDDMMYYYY,
   formatRupees,
   ipc,
@@ -19,6 +18,7 @@ import {
   type ProductCatalogItem,
 } from "../lib/ipc";
 import { useAuth } from "../lib/auth";
+import { runTrackedExport } from "../lib/downloads";
 import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { ProductSearchSelect } from "../components/ProductSearchSelect";
 import { DateInput } from "../components/DateInput";
@@ -195,52 +195,58 @@ export function InvoicePage() {
 
   const genMut = useMutation({
     mutationFn: async () => {
-      if (linkedSaleId) {
-        return ipc.generateLinkedInvoicePdf({
-          invoiceNumber: invoiceNumber.trim() || undefined,
-          saleTransactionId: linkedSaleId,
-          isGstInvoice,
-          cgstBps: totals.cgstBps,
-          sgstBps: totals.sgstBps,
-          igstBps: totals.igstBps,
-          notes: notes.trim() || undefined,
-          terms: terms.trim() || undefined,
-        });
-      }
-      return ipc.generateInvoicePdf({
-        invoiceNumber: invoiceNumber.trim(),
-        invoiceDate,
-        isGstInvoice,
-        customerId: customerId || null,
-        customerName: custName.trim(),
-        customerBusinessName: custBiz.trim(),
-        customerAddr1: custAddr1.trim(),
-        customerAddr2: custAddr2.trim(),
-        customerGst: custGst.trim(),
-        bdesc: profile?.invoiceDescription || "",
-        cgstBps: totals.cgstBps,
-        sgstBps: totals.sgstBps,
-        igstBps: totals.igstBps,
-        discountPaise: totals.discP,
-        transportationCostPaise: totals.transP,
-        notes: notes.trim() || undefined,
-        terms: terms.trim() || undefined,
-        bankName: profile?.bankName || "",
-        bankBranch: profile?.bankBranch || "",
-        bankAccount: profile?.bankAccount || "",
-        bankIfsc: profile?.bankIfsc || "",
-        products: lines.map((l) => ({
-          productId: l.productId,
-          desc: l.desc.trim(),
-          unit: l.unit.trim() || "Pcs",
-          hsn: l.hsn.trim(),
-          qtyMilli: parseQtyMilli(l.qty),
-          ratePaise: rupeesToPaise(l.rate),
-        })),
-      });
+      const numLabel = invoiceNumber.trim() || "Invoice";
+      return runTrackedExport(
+        `Invoice PDF (${numLabel})`,
+        async () => {
+          if (linkedSaleId) {
+            return ipc.generateLinkedInvoicePdf({
+              invoiceNumber: invoiceNumber.trim() || undefined,
+              saleTransactionId: linkedSaleId,
+              isGstInvoice,
+              cgstBps: totals.cgstBps,
+              sgstBps: totals.sgstBps,
+              igstBps: totals.igstBps,
+              notes: notes.trim() || undefined,
+              terms: terms.trim() || undefined,
+            });
+          }
+          return ipc.generateInvoicePdf({
+            invoiceNumber: invoiceNumber.trim(),
+            invoiceDate,
+            isGstInvoice,
+            customerId: customerId || null,
+            customerName: custName.trim(),
+            customerBusinessName: custBiz.trim(),
+            customerAddr1: custAddr1.trim(),
+            customerAddr2: custAddr2.trim(),
+            customerGst: custGst.trim(),
+            bdesc: profile?.invoiceDescription || "",
+            cgstBps: totals.cgstBps,
+            sgstBps: totals.sgstBps,
+            igstBps: totals.igstBps,
+            discountPaise: totals.discP,
+            transportationCostPaise: totals.transP,
+            notes: notes.trim() || undefined,
+            terms: terms.trim() || undefined,
+            bankName: profile?.bankName || "",
+            bankBranch: profile?.bankBranch || "",
+            bankAccount: profile?.bankAccount || "",
+            bankIfsc: profile?.bankIfsc || "",
+            products: lines.map((l) => ({
+              productId: l.productId,
+              desc: l.desc.trim(),
+              unit: l.unit.trim() || "Pcs",
+              hsn: l.hsn.trim(),
+              qtyMilli: parseQtyMilli(l.qty),
+              ratePaise: rupeesToPaise(l.rate),
+            })),
+          });
+        },
+        ([exportRes]) => exportRes
+      );
     },
-    onSuccess: ([exportRes, inv]) => {
-      downloadExportResult(exportRes);
+    onSuccess: ([, inv]) => {
       toast.success(`Generated Invoice ${inv.invoiceNumber}`);
       setLinkedSaleId(null);
       setLastIssuedNumber(inv.invoiceNumber);
@@ -685,8 +691,12 @@ export function InvoicePage() {
                       type="button"
                       onClick={async () => {
                         try {
-                          const res = await ipc.getInvoicePdf(inv.id);
-                          downloadExportResult(res);
+                          const res = await runTrackedExport(
+                            `Invoice ${inv.invoiceNumber}.pdf`,
+                            () => ipc.getInvoicePdf(inv.id),
+                            (r) => r
+                          );
+                          toast.success(`Exported ${res.filename}`);
                         } catch (e) {
                           toast.error(parseIpcError(e));
                         }

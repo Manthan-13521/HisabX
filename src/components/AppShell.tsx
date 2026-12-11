@@ -24,6 +24,7 @@ import {
 import { useAuth } from "../lib/auth";
 import { useShortcuts } from "../lib/shortcuts";
 import { CalculatorWidget } from "./CalculatorWidget";
+import { DownloadsDropdown } from "./DownloadsDropdown";
 
 const HISAB_NAV_ITEMS = [
   { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard, shortcutId: "dashboard" },
@@ -143,6 +144,7 @@ export function AppShell({
             </span>
           </div>
           <div className="flex items-center gap-2">
+            <DownloadsDropdown />
             <button
               type="button"
               onClick={() => setHelpOpen(true)}

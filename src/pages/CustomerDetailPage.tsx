@@ -17,7 +17,6 @@ import {
 } from "lucide-react";
 import toast from "react-hot-toast";
 import {
-  downloadExportResult,
   fileToBase64,
   formatRupees,
   generateIdempotencyKey,
@@ -31,6 +30,7 @@ import {
   type DatePresetKey,
 } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
+import { runTrackedExport } from "../lib/downloads";
 import { AttachmentViewer } from "../components/AttachmentViewer";
 import { DateInput } from "../components/DateInput";
 import { Modal } from "../components/Modal";
@@ -257,11 +257,14 @@ export function CustomerDetailPage() {
         transactionType: txTypeFilter || undefined,
         paymentMethod: methodFilter || undefined,
       };
-      const res =
-        kind === "xlsx"
-          ? await ipc.exportCustomerHistoryXlsx(filter)
-          : await ipc.exportCustomerHistoryPdf(filter);
-      downloadExportResult(res);
+      const res = await runTrackedExport(
+        kind === "xlsx" ? "Customer Ledger Excel" : "Customer Ledger PDF",
+        () =>
+          kind === "xlsx"
+            ? ipc.exportCustomerHistoryXlsx(filter)
+            : ipc.exportCustomerHistoryPdf(filter),
+        (r) => r
+      );
       toast.success(`Exported ${res.filename}`);
     } catch (err) {
       toast.error(parseIpcError(err));

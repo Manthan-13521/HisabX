@@ -16,6 +16,17 @@ const pendingReadOnlyRequests = new Map<string, Promise<unknown>>();
 export function clearPendingIpcRequests() {
   currentDatasetEpoch += 1;
   pendingReadOnlyRequests.clear();
+  for (const listener of sessionResetListeners) {
+    listener();
+  }
+}
+
+const sessionResetListeners = new Set<() => void>();
+export function onIpcSessionReset(listener: () => void): () => void {
+  sessionResetListeners.add(listener);
+  return () => {
+    sessionResetListeners.delete(listener);
+  };
 }
 
 export function pendingIpcRequestCount(): number {
@@ -1139,6 +1150,21 @@ export interface ExportResult {
   dataB64: string;
 }
 
+export interface DownloadEntry {
+  id: string;
+  filename: string;
+  filePath: string;
+  mimeType: string;
+  sizeBytes: number;
+  downloadedAt: string;
+  exists: boolean;
+}
+
+export interface SaveDownloadResult {
+  entry: DownloadEntry;
+  entries: DownloadEntry[];
+}
+
 export interface BackupEntry {
   backupId: string;
   path: string;
@@ -1720,6 +1746,22 @@ export const ipc = {
     authedInvoke<ExportResult>("cmd_export_analysis_xlsx", { input }),
   exportAnalysisPdf: (input: AnalysisExportInput) =>
     authedInvoke<ExportResult>("cmd_export_analysis_pdf", { input }),
+
+  // Downloads Manager
+  saveAndRegisterDownload: (input: { filename: string; mimeType: string; dataB64: string }) =>
+    authedInvoke<SaveDownloadResult>("cmd_save_and_register_download", input),
+  listRecentDownloads: () =>
+    authedReadInvoke<DownloadEntry[]>("cmd_list_recent_downloads"),
+  clearDownloadHistory: () =>
+    authedInvoke<void>("cmd_clear_download_history"),
+  openDownloadedFile: (id: string) =>
+    authedInvoke<void>("cmd_open_downloaded_file", { id }),
+  showDownloadedFileInFolder: (id: string) =>
+    authedInvoke<void>("cmd_show_downloaded_file_in_folder", { id }),
+  openDownloadsFolder: () =>
+    authedInvoke<void>("cmd_open_downloads_folder"),
+  copyDownloadedFileToClipboard: (id: string) =>
+    authedInvoke<void>("cmd_copy_downloaded_file_to_clipboard", { id }),
 };
 
 // ─── Precision Formatting & Parsing Helpers ────────────────────────────────
@@ -1845,7 +1887,18 @@ export function generateIdempotencyKey(): string {
   return `idemp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function downloadExportResult(result: ExportResult) {
+export function isTauriDesktopRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+type ExportSaveHandler = (result: ExportResult) => Promise<DownloadEntry | null>;
+let customExportSaveHandler: ExportSaveHandler | null = null;
+
+export function registerExportSaveHandler(handler: ExportSaveHandler | null) {
+  customExportSaveHandler = handler;
+}
+
+export function triggerBrowserBlobDownload(result: ExportResult) {
   const bytes = Uint8Array.from(atob(result.dataB64), (c) => c.charCodeAt(0));
   const blob = new Blob([bytes], { type: result.mimeType });
   const url = URL.createObjectURL(blob);
@@ -1856,6 +1909,14 @@ export function downloadExportResult(result: ExportResult) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function downloadExportResult(result: ExportResult): Promise<DownloadEntry | null> {
+  if (customExportSaveHandler) {
+    return customExportSaveHandler(result);
+  }
+  triggerBrowserBlobDownload(result);
+  return null;
 }
 
 export async function fileToBase64(file: File): Promise<string> {

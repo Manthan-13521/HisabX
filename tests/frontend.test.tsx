@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { ReactElement } from "react";
 
 import { AppShell } from "../src/components/AppShell";
+import { ExportActionButtons } from "../src/components/ExportActionButtons";
 import { Modal } from "../src/components/Modal";
 import { PaymentTransactionModal } from "../src/components/PaymentTransactionModal";
 import { QuickNavModal } from "../src/components/QuickNavModal";
@@ -24,6 +25,12 @@ import { SettingsPage } from "../src/pages/SettingsPage";
 import { LoginPage } from "../src/pages/LoginPage";
 import { MaintenanceStatusBanner } from "../src/components/MaintenanceStatusBanner";
 import { ShortcutsProvider } from "../src/lib/shortcuts";
+import {
+  beginDownloadJob,
+  finishDownloadJobFailure,
+  finishDownloadJobSuccess,
+  resetDownloadsStore,
+} from "../src/lib/downloads";
 import {
   buildLedgerDisplayRows,
   friendlyTxTypeLabel,
@@ -1374,7 +1381,7 @@ it("requires a fresh payment confirmation when the draft changes", async () => {
 
 
 it("waits for a refreshed invoice number after saving an automatically numbered invoice", async () => {
-  const download = vi.spyOn(invoiceExports, "downloadExportResult").mockImplementation(() => {});
+  const download = vi.spyOn(invoiceExports, "downloadExportResult").mockResolvedValue(null);
   const existingImplementation = invokeMock.getMockImplementation()!;
   let finishRefresh!: (number: string) => void;
   const refreshed = new Promise<string>((resolve) => { finishRefresh = resolve; });
@@ -2666,5 +2673,177 @@ describe("Performance, Pagination, Concurrency & System Health", () => {
         Boolean((c[1] as { filter?: { search?: string } })?.filter?.search),
     );
     expect(allSearchCalls).toHaveLength(1);
+  });
+});
+
+describe("Global Downloads Manager", () => {
+  afterEach(() => {
+    resetDownloadsStore();
+    invoiceExports.setAuthToken(null);
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  });
+
+  it("places Downloads left of Shortcuts and Calculator, handles open/copy/folder/unavailable/clear, and limits to 10 items", async () => {
+    const initialHistory: invoiceExports.DownloadEntry[] = [
+      {
+        id: "dl_1",
+        filename: "Manthan_Customer_Report.pdf",
+        filePath: "C:\\Users\\manth\\Downloads\\Manthan_Customer_Report.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 250880,
+        downloadedAt: new Date().toISOString(),
+        exists: true,
+      },
+      {
+        id: "dl_2",
+        filename: "Missing_Old_Report.xlsx",
+        filePath: "C:\\Users\\manth\\Downloads\\Missing_Old_Report.xlsx",
+        mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        sizeBytes: 131072,
+        downloadedAt: new Date(Date.now() - 300_000).toISOString(),
+        exists: false,
+      },
+    ];
+    let stored = [...initialHistory];
+    let seq = 10;
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invoiceExports.setAuthToken("test_tok");
+
+    const baseImpl = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "cmd_list_recent_downloads") return [...stored];
+      if (command === "cmd_save_and_register_download") {
+        const a = args as { filename: string; mimeType: string; dataB64: string };
+        const entry: invoiceExports.DownloadEntry = {
+          id: `dl_${++seq}`,
+          filename: a.filename,
+          filePath: `C:\\Users\\manth\\Downloads\\${a.filename}`,
+          mimeType: a.mimeType,
+          sizeBytes: 4096,
+          downloadedAt: new Date().toISOString(),
+          exists: true,
+        };
+        stored = [entry, ...stored].slice(0, 10);
+        return { entry, entries: stored };
+      }
+      if (command === "cmd_open_downloaded_file") return undefined;
+      if (command === "cmd_copy_downloaded_file_to_clipboard") return undefined;
+      if (command === "cmd_show_downloaded_file_in_folder") return undefined;
+      if (command === "cmd_open_downloads_folder") return undefined;
+      if (command === "cmd_clear_download_history") {
+        stored = [];
+        return undefined;
+      }
+      return baseImpl ? baseImpl(command, args) : undefined;
+    });
+
+    try {
+      wrap(
+        <AppShell>
+          <ExportActionButtons
+            onExport={async (kind) =>
+              kind === "pdf"
+                ? {
+                    filename: "Sales_Register_Today.pdf",
+                    mimeType: "application/pdf",
+                    sizeBytes: 4096,
+                    dataB64: btoa("%PDF-1.4"),
+                  }
+                : {
+                    filename: "Sales_Register_Today.xlsx",
+                    mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    sizeBytes: 4096,
+                    dataB64: btoa("PK"),
+                  }
+            }
+          />
+        </AppShell>,
+        "/sales"
+      );
+
+      // Header placement order: Downloads -> Shortcuts (F1) -> Calculator
+      const header = document.querySelector("header")!;
+      const headerButtons = within(header).getAllByRole("button");
+      const labels = headerButtons.map((b) => b.textContent?.trim());
+      const dlIdx = labels.findIndex((l) => l === "Downloads");
+      const scIdx = labels.findIndex((l) => l?.startsWith("Shortcuts"));
+      const calcIdx = labels.findIndex((l) => l === "Calculator");
+      expect(dlIdx).toBeGreaterThanOrEqual(0);
+      expect(scIdx).toBe(dlIdx + 1);
+      expect(calcIdx).toBe(scIdx + 1);
+
+      // Failed export stays transient notice and never enters downloaded entries
+      const failId = beginDownloadJob("Broken Report");
+      finishDownloadJobFailure(failId, new Error("Disk full"));
+      fireEvent.click(within(header).getByRole("button", { name: /^Downloads$/i }));
+      expect(await screen.findByText("Manthan_Customer_Report.pdf")).toBeInTheDocument();
+      expect(screen.getByText(/Failed · Disk full/i)).toBeInTheDocument();
+      expect(screen.getByText("Missing_Old_Report.xlsx")).toBeInTheDocument();
+      expect(screen.getByText("File unavailable")).toBeInTheDocument();
+
+      // Clicking filename opens file; copy & folder icons trigger native commands
+      fireEvent.click(screen.getByRole("button", { name: "Manthan_Customer_Report.pdf" }));
+      await waitFor(() =>
+        expect(invokeMock).toHaveBeenCalledWith(
+          "cmd_open_downloaded_file",
+          expect.objectContaining({ id: "dl_1" })
+        )
+      );
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Copy Manthan_Customer_Report.pdf to clipboard" })
+      );
+      await waitFor(() =>
+        expect(invokeMock).toHaveBeenCalledWith(
+          "cmd_copy_downloaded_file_to_clipboard",
+          expect.objectContaining({ id: "dl_1" })
+        )
+      );
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show Manthan_Customer_Report.pdf in folder" })
+      );
+      await waitFor(() =>
+        expect(invokeMock).toHaveBeenCalledWith(
+          "cmd_show_downloaded_file_in_folder",
+          expect.objectContaining({ id: "dl_1" })
+        )
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /Open Downloads Folder/i }));
+      await waitFor(() =>
+        expect(invokeMock).toHaveBeenCalledWith("cmd_open_downloads_folder", expect.any(Object))
+      );
+
+      // Running an export highlights the Downloads button and registers newest entry
+      const genId = beginDownloadJob("Sales Register");
+      expect(await screen.findByText("Generating report…")).toBeInTheDocument();
+      finishDownloadJobSuccess(genId);
+
+      fireEvent.click(screen.getByRole("button", { name: /Export PDF/i }));
+      expect(await screen.findByText("Sales_Register_Today.pdf")).toBeInTheDocument();
+      expect(within(header).getByRole("button", { name: /^Downloads$/i }).className).toContain("emerald");
+
+      // Pushing through 11 entries trims history to 10 without crashing
+      for (let i = 1; i <= 10; i++) {
+        const beforeTop = stored[0]?.id;
+        const excelBtn = screen.getByRole("button", { name: /Export Excel/i });
+        await waitFor(() => expect(excelBtn).not.toBeDisabled());
+        fireEvent.click(excelBtn);
+        await waitFor(() => expect(stored[0]?.id).not.toBe(beforeTop));
+        expect(stored.length).toBeLessThanOrEqual(10);
+      }
+      expect(stored.length).toBe(10);
+      expect(screen.queryByText("Missing_Old_Report.xlsx")).not.toBeInTheDocument();
+
+      // Clear history empties list cleanly
+      fireEvent.click(screen.getByRole("button", { name: /Clear history/i }));
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith("cmd_clear_download_history", expect.any(Object));
+        expect(screen.queryByText("Sales_Register_Today.pdf")).not.toBeInTheDocument();
+      });
+    } finally {
+      if (baseImpl) invokeMock.mockImplementation(baseImpl);
+    }
   });
 });

@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { FileSpreadsheet, FileText } from "lucide-react";
 import toast from "react-hot-toast";
-import { downloadExportResult, parseIpcError, type ExportResult } from "../lib/ipc";
+import { parseIpcError, type ExportResult } from "../lib/ipc";
+import { runTrackedExport } from "../lib/downloads";
 import {
   releaseGlobalExport,
   tryAcquireGlobalExport,
@@ -34,8 +35,8 @@ export function ExportActionButtons({
     }
     setExporting(kind);
     try {
-      const res = await onExport(kind);
-      downloadExportResult(res);
+      const label = kind === "xlsx" ? "Excel Report" : "PDF Report";
+      const res = await runTrackedExport(label, () => onExport(kind), (r) => r);
       toast.success(`Exported ${res.filename}`);
     } catch (err) {
       const msg = parseIpcError(err);
