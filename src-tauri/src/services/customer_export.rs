@@ -226,32 +226,53 @@ fn signed_customer_delta(
     }
 }
 
-fn load_tx_items(conn: &Connection, tx_id: &str) -> AppResult<Vec<ExportItemLine>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT product_id, name, qty_milli, unit, price_paise, discount_paise
-         FROM transaction_items
-         WHERE transaction_id = ?1
-         ORDER BY line_order ASC, id ASC",
-    )?;
-    let rows = stmt
-        .query_map([tx_id], |r| {
-            let qty_milli: i64 = r.get(2)?;
-            let price_paise: i64 = r.get(4)?;
-            let discount_paise: i64 = r.get(5)?;
+fn load_tx_items_batch(
+    conn: &Connection,
+    tx_ids: &[String],
+) -> AppResult<std::collections::HashMap<String, Vec<ExportItemLine>>> {
+    let mut map: std::collections::HashMap<String, Vec<ExportItemLine>> =
+        std::collections::HashMap::new();
+    if tx_ids.is_empty() {
+        return Ok(map);
+    }
+    for chunk in tx_ids.chunks(400) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT transaction_id, product_id, name, qty_milli, unit, price_paise, discount_paise
+             FROM transaction_items
+             WHERE transaction_id IN ({placeholders})
+             ORDER BY transaction_id ASC, line_order ASC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+            let tid: String = r.get(0)?;
+            let qty_milli: i64 = r.get(3)?;
+            let price_paise: i64 = r.get(5)?;
+            let discount_paise: i64 = r.get(6)?;
             let gross = ((qty_milli as i128 * price_paise as i128) + 500) / 1000;
             let net = (gross as i64 - discount_paise).max(0);
-            Ok(ExportItemLine {
-                product_id: r.get(0)?,
-                name: r.get(1)?,
-                qty_milli,
-                unit: r.get(3)?,
-                price_paise,
-                discount_paise,
-                line_total_paise: net,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+            Ok((
+                tid,
+                ExportItemLine {
+                    product_id: r.get(1)?,
+                    name: r.get(2)?,
+                    qty_milli,
+                    unit: r.get(4)?,
+                    price_paise,
+                    discount_paise,
+                    line_total_paise: net,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (tid, dto) = row?;
+            map.entry(tid).or_default().push(dto);
+        }
+    }
+    Ok(map)
 }
 
 fn entry_matches_filters(
@@ -449,6 +470,115 @@ fn build_customer_history_report(
     let mut filtered_adjustments_net_paise = 0i64;
     let mut ledger_entries = Vec::new();
 
+    struct RawLedgerRow {
+        tx_id: String,
+        tx_date: String,
+        category: String,
+        tx_type: String,
+        doc_kind: String,
+        amount: i64,
+        paid: i64,
+        freight: i64,
+        discount: i64,
+        tax: i64,
+        payment_method: Option<String>,
+        reference_no: String,
+        notes: String,
+        invoice_number: Option<String>,
+        received_kind: Option<String>,
+        delta: i64,
+        running_balance: i64,
+    }
+
+    let mut chunk: Vec<RawLedgerRow> = Vec::with_capacity(400);
+    let mut flush_chunk = |batch: &mut Vec<RawLedgerRow>| -> AppResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let sale_ids: Vec<String> = batch
+            .iter()
+            .filter(|row| row.category == "SALE")
+            .map(|row| row.tx_id.clone())
+            .collect();
+        let mut items_map = load_tx_items_batch(conn, &sale_ids)?;
+        for row in batch.drain(..) {
+            let items = if row.category == "SALE" {
+                items_map.remove(&row.tx_id).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if !entry_matches_filters(
+                &row.category,
+                &row.tx_type,
+                &row.doc_kind,
+                row.payment_method.as_deref(),
+                &items,
+                filter,
+            ) {
+                continue;
+            }
+            match (row.category.as_str(), row.tx_type.as_str(), row.doc_kind.as_str()) {
+                ("SALE", "sent", _) => {
+                    filtered_product_sent_paise += row.amount;
+                    filtered_payment_received_paise += row.paid;
+                }
+                ("SALE", "received", _) => {
+                    filtered_product_received_paise += row.amount;
+                    filtered_payment_given_paise += row.paid;
+                }
+                ("PAYMENT", "received", _) => {
+                    filtered_payment_received_paise += row.amount;
+                }
+                ("PAYMENT", "paid" | "sent", _) => {
+                    filtered_payment_given_paise += row.amount;
+                }
+                (_, _, "ADJ_RECEIVABLE") => {
+                    filtered_adjustments_net_paise += row.amount;
+                }
+                (_, _, "ADJ_PAYABLE") => {
+                    filtered_adjustments_net_paise -= row.amount;
+                }
+                _ => {}
+            }
+
+            let friendly_label = if matches!(row.doc_kind.as_str(), "OPENING_RECEIVABLE" | "OPENING_PAYABLE")
+                && row.notes.contains("Balance Carried Forward")
+            {
+                "Balance Carried Forward".to_string()
+            } else {
+                friendly_tx_label_ext(
+                    &row.category,
+                    &row.tx_type,
+                    &row.doc_kind,
+                    row.received_kind.as_deref(),
+                )
+                .to_string()
+            };
+
+            ledger_entries.push(CustomerLedgerEntry {
+                tx_id: row.tx_id,
+                tx_date: row.tx_date,
+                category: row.category,
+                transaction_type: row.tx_type,
+                doc_kind: row.doc_kind,
+                friendly_label,
+                invoice_number: row.invoice_number,
+                payment_method: row.payment_method,
+                reference_no: row.reference_no,
+                amount_paise: row.amount,
+                paid_amount_paise: row.paid,
+                freight_paise: row.freight,
+                discount_paise: row.discount,
+                tax_paise: row.tax,
+                balance_delta_paise: row.delta,
+                running_balance_paise: row.running_balance,
+                notes: row.notes,
+                items,
+            });
+        }
+        Ok(())
+    };
+
     while let Some(r) = rows.next()? {
         let tx_id: String = r.get(0)?;
         let tx_date: String = r.get(1)?;
@@ -471,71 +601,30 @@ fn build_customer_history_report(
             .checked_add(delta)
             .ok_or_else(|| AppError::Internal("Running balance overflow".into()))?;
 
-        let items = load_tx_items(conn, &tx_id)?;
-        if !entry_matches_filters(
-            &category,
-            &tx_type,
-            &doc_kind,
-            payment_method.as_deref(),
-            &items,
-            filter,
-        ) {
-            continue;
-        }
-
-        match (category.as_str(), tx_type.as_str(), doc_kind.as_str()) {
-            ("SALE", "sent", _) => {
-                filtered_product_sent_paise += amount;
-                filtered_payment_received_paise += paid;
-            }
-            ("SALE", "received", _) => {
-                filtered_product_received_paise += amount;
-                filtered_payment_given_paise += paid;
-            }
-            ("PAYMENT", "received", _) => {
-                filtered_payment_received_paise += amount;
-            }
-            ("PAYMENT", "paid" | "sent", _) => {
-                filtered_payment_given_paise += amount;
-            }
-            (_, _, "ADJ_RECEIVABLE") => {
-                filtered_adjustments_net_paise += amount;
-            }
-            (_, _, "ADJ_PAYABLE") => {
-                filtered_adjustments_net_paise -= amount;
-            }
-            _ => {}
-        }
-
-        let friendly_label = if matches!(doc_kind.as_str(), "OPENING_RECEIVABLE" | "OPENING_PAYABLE")
-            && notes.contains("Balance Carried Forward")
-        {
-            "Balance Carried Forward".to_string()
-        } else {
-            friendly_tx_label_ext(&category, &tx_type, &doc_kind, received_kind.as_deref()).to_string()
-        };
-
-        ledger_entries.push(CustomerLedgerEntry {
+        chunk.push(RawLedgerRow {
             tx_id,
             tx_date,
-            category: category.clone(),
-            transaction_type: tx_type.clone(),
-            doc_kind: doc_kind.clone(),
-            friendly_label,
-            invoice_number,
+            category,
+            tx_type,
+            doc_kind,
+            amount,
+            paid,
+            freight,
+            discount,
+            tax,
             payment_method,
             reference_no,
-            amount_paise: amount,
-            paid_amount_paise: paid,
-            freight_paise: freight,
-            discount_paise: discount,
-            tax_paise: tax,
-            balance_delta_paise: delta,
-            running_balance_paise: running_balance,
             notes,
-            items,
+            invoice_number,
+            received_kind,
+            delta,
+            running_balance,
         });
+        if chunk.len() >= 400 {
+            flush_chunk(&mut chunk)?;
+        }
     }
+    flush_chunk(&mut chunk)?;
 
     let mut filter_parts = vec![format!(
         "Period: {}",

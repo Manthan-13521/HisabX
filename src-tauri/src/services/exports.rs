@@ -4,11 +4,14 @@
 use crate::error::{AppError, AppResult};
 use crate::models::{
     BusinessProfile, CustomerListFilter, ExportResult, GenerateInvoiceInput,
-    GenerateLinkedInvoiceInput, InvoiceProductLine, InvoiceRecord, TransactionFilter,
+    GenerateLinkedInvoiceInput, InvoiceProductLine, InvoiceRecord, PaginatedResponse,
+    TransactionFilter,
 };
 use crate::services::business::get_business_profile;
 use crate::services::customers::{build_customer_where_clause, create_customer_in_tx, get_customer_by_id};
-use crate::services::ledger::{build_transaction_where_clause, get_transaction_by_id};
+use crate::services::ledger::{
+    build_transaction_where_clause, get_transaction_by_id, load_transaction_items_batch,
+};
 use crate::services::pdf::{text_width, wrap_text, PdfDoc, PdfFont, PdfLayer};
 use crate::services::report_layout::{display_date, period_label, Column, ReportPdf, ReportTable, LEFT};
 use crate::services::{
@@ -255,87 +258,118 @@ pub fn export_transactions_xlsx(
     );
 
     let mut stmt = conn.prepare(&sql)?;
-    let mut item_stmt = conn.prepare(
-        "SELECT name, qty_milli, unit, price_paise, discount_paise
-         FROM transaction_items WHERE transaction_id = ?1 ORDER BY line_order ASC, id ASC",
-    )?;
     let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals.iter()))?;
     let mut row_idx = 1u32;
 
-    while let Some(r) = rows.next()? {
-        let tx_id: String = r.get(0)?;
-        let tx_date: String = r.get(1)?;
-        let cust_name: String = r.get(2)?;
-        let cat: String = r.get(3)?;
-        let tx_type: String = r.get(4)?;
-        let doc_kind: String = r.get(5)?;
-        let amt: i64 = r.get(6)?;
-        let transport: i64 = r.get(7)?;
-        let _discount: i64 = r.get(8)?;
-        let method: Option<String> = r.get(9)?;
-        let notes: String = r.get(10)?;
-        let received_kind: Option<String> = r.get(11)?;
+    struct RawExportTxRow {
+        tx_id: String,
+        tx_date: String,
+        cust_name: String,
+        cat: String,
+        tx_type: String,
+        doc_kind: String,
+        amt: i64,
+        transport: i64,
+        method: Option<String>,
+        notes: String,
+        received_kind: Option<String>,
+    }
 
-        let label = friendly_tx_label_ext(&cat, &tx_type, &doc_kind, received_kind.as_deref());
-        let items: Vec<(String, i64, String, i64, i64)> = item_stmt
-            .query_map([&tx_id], |ir| {
-                Ok((ir.get(0)?, ir.get(1)?, ir.get(2)?, ir.get(3)?, ir.get(4)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        if items.is_empty() {
-            let particulars = if !notes.trim().is_empty() {
-                notes.clone()
+    let mut chunk: Vec<RawExportTxRow> = Vec::with_capacity(400);
+    let mut write_chunk = |batch: &mut Vec<RawExportTxRow>| -> AppResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let sale_ids: Vec<String> = batch
+            .iter()
+            .filter(|r| r.cat == "SALE")
+            .map(|r| r.tx_id.clone())
+            .collect();
+        let mut items_map = load_transaction_items_batch(conn, &sale_ids)?;
+        for row in batch.drain(..) {
+            let label = friendly_tx_label_ext(
+                &row.cat,
+                &row.tx_type,
+                &row.doc_kind,
+                row.received_kind.as_deref(),
+            );
+            let items = if row.cat == "SALE" {
+                items_map.remove(&row.tx_id).unwrap_or_default()
             } else {
-                method
-                    .as_deref()
-                    .map(|m| m.to_ascii_uppercase())
-                    .unwrap_or_else(|| label.to_string())
+                Vec::new()
             };
-            ws.write_string(row_idx, 0, &tx_date).map_err(xlsx_err)?;
-            ws.write_string(row_idx, 1, &cust_name).map_err(xlsx_err)?;
-            ws.write_string(row_idx, 2, label).map_err(xlsx_err)?;
-            ws.write_string(row_idx, 3, &particulars).map_err(xlsx_err)?;
-            ws.write_string(row_idx, 4, "-").map_err(xlsx_err)?;
-            ws.write_string(row_idx, 5, "-").map_err(xlsx_err)?;
-            ws.write_number_with_format(row_idx, 6, amt as f64 / 100.0, &money_fmt)
-                .map_err(xlsx_err)?;
-            ws.write_string(row_idx, 7, method.as_deref().unwrap_or(""))
-                .map_err(xlsx_err)?;
-            ws.write_string(row_idx, 8, &notes).map_err(xlsx_err)?;
-            row_idx += 1;
-        } else {
-            for (idx, (name, qty_milli, unit, price_paise, line_disc)) in items.iter().enumerate() {
-                let qty_f = *qty_milli as f64 / 1000.0;
-                let line_gross = ((*qty_milli as i128 * *price_paise as i128) + 500) / 1000;
-                let line_net = (line_gross as i64 - *line_disc).max(0);
-                let row_total = if items.len() == 1 {
-                    amt
+
+            if items.is_empty() {
+                let particulars = if !row.notes.trim().is_empty() {
+                    row.notes.clone()
                 } else {
-                    line_net
+                    row.method
+                        .as_deref()
+                        .map(|m| m.to_ascii_uppercase())
+                        .unwrap_or_else(|| label.to_string())
                 };
-                let part = if idx == 0 && transport > 0 && items.len() == 1 {
-                    format!("{} (incl. {} transport)", name, format_inr_plain(transport))
-                } else {
-                    name.clone()
-                };
-                ws.write_string(row_idx, 0, &tx_date).map_err(xlsx_err)?;
-                ws.write_string(row_idx, 1, &cust_name).map_err(xlsx_err)?;
+                ws.write_string(row_idx, 0, &row.tx_date).map_err(xlsx_err)?;
+                ws.write_string(row_idx, 1, &row.cust_name).map_err(xlsx_err)?;
                 ws.write_string(row_idx, 2, label).map_err(xlsx_err)?;
-                ws.write_string(row_idx, 3, &part).map_err(xlsx_err)?;
-                ws.write_string(row_idx, 4, &format!("{qty_f:.2} {unit}"))
+                ws.write_string(row_idx, 3, &particulars).map_err(xlsx_err)?;
+                ws.write_string(row_idx, 4, "-").map_err(xlsx_err)?;
+                ws.write_string(row_idx, 5, "-").map_err(xlsx_err)?;
+                ws.write_number_with_format(row_idx, 6, row.amt as f64 / 100.0, &money_fmt)
                     .map_err(xlsx_err)?;
-                ws.write_number_with_format(row_idx, 5, *price_paise as f64 / 100.0, &money_fmt)
+                ws.write_string(row_idx, 7, row.method.as_deref().unwrap_or(""))
                     .map_err(xlsx_err)?;
-                ws.write_number_with_format(row_idx, 6, row_total as f64 / 100.0, &money_fmt)
-                    .map_err(xlsx_err)?;
-                ws.write_string(row_idx, 7, method.as_deref().unwrap_or(""))
-                    .map_err(xlsx_err)?;
-                ws.write_string(row_idx, 8, &notes).map_err(xlsx_err)?;
+                ws.write_string(row_idx, 8, &row.notes).map_err(xlsx_err)?;
                 row_idx += 1;
+            } else {
+                for (idx, item) in items.iter().enumerate() {
+                    let qty_f = item.qty_milli as f64 / 1000.0;
+                    let line_gross = ((item.qty_milli as i128 * item.price_paise as i128) + 500) / 1000;
+                    let line_net = (line_gross as i64 - item.discount_paise).max(0);
+                    let row_total = if items.len() == 1 { row.amt } else { line_net };
+                    let part = if idx == 0 && row.transport > 0 && items.len() == 1 {
+                        format!("{} (incl. {} transport)", item.name, format_inr_plain(row.transport))
+                    } else {
+                        item.name.clone()
+                    };
+                    ws.write_string(row_idx, 0, &row.tx_date).map_err(xlsx_err)?;
+                    ws.write_string(row_idx, 1, &row.cust_name).map_err(xlsx_err)?;
+                    ws.write_string(row_idx, 2, label).map_err(xlsx_err)?;
+                    ws.write_string(row_idx, 3, &part).map_err(xlsx_err)?;
+                    ws.write_string(row_idx, 4, &format!("{qty_f:.2} {}", item.unit))
+                        .map_err(xlsx_err)?;
+                    ws.write_number_with_format(row_idx, 5, item.price_paise as f64 / 100.0, &money_fmt)
+                        .map_err(xlsx_err)?;
+                    ws.write_number_with_format(row_idx, 6, row_total as f64 / 100.0, &money_fmt)
+                        .map_err(xlsx_err)?;
+                    ws.write_string(row_idx, 7, row.method.as_deref().unwrap_or(""))
+                        .map_err(xlsx_err)?;
+                    ws.write_string(row_idx, 8, &row.notes).map_err(xlsx_err)?;
+                    row_idx += 1;
+                }
             }
         }
+        Ok(())
+    };
+
+    while let Some(r) = rows.next()? {
+        chunk.push(RawExportTxRow {
+            tx_id: r.get(0)?,
+            tx_date: r.get(1)?,
+            cust_name: r.get(2)?,
+            cat: r.get(3)?,
+            tx_type: r.get(4)?,
+            doc_kind: r.get(5)?,
+            amt: r.get(6)?,
+            transport: r.get(7)?,
+            method: r.get(9)?,
+            notes: r.get(10)?,
+            received_kind: r.get(11)?,
+        });
+        if chunk.len() >= 400 {
+            write_chunk(&mut chunk)?;
+        }
     }
+    write_chunk(&mut chunk)?;
 
     let bytes = wb.save_to_buffer().map_err(xlsx_err)?;
     Ok(to_export_result(
@@ -383,46 +417,91 @@ pub fn export_transactions_pdf(
          ORDER BY t.tx_date_epoch_ms DESC, t.created_at DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut item_stmt = conn.prepare(
-        "SELECT name, qty_milli, unit, price_paise FROM transaction_items WHERE transaction_id = ?1 ORDER BY line_order ASC",
-    )?;
     let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals.iter()))?;
     let mut has_rows = false;
-    while let Some(r) = rows.next()? {
-        has_rows = true;
-        let tx_id: String = r.get(0)?;
-        let date: String = r.get(1)?;
-        let cname: String = r.get(2)?;
-        let cat: String = r.get(3)?;
-        let ttype: String = r.get(4)?;
-        let dk: String = r.get(5)?;
-        let amt: i64 = r.get(6)?;
-        let method: Option<String> = r.get(7)?;
-        let notes: String = r.get(8)?;
-        let received_kind: Option<String> = r.get(9)?;
 
-        let label = friendly_tx_label_ext(&cat, &ttype, &dk, received_kind.as_deref());
-        let item_names: Vec<String> = item_stmt
-            .query_map([&tx_id], |ir| {
-                let n: String = ir.get(0)?;
-                Ok(n)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let part = if !item_names.is_empty() {
-            item_names.join(", ")
-        } else if !notes.trim().is_empty() {
-            notes
-        } else {
-            method.unwrap_or_else(|| "-".into()).to_ascii_uppercase()
-        };
-
-        table.row(
-            &mut report,
-            &[display_date(&date), cname, label.to_string(), part, format_inr_plain(amt)],
-            false,
-        );
+    struct RawPdfTxRow {
+        tx_id: String,
+        date: String,
+        cname: String,
+        cat: String,
+        ttype: String,
+        dk: String,
+        amt: i64,
+        method: Option<String>,
+        notes: String,
+        received_kind: Option<String>,
     }
+
+    let mut chunk: Vec<RawPdfTxRow> = Vec::with_capacity(400);
+    let mut write_pdf_chunk = |batch: &mut Vec<RawPdfTxRow>| -> AppResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let sale_ids: Vec<String> = batch
+            .iter()
+            .filter(|r| r.cat == "SALE")
+            .map(|r| r.tx_id.clone())
+            .collect();
+        let mut items_map = load_transaction_items_batch(conn, &sale_ids)?;
+        for row in batch.drain(..) {
+            has_rows = true;
+            let label = friendly_tx_label_ext(
+                &row.cat,
+                &row.ttype,
+                &row.dk,
+                row.received_kind.as_deref(),
+            );
+            let item_names: Vec<String> = if row.cat == "SALE" {
+                items_map
+                    .remove(&row.tx_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|it| it.name)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let part = if !item_names.is_empty() {
+                item_names.join(", ")
+            } else if !row.notes.trim().is_empty() {
+                row.notes
+            } else {
+                row.method.unwrap_or_else(|| "-".into()).to_ascii_uppercase()
+            };
+            table.row(
+                &mut report,
+                &[
+                    display_date(&row.date),
+                    row.cname,
+                    label.to_string(),
+                    part,
+                    format_inr_plain(row.amt),
+                ],
+                false,
+            );
+        }
+        Ok(())
+    };
+
+    while let Some(r) = rows.next()? {
+        chunk.push(RawPdfTxRow {
+            tx_id: r.get(0)?,
+            date: r.get(1)?,
+            cname: r.get(2)?,
+            cat: r.get(3)?,
+            ttype: r.get(4)?,
+            dk: r.get(5)?,
+            amt: r.get(6)?,
+            method: r.get(7)?,
+            notes: r.get(8)?,
+            received_kind: r.get(9)?,
+        });
+        if chunk.len() >= 400 {
+            write_pdf_chunk(&mut chunk)?;
+        }
+    }
+    write_pdf_chunk(&mut chunk)?;
     if !has_rows {
         report.paragraph(PdfFont::Regular, 11.0, "No transactions match the selected filters.");
     }
@@ -1432,7 +1511,15 @@ fn render_invoice_pdf_bytes(
     doc.finish(layer)
 }
 
-pub fn list_invoices(conn: &Connection, limit: i64) -> AppResult<Vec<InvoiceRecord>> {
+pub fn list_invoices_paginated(
+    conn: &Connection,
+    page: i64,
+    limit: i64,
+) -> AppResult<PaginatedResponse<InvoiceRecord>> {
+    let page = page.max(1);
+    let limit = limit.clamp(1, 200);
+    let offset = crate::services::calc_page_offset(page, limit)?;
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM invoices", [], |r| r.get(0))?;
     let mut stmt = conn.prepare(
         "SELECT i.id, i.invoice_number, i.invoice_date, i.is_gst_invoice,
                 i.customer_id, c.name, i.linked_sale_tx_id,
@@ -1441,11 +1528,11 @@ pub fn list_invoices(conn: &Connection, limit: i64) -> AppResult<Vec<InvoiceReco
                 i.paid_amount_paise, i.payment_method, i.created_at
          FROM invoices i
          JOIN customers c ON c.id = i.customer_id
-         ORDER BY i.invoice_date_epoch_ms DESC, i.created_at DESC
-         LIMIT ?1",
+         ORDER BY i.invoice_date_epoch_ms DESC, i.created_at DESC, i.id DESC
+         LIMIT ?1 OFFSET ?2",
     )?;
     let rows = stmt
-        .query_map([limit.clamp(1, 200)], |r| {
+        .query_map([limit, offset], |r| {
             Ok(InvoiceRecord {
                 id: r.get(0)?,
                 invoice_number: r.get(1)?,
@@ -1467,7 +1554,20 @@ pub fn list_invoices(conn: &Connection, limit: i64) -> AppResult<Vec<InvoiceReco
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let total_pages = if total == 0 { 1 } else { (total + limit - 1) / limit };
+    Ok(PaginatedResponse {
+        data: rows,
+        total,
+        page,
+        limit,
+        total_pages,
+        next_cursor: None,
+        prev_cursor: None,
+    })
+}
+
+pub fn list_invoices(conn: &Connection, limit: i64) -> AppResult<Vec<InvoiceRecord>> {
+    Ok(list_invoices_paginated(conn, 1, limit)?.data)
 }
 
 pub fn get_invoice_pdf(conn: &Connection, invoice_id: &str) -> AppResult<ExportResult> {

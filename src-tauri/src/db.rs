@@ -30,7 +30,9 @@ const HISAB_MIGRATION_013_SQL: &str =
     include_str!("../migrations/013_hisab_sales_daily_summaries.sql");
 const HISAB_MIGRATION_014_SQL: &str =
     include_str!("../migrations/014_hisab_entry_activity_log.sql");
-pub const SCHEMA_VERSION: i64 = 14;
+const HISAB_MIGRATION_015_SQL: &str =
+    include_str!("../migrations/015_hisab_perf_indexes_and_revisions.sql");
+pub const SCHEMA_VERSION: i64 = 15;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -171,15 +173,27 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
 
     if current_version < SCHEMA_VERSION {
         if current_version > 0 && db_path.exists() {
+            let db_copy_bytes = crate::services::housekeeping::estimate_db_with_wal_bytes(db_path);
+            let required_bytes = db_copy_bytes.saturating_add(16 * 1024 * 1024);
+            crate::services::housekeeping::ensure_disk_space(
+                backups_dir,
+                required_bytes,
+                "schema migration safety snapshot",
+            )?;
             let pre_mig = backups_dir.join(format!(
                 "pre_migration_v{}_{}.db",
                 current_version,
                 Utc::now().format("%Y%m%dT%H%M%SZ")
             ));
-            let mut dst = Connection::open(&pre_mig)?;
-            {
+            let copy_res = (|| -> AppResult<()> {
+                let mut dst = Connection::open(&pre_mig)?;
                 let backup = rusqlite::backup::Backup::new(conn, &mut dst)?;
                 backup.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
+                Ok(())
+            })();
+            if let Err(err) = copy_res {
+                let _ = fs::remove_file(&pre_mig);
+                return Err(err);
             }
         }
 
@@ -567,6 +581,24 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![14, "014_hisab_entry_activity_log", now_str],
+                )?;
+            }
+            if current_version < 15 {
+                let now_str = Utc::now().to_rfc3339();
+                ensure_col(
+                    "transactions",
+                    "revision",
+                    "ALTER TABLE transactions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;",
+                )?;
+                ensure_col(
+                    "customers",
+                    "revision",
+                    "ALTER TABLE customers ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;",
+                )?;
+                tx.execute_batch(HISAB_MIGRATION_015_SQL)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![15, "015_hisab_perf_indexes_and_revisions", now_str],
                 )?;
             }
             tx.commit()?;

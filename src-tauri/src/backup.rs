@@ -137,6 +137,21 @@ pub fn create_backup_with_options(
     let base_dir = dest_dir_override.unwrap_or(&paths.backups_dir);
     crate::db::ensure_real_dir(base_dir)?;
 
+    let attachments_total: u64 = if include_attachments {
+        conn.query_row(
+            "SELECT COALESCE(SUM(MAX(size_bytes, 0)), 0) FROM attachments WHERE status = 'COMMITTED'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?
+        .max(0) as u64
+    } else {
+        0
+    };
+    let needed_bytes = crate::services::housekeeping::estimate_db_with_wal_bytes(&paths.db_path)
+        .saturating_add(attachments_total)
+        .saturating_add(8 * 1024 * 1024);
+    crate::services::housekeeping::ensure_disk_space(base_dir, needed_bytes, "creating backup")?;
+
     let ts = Utc::now();
     let safe_label: String = label
         .chars()
@@ -1054,6 +1069,23 @@ fn restore_verified_backup(
         ));
     }
     let mut manifest = read_manifest(folder)?;
+    let restore_att_bytes: u64 = if manifest.attachments_included {
+        manifest.attachments.iter().map(|a| a.size_bytes.max(0) as u64).sum()
+    } else {
+        0
+    };
+    let incoming_total = manifest.db_size_bytes.saturating_add(restore_att_bytes);
+    let current_db_total = crate::services::housekeeping::estimate_db_with_wal_bytes(&paths.db_path);
+    // Staging + pre-restore safety snapshot on data_dir volume.
+    let needed_restore_bytes = incoming_total
+        .saturating_mul(2)
+        .saturating_add(current_db_total)
+        .saturating_add(16 * 1024 * 1024);
+    crate::services::housekeeping::ensure_disk_space(
+        &paths.data_dir,
+        needed_restore_bytes,
+        "restoring backup",
+    )?;
     let preparing = paths.data_dir.join(format!(".hisab-restore-preparing-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&preparing)?;
     let result = (|| {

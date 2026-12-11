@@ -37,6 +37,14 @@ import { Modal } from "../components/Modal";
 import { SaleTransactionModal } from "../components/SaleTransactionModal";
 import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
 import { LedgerTransactionTable } from "../components/LedgerTransactionTable";
+import { PaginationBar } from "../components/PaginationBar";
+import { useDebouncedValue } from "../lib/useDebouncedValue";
+import {
+  releaseGlobalExport,
+  tryAcquireGlobalExport,
+  useGlobalExportActive,
+} from "../lib/exportLock";
+import type { LedgerPageCursor } from "../lib/ipc";
 import {
   PartyLedgerCleanupModal,
   type PartyCleanupMode,
@@ -84,6 +92,14 @@ export function CustomerDetailPage() {
   const [deleteMenuOpen, setDeleteMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [exportingKind, setExportingKind] = useState<"xlsx" | "pdf" | null>(null);
+  const globalExporting = useGlobalExportActive();
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(50);
+  const [cursorState, setCursorState] = useState<{
+    cursor: LedgerPageCursor;
+    dir: "next" | "prev";
+  } | null>(null);
+  const debouncedSearch = useDebouncedValue(search, 280);
   const deleteMenuRef = useRef<HTMLDivElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
 
@@ -132,6 +148,11 @@ export function CustomerDetailPage() {
     };
   }, [datePreset, customStart, customEnd, fyStart]);
 
+  useEffect(() => {
+    setPage(1);
+    setCursorState(null);
+  }, [customerId, dateRange.startDate, dateRange.endDate, txTypeFilter, methodFilter, debouncedSearch, sortBy, sortDir, limit]);
+
   const txFilter = useMemo(
     () => ({
       customerId,
@@ -139,17 +160,21 @@ export function CustomerDetailPage() {
       endDate: dateRange.endDate,
       transactionType: txTypeFilter || undefined,
       paymentMethod: methodFilter || undefined,
-      search: search.trim() || undefined,
+      search: debouncedSearch.trim() || undefined,
       sortBy,
       sortDir,
       includeReversed: false,
-      page: 1,
-      limit: 500,
+      page,
+      limit,
+      cursorEpochMs: cursorState?.cursor.epochMs,
+      cursorCreatedAt: cursorState?.cursor.createdAt,
+      cursorId: cursorState?.cursor.id,
+      cursorDir: cursorState?.dir,
     }),
-    [customerId, dateRange, txTypeFilter, methodFilter, search, sortBy, sortDir]
+    [customerId, dateRange, txTypeFilter, methodFilter, debouncedSearch, sortBy, sortDir, page, limit, cursorState]
   );
 
-  const { data: txData, isLoading: txLoading } = useQuery({
+  const { data: txData, isLoading: txLoading, isFetching: txFetching } = useQuery({
     queryKey: ["customer-ledger", txFilter],
     queryFn: () => ipc.listTransactions(txFilter),
     enabled: Boolean(customerId),
@@ -217,7 +242,11 @@ export function CustomerDetailPage() {
   };
 
   const handleExport = async (kind: "xlsx" | "pdf") => {
-    if (exportingKind) return;
+    if (exportingKind || globalExporting) return;
+    if (!tryAcquireGlobalExport()) {
+      toast.error("Another export is already in progress. Please wait.");
+      return;
+    }
     setExportMenuOpen(false);
     setExportingKind(kind);
     try {
@@ -238,6 +267,7 @@ export function CustomerDetailPage() {
       toast.error(parseIpcError(err));
     } finally {
       setExportingKind(null);
+      releaseGlobalExport();
     }
   };
 
@@ -342,7 +372,7 @@ export function CustomerDetailPage() {
           <div ref={exportMenuRef} className="relative">
             <button
               type="button"
-              disabled={exportingKind !== null}
+              disabled={exportingKind !== null || globalExporting}
               aria-haspopup="menu"
               aria-expanded={exportMenuOpen}
               onClick={() => {
@@ -550,6 +580,32 @@ export function CustomerDetailPage() {
         onUploadReceipt={(txId, file) => void handleAttachReceipt(txId, file)}
         onReverseTx={(txId) => setReverseTxId(txId)}
       />
+
+      {txData && (
+        <PaginationBar
+          page={txData.page}
+          limit={limit}
+          total={txData.total}
+          totalPages={txData.totalPages}
+          itemLabel="transactions"
+          isFetching={txFetching}
+          onPageChange={(nextPage, dir) => {
+            if (dir === "next" && txData.nextCursor) {
+              setCursorState({ cursor: txData.nextCursor, dir: "next" });
+            } else if (dir === "prev" && txData.prevCursor) {
+              setCursorState({ cursor: txData.prevCursor, dir: "prev" });
+            } else {
+              setCursorState(null);
+            }
+            setPage(nextPage);
+          }}
+          onLimitChange={(nextLimit) => {
+            setLimit(nextLimit);
+            setPage(1);
+            setCursorState(null);
+          }}
+        />
+      )}
 
       {/* Adjustment Modal */}
       <Modal open={adjOpen} onClose={() => setAdjOpen(false)} title="Record Customer Adjustment">

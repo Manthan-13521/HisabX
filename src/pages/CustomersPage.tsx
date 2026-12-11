@@ -6,6 +6,8 @@ import toast from "react-hot-toast";
 import { formatRupees, ipc, parseIpcError, rupeesToPaise, type CustomerRecord } from "../lib/ipc";
 import { Modal } from "../components/Modal";
 import { ExportActionButtons } from "../components/ExportActionButtons";
+import { PaginationBar } from "../components/PaginationBar";
+import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { useShortcutListener } from "../lib/shortcuts";
 
 export function CustomersPage() {
@@ -14,8 +16,10 @@ export function CustomersPage() {
   const qc = useQueryClient();
 
   const [search, setSearch] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 280);
   const [balanceFilter, setBalanceFilter] = useState<"" | "RECEIVABLE" | "PAYABLE" | "SETTLED">("");
   const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(50);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<CustomerRecord | null>(null);
@@ -39,14 +43,14 @@ export function CustomersPage() {
   useShortcutListener("new_customer", () => openCreate());
   useShortcutListener("new_record", () => openCreate());
 
-  const { data, isLoading } = useQuery({
-    queryKey: ["customers", search, balanceFilter, page],
+  const { data, isLoading, isFetching } = useQuery({
+    queryKey: ["customers", debouncedSearch, balanceFilter, page, limit],
     queryFn: () =>
       ipc.listCustomers({
-        search: search.trim() || undefined,
+        search: debouncedSearch.trim() || undefined,
         balanceType: balanceFilter || undefined,
         page,
-        limit: 50,
+        limit,
       }),
   });
 
@@ -106,6 +110,7 @@ export function CustomersPage() {
       if (editing) {
         return ipc.updateCustomer({
           id: editing.id,
+          expectedRevision: editing.revision,
           name: name.trim(),
           phone: phone.trim() || undefined,
           businessName: businessName.trim() || undefined,
@@ -311,30 +316,20 @@ export function CustomersPage() {
           </table>
         </div>
 
-        {data && data.totalPages > 1 && (
-          <div className="px-4 py-3 border-t border-border flex items-center justify-between text-xs text-muted">
-            <span>
-              Page {data.page} of {data.totalPages} ({data.total} customers)
-            </span>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={page <= 1}
-                onClick={() => setPage((p) => p - 1)}
-                className="px-2.5 py-1 rounded-lg border border-border disabled:opacity-40"
-              >
-                Prev
-              </button>
-              <button
-                type="button"
-                disabled={page >= data.totalPages}
-                onClick={() => setPage((p) => p + 1)}
-                className="px-2.5 py-1 rounded-lg border border-border disabled:opacity-40"
-              >
-                Next
-              </button>
-            </div>
-          </div>
+        {data && (
+          <PaginationBar
+            page={data.page}
+            limit={limit}
+            total={data.total}
+            totalPages={data.totalPages}
+            itemLabel="customers"
+            isFetching={isFetching}
+            onPageChange={(nextPage) => setPage(nextPage)}
+            onLimitChange={(nextLimit) => {
+              setLimit(nextLimit);
+              setPage(1);
+            }}
+          />
         )}
       </div>
 

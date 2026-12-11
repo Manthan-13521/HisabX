@@ -3,7 +3,7 @@
 use crate::error::{AppError, AppResult};
 use crate::models::{
     CreatePaymentInput, EntryActivityFilter, EntryActivityItem, EntryActivityResponse,
-    EntryActivitySummary, EntryDayTab, PaginatedResponse, PaymentSummaryStats,
+    EntryActivitySummary, EntryDayTab, LedgerPageCursor, PaginatedResponse, PaymentSummaryStats,
     PaymentsPageResponse, SalesRegisterResponse, TransactionFilter, TransactionItemDto,
     TransactionRecord, UpdatePaymentInput,
 };
@@ -353,6 +353,9 @@ pub fn update_payment_in_tx(
     if tx_id.is_empty() {
         return Err(AppError::Validation("Transaction ID is required".into()));
     }
+    if input.expected_revision < 1 {
+        return Err(AppError::Validation("Valid transaction revision token is required".into()));
+    }
     if input.amount_paise <= 0 {
         return Err(AppError::Validation("Payment amount must be positive".into()));
     }
@@ -364,17 +367,17 @@ pub fn update_payment_in_tx(
 
     let old_opt: Option<(
         String, String, i64, String, String, String,
-        i64, Option<String>, String, String, Option<String>, i64,
+        i64, Option<String>, String, String, Option<String>, i64, i64,
     )> = tx
         .query_row(
             "SELECT customer_id, tx_date, tx_date_epoch_ms, category, transaction_type, doc_kind,
-                    amount_paise, payment_method, reference_no, notes, receipt_attachment_id, is_reversed
+                    amount_paise, payment_method, reference_no, notes, receipt_attachment_id, is_reversed, revision
              FROM transactions WHERE id = ?1",
             [&tx_id],
             |r| {
                 Ok((
                     r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
-                    r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
+                    r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?,
                 ))
             },
         )
@@ -382,7 +385,7 @@ pub fn update_payment_in_tx(
 
     let Some((
         old_cust_id, old_tx_date, old_tx_epoch_ms, old_cat, old_ttype, old_doc_kind,
-        old_amount, old_pm, old_ref, old_notes, old_att_id, old_is_rev,
+        old_amount, old_pm, old_ref, old_notes, old_att_id, old_is_rev, old_revision,
     )) = old_opt else {
         return Err(AppError::NotFound("Payment transaction not found".into()));
     };
@@ -393,6 +396,11 @@ pub fn update_payment_in_tx(
     if old_cat != "PAYMENT" || !matches!(old_ttype.as_str(), "received" | "paid" | "sent") {
         return Err(AppError::Validation(
             "Only Payment Received / Payment Given transactions can be edited here.".into(),
+        ));
+    }
+    if old_revision != input.expected_revision {
+        return Err(AppError::Conflict(
+            "This payment transaction was modified since you opened it. Please refresh and try again.".into(),
         ));
     }
 
@@ -465,13 +473,13 @@ pub fn update_payment_in_tx(
         )?;
     }
 
-    tx.execute(
+    let updated = tx.execute(
         "UPDATE transactions
          SET customer_id = ?1, tx_date = ?2, tx_date_epoch_ms = ?3,
              transaction_type = ?4, amount_paise = ?5, paid_amount_paise = ?5,
              payment_method = ?6, reference_no = ?7, notes = ?8, receipt_attachment_id = ?9,
-             updated_at = ?10
-         WHERE id = ?11",
+             updated_at = ?10, revision = revision + 1
+         WHERE id = ?11 AND revision = ?12",
         params![
             input.customer_id,
             tx_date,
@@ -483,9 +491,15 @@ pub fn update_payment_in_tx(
             notes,
             input.receipt_attachment_id,
             now,
-            tx_id
+            tx_id,
+            input.expected_revision
         ],
     )?;
+    if updated == 0 {
+        return Err(AppError::Conflict(
+            "This payment transaction was modified concurrently. Please refresh and try again.".into(),
+        ));
+    }
 
     let cash_acc = cash_or_bank_account(Some(&method));
     let gl_lines = if input.payment_type == "received" {
@@ -640,7 +654,7 @@ pub fn build_transaction_where_clause(
             let pat = format!("%{}%", trimmed.to_lowercase());
             let idx = bind_vals.len() + 1;
             clauses.push(format!(
-                "(LOWER(c.name) LIKE ?{idx} OR LOWER(t.notes) LIKE ?{idx} OR LOWER(t.reference_no) LIKE ?{idx}
+                "(c.name_lower LIKE ?{idx} OR LOWER(t.notes) LIKE ?{idx} OR LOWER(t.reference_no) LIKE ?{idx}
                   OR EXISTS (SELECT 1 FROM transaction_items ti WHERE ti.transaction_id = t.id AND LOWER(ti.name) LIKE ?{idx}))"
             ));
             bind_vals.push(SqlValue::Text(pat));
@@ -705,6 +719,7 @@ fn map_tx_row(r: &rusqlite::Row) -> rusqlite::Result<TransactionRecord> {
         linked_invoice_number: r.get(24)?,
         items: Vec::new(),
         created_at: r.get(25)?,
+        revision: r.get(27)?,
     })
 }
 
@@ -717,82 +732,207 @@ const TX_SELECT_COLS: &str = "
     t.cost_status,
     (SELECT i.invoice_number FROM invoices i WHERE i.linked_sale_tx_id = t.id ORDER BY i.created_at DESC LIMIT 1),
     t.created_at,
-    t.received_kind";
+    t.received_kind,
+    t.revision,
+    t.tx_date_epoch_ms";
+
+fn has_customer_search(filter: &TransactionFilter) -> bool {
+    filter
+        .search
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
 
 pub fn list_transactions(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<PaginatedResponse<TransactionRecord>> {
-    query_transactions(conn, filter, false)
+    query_transactions(conn, filter, false, None)
 }
 
 fn query_transactions(
     conn: &Connection,
     filter: &TransactionFilter,
     all_matches: bool,
+    known_total: Option<i64>,
 ) -> AppResult<PaginatedResponse<TransactionRecord>> {
-    // Report downloads select the full result. The public listing stays paginated.
+    // Report downloads select the full result. The public listing stays paginated (default 50, max 200).
     let (page, limit, offset) = if all_matches {
         (1, -1, 0)
     } else {
         let page = filter.page.unwrap_or(1).max(1);
-        let limit = filter.limit.unwrap_or(25).clamp(1, 200);
+        let limit = filter.limit.unwrap_or(50).clamp(1, 200);
         (page, limit, crate::services::calc_page_offset(page, limit)?)
     };
 
     let (where_sql, bind_vals) = build_transaction_where_clause(filter)?;
-    let count_sql = format!(
-        "SELECT COUNT(*) FROM transactions t JOIN customers c ON c.id = t.customer_id {where_sql}"
-    );
-    let total: i64 = conn.query_row(
-        &count_sql,
-        rusqlite::params_from_iter(bind_vals.iter()),
-        |r| r.get(0),
-    )?;
-
-    let dir = if filter.sort_dir.as_deref() == Some("asc") {
-        "ASC"
+    let needs_customer_join = has_customer_search(filter);
+    let total: i64 = if let Some(t) = known_total {
+        t
     } else {
-        "DESC"
-    };
-    let order_sql = match filter.sort_by.as_deref() {
-        Some("amount") => format!("t.amount_paise {dir}, t.tx_date_epoch_ms DESC, t.id DESC"),
-        Some("type") => format!("t.category {dir}, t.transaction_type {dir}, t.tx_date_epoch_ms DESC"),
-        _ => format!("t.tx_date_epoch_ms {dir}, t.created_at {dir}, t.id {dir}"),
+        let count_from = if needs_customer_join {
+            "FROM transactions t JOIN customers c ON c.id = t.customer_id"
+        } else {
+            "FROM transactions t"
+        };
+        let count_sql = format!("SELECT COUNT(*) {count_from} {where_sql}");
+        conn.query_row(
+            &count_sql,
+            rusqlite::params_from_iter(bind_vals.iter()),
+            |r| r.get(0),
+        )?
     };
 
-    let mut page_params = bind_vals;
+    let is_asc = filter.sort_dir.as_deref() == Some("asc");
+    let is_date_sort = matches!(filter.sort_by.as_deref(), None | Some("") | Some("date"));
+    let total_pages = if all_matches || total == 0 {
+        1
+    } else {
+        (total + limit - 1) / limit
+    };
+
+    let has_cursor = !all_matches
+        && is_date_sort
+        && filter.cursor_epoch_ms.is_some()
+        && filter
+            .cursor_created_at
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        && filter.cursor_id.as_deref().is_some_and(|s| !s.is_empty());
+
+    let mut page_params = bind_vals.clone();
+    let mut query_where = where_sql;
+    let mut reverse_results = false;
+
+    let (effective_dir, eff_limit, eff_offset) = if has_cursor {
+        let c_epoch = filter.cursor_epoch_ms.unwrap();
+        let c_created = filter.cursor_created_at.as_ref().unwrap().clone();
+        let c_id = filter.cursor_id.as_ref().unwrap().clone();
+        let nav_prev = filter.cursor_dir.as_deref() == Some("prev");
+        let p_ep = page_params.len() + 1;
+        let p_cr = page_params.len() + 2;
+        let p_id = page_params.len() + 3;
+        page_params.push(SqlValue::Integer(c_epoch));
+        page_params.push(SqlValue::Text(c_created));
+        page_params.push(SqlValue::Text(c_id));
+
+        let seek_lt = (is_asc && nav_prev) || (!is_asc && !nav_prev);
+        let cmp = if seek_lt {
+            format!(
+                "(t.tx_date_epoch_ms < ?{p_ep} OR (t.tx_date_epoch_ms = ?{p_ep} AND (t.created_at < ?{p_cr} OR (t.created_at = ?{p_cr} AND t.id < ?{p_id}))))"
+            )
+        } else {
+            format!(
+                "(t.tx_date_epoch_ms > ?{p_ep} OR (t.tx_date_epoch_ms = ?{p_ep} AND (t.created_at > ?{p_cr} OR (t.created_at = ?{p_cr} AND t.id > ?{p_id}))))"
+            )
+        };
+        if query_where.is_empty() {
+            query_where = format!("WHERE {cmp}");
+        } else {
+            query_where = format!("{query_where} AND {cmp}");
+        }
+        if nav_prev {
+            reverse_results = true;
+            (if is_asc { "DESC" } else { "ASC" }, limit, 0)
+        } else {
+            (if is_asc { "ASC" } else { "DESC" }, limit, 0)
+        }
+    } else if !all_matches && is_date_sort && total > 0 && offset > total / 2 && offset < total {
+        let remaining = total - offset;
+        let take = limit.min(remaining);
+        let rev_offset = (total - offset - take).max(0);
+        reverse_results = true;
+        (if is_asc { "DESC" } else { "ASC" }, take, rev_offset)
+    } else {
+        (if is_asc { "ASC" } else { "DESC" }, limit, offset)
+    };
+
+    let order_sql = match filter.sort_by.as_deref() {
+        Some("amount") => format!("t.amount_paise {effective_dir}, t.tx_date_epoch_ms DESC, t.id DESC"),
+        Some("type") => format!("t.category {effective_dir}, t.transaction_type {effective_dir}, t.tx_date_epoch_ms DESC"),
+        _ => format!("t.tx_date_epoch_ms {effective_dir}, t.created_at {effective_dir}, t.id {effective_dir}"),
+    };
+
     let lim_idx = page_params.len() + 1;
     let off_idx = page_params.len() + 2;
-    page_params.push(SqlValue::Integer(limit));
-    page_params.push(SqlValue::Integer(offset));
+    page_params.push(SqlValue::Integer(eff_limit));
+    page_params.push(SqlValue::Integer(eff_offset));
 
     let query_sql = format!(
         "SELECT {TX_SELECT_COLS}
          FROM transactions t
          JOIN customers c ON c.id = t.customer_id
-         {where_sql}
+         {query_where}
          ORDER BY {order_sql}
          LIMIT ?{lim_idx} OFFSET ?{off_idx}"
     );
     let mut stmt = conn.prepare(&query_sql)?;
-    let mut records = stmt
-        .query_map(rusqlite::params_from_iter(page_params.iter()), map_tx_row)?
+    let mut rows_with_epoch: Vec<(TransactionRecord, i64)> = stmt
+        .query_map(rusqlite::params_from_iter(page_params.iter()), |r| {
+            Ok((map_tx_row(r)?, r.get::<_, i64>(28)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    for rec in &mut records {
-        if rec.category == "SALE" {
-            rec.items = load_transaction_items(conn, &rec.id)?;
+    if reverse_results {
+        rows_with_epoch.reverse();
+    }
+
+    let mut records: Vec<TransactionRecord> = Vec::with_capacity(rows_with_epoch.len());
+    let mut first_cursor: Option<LedgerPageCursor> = None;
+    let mut last_cursor: Option<LedgerPageCursor> = None;
+    for (rec, epoch_ms) in rows_with_epoch {
+        if first_cursor.is_none() {
+            first_cursor = Some(LedgerPageCursor {
+                epoch_ms,
+                created_at: rec.created_at.clone(),
+                id: rec.id.clone(),
+            });
+        }
+        last_cursor = Some(LedgerPageCursor {
+            epoch_ms,
+            created_at: rec.created_at.clone(),
+            id: rec.id.clone(),
+        });
+        records.push(rec);
+    }
+
+    // Eliminate N+1 item queries by batch-loading SALE items in one query.
+    let sale_ids: Vec<String> = records
+        .iter()
+        .filter(|r| r.category == "SALE")
+        .map(|r| r.id.clone())
+        .collect();
+    if !sale_ids.is_empty() {
+        let mut items_map = load_transaction_items_batch(conn, &sale_ids)?;
+        for rec in &mut records {
+            if rec.category == "SALE" {
+                if let Some(items) = items_map.remove(&rec.id) {
+                    rec.items = items;
+                }
+            }
         }
     }
 
-    let total_pages = if all_matches || total == 0 { 1 } else { (total + limit - 1) / limit };
+    let next_cursor = if !all_matches && is_date_sort && page < total_pages {
+        last_cursor
+    } else {
+        None
+    };
+    let prev_cursor = if !all_matches && is_date_sort && page > 1 {
+        first_cursor
+    } else {
+        None
+    };
+
     Ok(PaginatedResponse {
         data: records,
         total,
         page,
         limit,
         total_pages,
+        next_cursor,
+        prev_cursor,
     })
 }
 
@@ -817,26 +957,44 @@ fn sales_register(
 ) -> AppResult<SalesRegisterResponse> {
     let mut sale_filter = filter.clone();
     sale_filter.category = Some("SALE".to_string());
-    let paged = query_transactions(conn, &sale_filter, all_matches)?;
 
-    let mut sum_filter = sale_filter;
+    let include_reversed = sale_filter.include_reversed.unwrap_or(true);
+    let mut sum_filter = sale_filter.clone();
     sum_filter.include_reversed = Some(false);
-    let (where_sql, bind_vals) = build_transaction_where_clause(&sum_filter)?;
-    let (sent_total_paise, received_total_paise, sent_count, received_count): (i64, i64, i64, i64) =
-        conn.query_row(
-            &format!(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN t.transaction_type = 'sent' THEN t.amount_paise ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN t.transaction_type = 'received' THEN t.amount_paise ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN t.transaction_type = 'sent' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN t.transaction_type = 'received' THEN 1 ELSE 0 END), 0)
-                 FROM transactions t
-                 JOIN customers c ON c.id = t.customer_id
-                 {where_sql}"
-            ),
-            rusqlite::params_from_iter(bind_vals.iter()),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+    let (sum_where_sql, sum_binds) = build_transaction_where_clause(&sum_filter)?;
+    let sum_from = if has_customer_search(&sum_filter) {
+        "FROM transactions t JOIN customers c ON c.id = t.customer_id"
+    } else {
+        "FROM transactions t"
+    };
+
+    let (
+        active_count,
+        sent_total_paise,
+        received_total_paise,
+        sent_count,
+        received_count,
+    ): (i64, i64, i64, i64, i64) = conn.query_row(
+        &format!(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN t.transaction_type = 'sent' THEN t.amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.transaction_type = 'received' THEN t.amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.transaction_type = 'sent' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.transaction_type = 'received' THEN 1 ELSE 0 END), 0)
+             {sum_from}
+             {sum_where_sql}"
+        ),
+        rusqlite::params_from_iter(sum_binds.iter()),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+
+    let known_total = if !include_reversed {
+        Some(active_count)
+    } else {
+        None
+    };
+    let paged = query_transactions(conn, &sale_filter, all_matches, known_total)?;
 
     let (
         historical_sent_total_paise,
@@ -905,6 +1063,8 @@ fn sales_register(
         page: paged.page,
         limit: paged.limit,
         total_pages: paged.total_pages,
+        next_cursor: paged.next_cursor,
+        prev_cursor: paged.prev_cursor,
     })
 }
 
@@ -930,14 +1090,20 @@ fn payments_register(
     let mut pay_filter = filter.clone();
     pay_filter.only_payments = Some(false);
     pay_filter.category = Some("PAYMENT_OR_INLINE".to_string());
-    let paged = query_transactions(conn, &pay_filter, all_matches)?;
 
-    let mut sum_filter = pay_filter;
+    let include_reversed = pay_filter.include_reversed.unwrap_or(true);
+    let mut sum_filter = pay_filter.clone();
     sum_filter.include_reversed = Some(false);
-    let (where_sql, bind_vals) = build_transaction_where_clause(&sum_filter)?;
-    let (total_receipts_paise, total_disbursements_paise): (i64, i64) = conn.query_row(
+    let (sum_where_sql, sum_binds) = build_transaction_where_clause(&sum_filter)?;
+    let sum_from = if has_customer_search(&sum_filter) {
+        "FROM transactions t JOIN customers c ON c.id = t.customer_id"
+    } else {
+        "FROM transactions t"
+    };
+    let (active_count, total_receipts_paise, total_disbursements_paise): (i64, i64, i64) = conn.query_row(
         &format!(
             "SELECT
+                COUNT(*),
                 COALESCE(SUM(CASE
                     WHEN t.category = 'PAYMENT' AND t.transaction_type = 'received' THEN t.amount_paise
                     WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.paid_amount_paise
@@ -946,13 +1112,18 @@ fn payments_register(
                     WHEN t.category = 'PAYMENT' AND t.transaction_type IN ('paid', 'sent') THEN t.amount_paise
                     WHEN t.category = 'SALE' AND t.transaction_type = 'received' THEN t.paid_amount_paise
                     ELSE 0 END), 0)
-             FROM transactions t
-             JOIN customers c ON c.id = t.customer_id
-             {where_sql}"
+             {sum_from}
+             {sum_where_sql}"
         ),
-        rusqlite::params_from_iter(bind_vals.iter()),
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        rusqlite::params_from_iter(sum_binds.iter()),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let known_total = if !include_reversed {
+        Some(active_count)
+    } else {
+        None
+    };
+    let paged = query_transactions(conn, &pay_filter, all_matches, known_total)?;
 
     let (historical_receipts_paise, historical_disbursements_paise): (i64, i64) = if filter
         .customer_id
@@ -1015,6 +1186,8 @@ fn payments_register(
         page: paged.page,
         limit: paged.limit,
         total_pages: paged.total_pages,
+        next_cursor: paged.next_cursor,
+        prev_cursor: paged.prev_cursor,
     })
 }
 
@@ -1045,7 +1218,7 @@ pub fn attach_receipt_to_transaction(
         [attachment_id],
     )?;
     tx.execute(
-        "UPDATE transactions SET receipt_attachment_id = ?1, updated_at = ?2 WHERE id = ?3",
+        "UPDATE transactions SET receipt_attachment_id = ?1, updated_at = ?2, revision = revision + 1 WHERE id = ?3",
         params![attachment_id, Utc::now().to_rfc3339(), tx_id],
     )?;
     tx.commit()?;
@@ -1291,10 +1464,10 @@ pub fn get_entry_activity_as_of(
     let mut fetched: Vec<(i64, String, String, i64, TransactionRecord)> = page_stmt
         .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
             let rec = map_tx_row(r)?;
-            let entry_seq: i64 = r.get(27)?;
-            let entry_date_ist: String = r.get(28)?;
-            let entered_at: String = r.get(29)?;
-            let legal_hold: i64 = r.get(30)?;
+            let entry_seq: i64 = r.get(29)?;
+            let entry_date_ist: String = r.get(30)?;
+            let entered_at: String = r.get(31)?;
+            let legal_hold: i64 = r.get(32)?;
             Ok((entry_seq, entry_date_ist, entered_at, legal_hold, rec))
         })?
         .collect::<Result<Vec<_>, _>>()?;

@@ -17,6 +17,9 @@ import { ExportActionButtons } from "../components/ExportActionButtons";
 import { SaleTransactionModal } from "../components/SaleTransactionModal";
 import { TxTypeBadge } from "../components/TxTypeBadge";
 import { DateInput } from "../components/DateInput";
+import { PaginationBar } from "../components/PaginationBar";
+import { useDebouncedValue } from "../lib/useDebouncedValue";
+import type { LedgerPageCursor } from "../lib/ipc";
 
 export function SalesPage() {
   const navigate = useNavigate();
@@ -32,6 +35,12 @@ export function SalesPage() {
   const [directionFilter, setDirectionFilter] = useState("");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(50);
+  const [cursorState, setCursorState] = useState<{
+    cursor: LedgerPageCursor;
+    dir: "next" | "prev";
+  } | null>(null);
+  const debouncedSearch = useDebouncedValue(search, 280);
 
   // Modal state
   const [open, setOpen] = useState(false);
@@ -57,21 +66,30 @@ export function SalesPage() {
     };
   }, [datePreset, customStart, customEnd, fyStart]);
 
+  useEffect(() => {
+    setPage(1);
+    setCursorState(null);
+  }, [customerIdFilter, directionFilter, dateRange.startDate, dateRange.endDate, debouncedSearch, limit]);
+
   const filter = useMemo(
     () => ({
       customerId: customerIdFilter || undefined,
       transactionType: directionFilter || undefined,
       startDate: dateRange.startDate,
       endDate: dateRange.endDate,
-      search: search.trim() || undefined,
+      search: debouncedSearch.trim() || undefined,
       includeReversed: false,
       page,
-      limit: 50,
+      limit,
+      cursorEpochMs: cursorState?.cursor.epochMs,
+      cursorCreatedAt: cursorState?.cursor.createdAt,
+      cursorId: cursorState?.cursor.id,
+      cursorDir: cursorState?.dir,
     }),
-    [customerIdFilter, directionFilter, dateRange, search, page]
+    [customerIdFilter, directionFilter, dateRange, debouncedSearch, page, limit, cursorState]
   );
 
-  const { data: reg, isLoading } = useQuery({
+  const { data: reg, isLoading, isFetching } = useQuery({
     queryKey: ["sales-register", filter],
     queryFn: () => ipc.listSalesRegister(filter),
   });
@@ -343,6 +361,31 @@ export function SalesPage() {
             </tbody>
           </table>
         </div>
+        {reg && (
+          <PaginationBar
+            page={reg.page}
+            limit={limit}
+            total={reg.total}
+            totalPages={reg.totalPages}
+            itemLabel="sales"
+            isFetching={isFetching}
+            onPageChange={(nextPage, dir) => {
+              if (dir === "next" && reg.nextCursor) {
+                setCursorState({ cursor: reg.nextCursor, dir: "next" });
+              } else if (dir === "prev" && reg.prevCursor) {
+                setCursorState({ cursor: reg.prevCursor, dir: "prev" });
+              } else {
+                setCursorState(null);
+              }
+              setPage(nextPage);
+            }}
+            onLimitChange={(nextLimit) => {
+              setLimit(nextLimit);
+              setPage(1);
+              setCursorState(null);
+            }}
+          />
+        )}
       </div>
 
       <SaleTransactionModal open={open} onClose={() => setOpen(false)} />

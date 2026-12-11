@@ -14,7 +14,8 @@ use crate::services::{
     ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms, parse_tx_date, validate_gst_number,
 };
 use chrono::Utc;
-use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
+use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension, TransactionBehavior};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 pub fn build_customer_where_clause(
@@ -131,14 +132,97 @@ fn fetch_last_activity(
     Ok((last_sale_summary, last_payment_summary))
 }
 
+fn fetch_last_activity_batch(
+    conn: &Connection,
+    customer_ids: &[String],
+) -> AppResult<(
+    HashMap<String, CustomerActivitySummary>,
+    HashMap<String, CustomerActivitySummary>,
+)> {
+    let mut sales_map = HashMap::new();
+    let mut payments_map = HashMap::new();
+    if customer_ids.is_empty() {
+        return Ok((sales_map, payments_map));
+    }
+    let placeholders: Vec<String> = (1..=customer_ids.len()).map(|i| format!("?{i}")).collect();
+    let in_clause = placeholders.join(", ");
+
+    let sale_sql = format!(
+        "SELECT c.id,
+                t.tx_date,
+                t.amount_paise,
+                (SELECT ti.name FROM transaction_items ti WHERE ti.transaction_id = t.id ORDER BY ti.line_order ASC LIMIT 1)
+         FROM customers c
+         JOIN transactions t ON t.id = (
+             SELECT t2.id
+             FROM transactions t2
+             WHERE t2.customer_id = c.id
+               AND t2.category = 'SALE'
+               AND t2.is_reversed = 0
+               AND t2.doc_kind != 'REVERSAL'
+             ORDER BY t2.tx_date_epoch_ms DESC, t2.created_at DESC, t2.id DESC
+             LIMIT 1
+         )
+         WHERE c.id IN ({in_clause})"
+    );
+    let mut sale_stmt = conn.prepare(&sale_sql)?;
+    let sale_rows = sale_stmt.query_map(rusqlite::params_from_iter(customer_ids.iter()), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            CustomerActivitySummary {
+                date: r.get(1)?,
+                amount_paise: r.get(2)?,
+                first_item_name: r.get(3)?,
+            },
+        ))
+    })?;
+    for row in sale_rows {
+        let (cid, summary) = row?;
+        sales_map.insert(cid, summary);
+    }
+
+    let pay_sql = format!(
+        "SELECT c.id, t.tx_date, t.amount_paise
+         FROM customers c
+         JOIN transactions t ON t.id = (
+             SELECT t2.id
+             FROM transactions t2
+             WHERE t2.customer_id = c.id
+               AND t2.category = 'PAYMENT'
+               AND t2.is_reversed = 0
+               AND t2.doc_kind != 'REVERSAL'
+             ORDER BY t2.tx_date_epoch_ms DESC, t2.created_at DESC, t2.id DESC
+             LIMIT 1
+         )
+         WHERE c.id IN ({in_clause})"
+    );
+    let mut pay_stmt = conn.prepare(&pay_sql)?;
+    let pay_rows = pay_stmt.query_map(rusqlite::params_from_iter(customer_ids.iter()), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            CustomerActivitySummary {
+                date: r.get(1)?,
+                amount_paise: r.get(2)?,
+                first_item_name: None,
+            },
+        ))
+    })?;
+    for row in pay_rows {
+        let (cid, summary) = row?;
+        payments_map.insert(cid, summary);
+    }
+
+    Ok((sales_map, payments_map))
+}
+
 pub fn list_customers(
     conn: &Connection,
     filter: &CustomerListFilter,
 ) -> AppResult<PaginatedResponse<CustomerRecord>> {
     let selector = filter.selector.unwrap_or(false);
     let page = filter.page.unwrap_or(1).max(1);
-    let max_limit = if selector { 1000 } else { 100 };
-    let limit = filter.limit.unwrap_or(25).clamp(1, max_limit);
+    let max_limit = if selector { 1000 } else { 200 };
+    let limit = filter.limit.unwrap_or(50).clamp(1, max_limit);
     let offset = crate::services::calc_page_offset(page, limit)?;
 
     let (where_sql, bind_vals) = build_customer_where_clause(filter)?;
@@ -158,7 +242,7 @@ pub fn list_customers(
     let query_sql = format!(
         "SELECT id, name, phone, business_name, gst_number, address, notes,
                 opening_balance_paise, total_purchase_paise, total_paid_paise, current_due_paise,
-                created_at, updated_at
+                created_at, updated_at, revision
          FROM customers
          {where_sql}
          ORDER BY name_lower ASC, id ASC
@@ -182,17 +266,19 @@ pub fn list_customers(
                 current_due_paise: r.get(10)?,
                 created_at: r.get(11)?,
                 updated_at: r.get(12)?,
+                revision: r.get(13)?,
                 last_sale: None,
                 last_payment: None,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    if !selector {
+    if !selector && !records.is_empty() {
+        let ids: Vec<String> = records.iter().map(|c| c.id.clone()).collect();
+        let (mut sales_map, mut payments_map) = fetch_last_activity_batch(conn, &ids)?;
         for cust in &mut records {
-            let (ls, lp) = fetch_last_activity(conn, &cust.id)?;
-            cust.last_sale = ls;
-            cust.last_payment = lp;
+            cust.last_sale = sales_map.remove(&cust.id);
+            cust.last_payment = payments_map.remove(&cust.id);
         }
     }
 
@@ -203,6 +289,8 @@ pub fn list_customers(
         page,
         limit,
         total_pages,
+        next_cursor: None,
+        prev_cursor: None,
     })
 }
 
@@ -361,6 +449,9 @@ pub fn create_customer_in_tx(conn: &Connection, input: CreateCustomerInput) -> A
 }
 
 pub fn update_customer(conn: &mut Connection, input: UpdateCustomerInput) -> AppResult<CustomerRecord> {
+    if input.expected_revision < 1 {
+        return Err(AppError::Validation("Valid customer revision token is required".into()));
+    }
     let name: String = input.name.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() || name.len() > 200 {
         return Err(AppError::Validation(
@@ -388,14 +479,20 @@ pub fn update_customer(conn: &mut Connection, input: UpdateCustomerInput) -> App
     let address: String = input.address.unwrap_or_default().trim().chars().take(500).collect();
     let notes: String = input.notes.unwrap_or_default().trim().chars().take(500).collect();
 
-    let existing: Option<String> = conn
-        .query_row("SELECT id FROM customers WHERE id = ?1", [&input.id], |r| r.get(0))
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing: Option<i64> = tx
+        .query_row("SELECT revision FROM customers WHERE id = ?1", [&input.id], |r| r.get(0))
         .optional()?;
-    if existing.is_none() {
+    let Some(current_rev) = existing else {
         return Err(AppError::NotFound("Customer not found".into()));
+    };
+    if current_rev != input.expected_revision {
+        return Err(AppError::Conflict(
+            "This customer record was modified since you opened it. Please refresh and try again.".into(),
+        ));
     }
 
-    let dup: Option<String> = conn
+    let dup: Option<String> = tx
         .query_row(
             "SELECT id FROM customers WHERE name_lower = ?1 AND phone = ?2 AND id != ?3",
             params![name_lower, phone, input.id],
@@ -410,11 +507,12 @@ pub fn update_customer(conn: &mut Connection, input: UpdateCustomerInput) -> App
     }
 
     let now = Utc::now().to_rfc3339();
-    conn.execute(
+    let updated = tx.execute(
         "UPDATE customers SET
             name = ?1, name_lower = ?2, phone = ?3, business_name = ?4,
-            business_name_lower = ?5, gst_number = ?6, address = ?7, notes = ?8, updated_at = ?9
-         WHERE id = ?10",
+            business_name_lower = ?5, gst_number = ?6, address = ?7, notes = ?8,
+            updated_at = ?9, revision = revision + 1
+         WHERE id = ?10 AND revision = ?11",
         params![
             name,
             name_lower,
@@ -425,11 +523,18 @@ pub fn update_customer(conn: &mut Connection, input: UpdateCustomerInput) -> App
             address,
             notes,
             now,
-            input.id
+            input.id,
+            input.expected_revision
         ],
     )?;
-
-    get_customer_by_id(conn, &input.id)
+    if updated == 0 {
+        return Err(AppError::Conflict(
+            "This customer record was modified concurrently. Please refresh and try again.".into(),
+        ));
+    }
+    let rec = get_customer_by_id(&tx, &input.id)?;
+    tx.commit()?;
+    Ok(rec)
 }
 
 pub fn get_customer_by_id(conn: &Connection, id: &str) -> AppResult<CustomerRecord> {
@@ -437,7 +542,7 @@ pub fn get_customer_by_id(conn: &Connection, id: &str) -> AppResult<CustomerReco
         .query_row(
             "SELECT id, name, phone, business_name, gst_number, address, notes,
                     opening_balance_paise, total_purchase_paise, total_paid_paise, current_due_paise,
-                    created_at, updated_at
+                    created_at, updated_at, revision
              FROM customers WHERE id = ?1",
             [id],
             |r| {
@@ -455,6 +560,7 @@ pub fn get_customer_by_id(conn: &Connection, id: &str) -> AppResult<CustomerReco
                     current_due_paise: r.get(10)?,
                     created_at: r.get(11)?,
                     updated_at: r.get(12)?,
+                    revision: r.get(13)?,
                     last_sale: None,
                     last_payment: None,
                 })

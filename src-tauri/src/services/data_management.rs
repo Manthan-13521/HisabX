@@ -538,7 +538,7 @@ pub fn toggle_customer_legal_hold(
 ) -> AppResult<()> {
     let now = Utc::now().to_rfc3339();
     let updated = conn.execute(
-        "UPDATE customers SET legal_hold = ?1, legal_hold_reason = ?2, updated_at = ?3 WHERE id = ?4",
+        "UPDATE customers SET legal_hold = ?1, legal_hold_reason = ?2, updated_at = ?3, revision = revision + 1 WHERE id = ?4",
         params![i64::from(legal_hold), reason.trim(), now, customer_id],
     )?;
     if updated == 0 {

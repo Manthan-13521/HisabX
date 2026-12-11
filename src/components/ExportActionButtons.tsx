@@ -2,6 +2,11 @@ import { useState } from "react";
 import { FileSpreadsheet, FileText } from "lucide-react";
 import toast from "react-hot-toast";
 import { downloadExportResult, parseIpcError, type ExportResult } from "../lib/ipc";
+import {
+  releaseGlobalExport,
+  tryAcquireGlobalExport,
+  useGlobalExportActive,
+} from "../lib/exportLock";
 
 interface ExportActionButtonsProps {
   onExport: (kind: "xlsx" | "pdf") => Promise<ExportResult>;
@@ -19,9 +24,14 @@ export function ExportActionButtons({
   onError,
 }: ExportActionButtonsProps) {
   const [exporting, setExporting] = useState<"xlsx" | "pdf" | null>(null);
+  const globalExporting = useGlobalExportActive();
 
   const handleClick = async (kind: "xlsx" | "pdf") => {
-    if (exporting) return;
+    if (exporting || globalExporting) return;
+    if (!tryAcquireGlobalExport()) {
+      toast.error("Another export is already in progress. Please wait.");
+      return;
+    }
     setExporting(kind);
     try {
       const res = await onExport(kind);
@@ -33,6 +43,7 @@ export function ExportActionButtons({
       toast.error(msg);
     } finally {
       setExporting(null);
+      releaseGlobalExport();
     }
   };
 
@@ -44,7 +55,7 @@ export function ExportActionButtons({
     <>
       <button
         type="button"
-        disabled={exporting !== null}
+        disabled={exporting !== null || globalExporting}
         onClick={() => void handleClick("xlsx")}
         className={cls}
       >
@@ -53,7 +64,7 @@ export function ExportActionButtons({
       </button>
       <button
         type="button"
-        disabled={exporting !== null}
+        disabled={exporting !== null || globalExporting}
         onClick={() => void handleClick("pdf")}
         className={cls}
       >

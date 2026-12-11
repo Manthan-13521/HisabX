@@ -17,11 +17,12 @@ pub mod single_instance;
 pub mod state;
 pub mod storage;
 
+use crate::error::AppError;
 use crate::models::*;
 use crate::services::engine::EngineResult;
 use crate::services::{
     accounting, analytics, business, customer_export, customers, engine, expenses, exports,
-    health, labour, ledger, product_catalog, report_exports,
+    health, labour, ledger, product_catalog, report_exports, system_health,
 };
 use crate::state::AppState;
 use std::path::PathBuf;
@@ -1028,6 +1029,32 @@ fn cmd_get_diagnostics(
 }
 
 #[tauri::command]
+fn cmd_get_system_health_summary(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<SystemHealthSummary, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            system_health::get_system_health_summary(conn, &state.paths)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_run_system_integrity_check(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<SystemIntegrityReport, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            system_health::run_system_integrity_check(conn, &state.paths)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
 fn cmd_get_shortcuts(
     token: String,
     state: tauri::State<AppState>,
@@ -1145,6 +1172,21 @@ fn cmd_list_invoices(
 }
 
 #[tauri::command]
+fn cmd_list_invoices_paginated(
+    token: String,
+    page: Option<i64>,
+    limit: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<PaginatedResponse<InvoiceRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            exports::list_invoices_paginated(conn, page.unwrap_or(1), limit.unwrap_or(50))
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
 fn cmd_get_invoice_pdf(
     token: String,
     invoice_id: String,
@@ -1163,6 +1205,10 @@ fn cmd_export_full_json(
     token: String,
     state: tauri::State<AppState>,
 ) -> Result<ExportResult, String> {
+    let Ok(_export_guard) = state.export_lock.try_lock() else {
+        return Err(AppError::RateLimited
+        .to_ipc_string());
+    };
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
@@ -1179,6 +1225,10 @@ macro_rules! report_export_cmd {
             $arg: $arg_ty,
             state: tauri::State<AppState>,
         ) -> Result<ExportResult, String> {
+            let Ok(_export_guard) = state.export_lock.try_lock() else {
+                return Err(AppError::RateLimited
+                .to_ipc_string());
+            };
             state
                 .with_conn(|conn| {
                     auth::require_session(conn, &token)?;
@@ -1210,6 +1260,10 @@ fn cmd_export_payroll_register_pdf(
     month: Option<String>,
     state: tauri::State<AppState>,
 ) -> Result<ExportResult, String> {
+    let Ok(_export_guard) = state.export_lock.try_lock() else {
+        return Err(AppError::RateLimited
+        .to_ipc_string());
+    };
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
@@ -1224,6 +1278,10 @@ fn cmd_export_payroll_register_xlsx(
     month: Option<String>,
     state: tauri::State<AppState>,
 ) -> Result<ExportResult, String> {
+    let Ok(_export_guard) = state.export_lock.try_lock() else {
+        return Err(AppError::RateLimited
+        .to_ipc_string());
+    };
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
@@ -1238,6 +1296,10 @@ fn cmd_export_worker_statement_pdf(
     labour_id: String,
     state: tauri::State<AppState>,
 ) -> Result<ExportResult, String> {
+    let Ok(_export_guard) = state.export_lock.try_lock() else {
+        return Err(AppError::RateLimited
+        .to_ipc_string());
+    };
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
@@ -1252,6 +1314,10 @@ fn cmd_export_worker_statement_xlsx(
     labour_id: String,
     state: tauri::State<AppState>,
 ) -> Result<ExportResult, String> {
+    let Ok(_export_guard) = state.export_lock.try_lock() else {
+        return Err(AppError::RateLimited
+        .to_ipc_string());
+    };
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
@@ -2107,6 +2173,8 @@ pub fn run() {
             cmd_list_pre_restores,
             cmd_validate_and_restore_backup,
             cmd_get_diagnostics,
+            cmd_get_system_health_summary,
+            cmd_run_system_integrity_check,
             cmd_get_shortcuts,
             cmd_save_shortcuts,
             cmd_reset_shortcuts,
@@ -2115,6 +2183,7 @@ pub fn run() {
             cmd_generate_invoice_pdf,
             cmd_generate_linked_invoice_pdf,
             cmd_list_invoices,
+            cmd_list_invoices_paginated,
             cmd_get_invoice_pdf,
             cmd_export_full_json,
             cmd_export_customers_xlsx,

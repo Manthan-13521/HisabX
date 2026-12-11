@@ -9,8 +9,36 @@ const invoke = import.meta.env.VITE_HISAB_QA_TRACE === "1" ? instrumentInvoke(ta
 
 let inMemoryToken: string | null = null;
 let unauthorizedHandler: (() => void) | null = null;
+let currentDatasetEpoch = 0;
+const MAX_PENDING_COALESCED_REQUESTS = 200;
+const pendingReadOnlyRequests = new Map<string, Promise<unknown>>();
+
+export function clearPendingIpcRequests() {
+  currentDatasetEpoch += 1;
+  pendingReadOnlyRequests.clear();
+}
+
+export function pendingIpcRequestCount(): number {
+  return pendingReadOnlyRequests.size;
+}
+
+function canonicalSerialize(val: unknown): string {
+  if (val === null || val === undefined) return "null";
+  if (typeof val !== "object") return JSON.stringify(val);
+  if (Array.isArray(val)) {
+    return `[${val.map((v) => canonicalSerialize(v)).join(",")}]`;
+  }
+  const obj = val as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalSerialize(obj[k])}`).join(",")}}`;
+}
 
 export function setAuthToken(token: string | null) {
+  if (token !== inMemoryToken) {
+    clearPendingIpcRequests();
+  }
   inMemoryToken = token;
 }
 
@@ -53,10 +81,34 @@ async function authedInvoke<T>(cmd: string, args: Record<string, unknown> = {}):
     return await invoke<T>(cmd, { token: getAuthToken(), ...args });
   } catch (err) {
     if (inMemoryToken && isUnauthorizedError(err)) {
+      clearPendingIpcRequests();
       unauthorizedHandler?.();
     }
     throw err;
   }
+}
+
+/**
+ * Coalesces identical simultaneous read-only IPC calls within the same authenticated
+ * session and dataset generation. Never used for mutations or exports.
+ */
+function authedReadInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  const token = getAuthToken();
+  const key = `${currentDatasetEpoch}::${token}::${cmd}::${canonicalSerialize(args)}`;
+  const existing = pendingReadOnlyRequests.get(key) as Promise<T> | undefined;
+  if (existing) {
+    return existing;
+  }
+  if (pendingReadOnlyRequests.size >= MAX_PENDING_COALESCED_REQUESTS) {
+    return authedInvoke<T>(cmd, args);
+  }
+  const req = authedInvoke<T>(cmd, args).finally(() => {
+    if (pendingReadOnlyRequests.get(key) === req) {
+      pendingReadOnlyRequests.delete(key);
+    }
+  });
+  pendingReadOnlyRequests.set(key, req);
+  return req;
 }
 
 // ─── Types (aligned 1:1 with src-tauri/src/models.rs) ──────────────────────
@@ -188,6 +240,7 @@ export interface CustomerRecord {
   currentDuePaise: number;
   createdAt: string;
   updatedAt: string;
+  revision: number;
   lastSale?: CustomerActivitySummary;
   lastPayment?: CustomerActivitySummary;
 }
@@ -220,6 +273,7 @@ export interface CreateCustomerInput {
 
 export interface UpdateCustomerInput {
   id: string;
+  expectedRevision: number;
   name: string;
   phone?: string;
   businessName?: string;
@@ -239,12 +293,20 @@ export interface CustomerListFilter {
   limit?: number;
 }
 
+export interface LedgerPageCursor {
+  epochMs: number;
+  createdAt: string;
+  id: string;
+}
+
 export interface PaginatedResponse<T> {
   data: T[];
   total: number;
   page: number;
   limit: number;
   totalPages: number;
+  nextCursor?: LedgerPageCursor | null;
+  prevCursor?: LedgerPageCursor | null;
 }
 
 export interface TransactionItemDto {
@@ -288,6 +350,7 @@ export interface TransactionRecord {
   linkedInvoiceNumber?: string | null;
   items: TransactionItemDto[];
   createdAt: string;
+  revision: number;
 }
 
 export interface SaleItemInput {
@@ -360,6 +423,7 @@ export interface CreatePaymentInput {
 
 export interface UpdateSaleInput {
   txId: string;
+  expectedRevision: number;
   customerId: string;
   saleType: "sent" | "received" | "sales_return" | "received_other";
   items: SaleItemInput[];
@@ -376,6 +440,7 @@ export interface UpdateSaleInput {
 
 export interface UpdatePaymentInput {
   txId: string;
+  expectedRevision: number;
   customerId: string;
   paymentType: "received" | "paid";
   paymentMethod: PaymentMethod;
@@ -452,6 +517,10 @@ export interface TransactionFilter {
   includeReversed?: boolean;
   page?: number;
   limit?: number;
+  cursorEpochMs?: number;
+  cursorCreatedAt?: string;
+  cursorId?: string;
+  cursorDir?: "next" | "prev";
 }
 
 export interface PaymentSummaryStats {
@@ -475,6 +544,8 @@ export interface PaymentsPageResponse {
   page: number;
   limit: number;
   totalPages: number;
+  nextCursor?: LedgerPageCursor | null;
+  prevCursor?: LedgerPageCursor | null;
 }
 
 export interface SalesRegisterResponse {
@@ -491,6 +562,8 @@ export interface SalesRegisterResponse {
   page: number;
   limit: number;
   totalPages: number;
+  nextCursor?: LedgerPageCursor | null;
+  prevCursor?: LedgerPageCursor | null;
 }
 
 export interface ExpenseCategoryRecord {
@@ -1218,6 +1291,50 @@ export interface DiagnosticsResponse {
   sourceBaseline: string;
 }
 
+export interface CloudProviderCachedStatus {
+  provider: string;
+  status: string;
+  lastBackupAt?: string | null;
+  lastError?: string | null;
+  isCached: boolean;
+}
+
+export interface SystemHealthSummary {
+  dataDir: string;
+  backupsDir: string;
+  dbPath: string;
+  dbSizeBytes: number;
+  walSizeBytes: number;
+  attachmentCount: number;
+  attachmentBytes: number;
+  quarantinedFiles: number;
+  localBackupCount: number;
+  localBackupBytes: number;
+  availableDiskBytes?: number | null;
+  customerCount: number;
+  transactionCount: number;
+  invoiceCount: number;
+  expenseCount: number;
+  schemaVersion: number;
+  appVersion: string;
+  cloudProviders: CloudProviderCachedStatus[];
+  lastIntegrityCheckAt?: string | null;
+  lastIntegrityOk?: boolean | null;
+  lastIntegrityMismatches?: number | null;
+  collectedMs: number;
+}
+
+export interface SystemIntegrityReport {
+  checkedAt: string;
+  dbIntegrityOk: boolean;
+  foreignKeyOk: boolean;
+  customerBalanceMismatches: number;
+  missingAttachments: string[];
+  quarantinedFiles: number;
+  healthy: boolean;
+  elapsedMs: number;
+}
+
 export interface ShortcutBinding {
   actionId: string;
   label: string;
@@ -1233,30 +1350,33 @@ export const ipc = {
   healthCheck: () => invoke<string>("cmd_health_check"),
   login: (username: string, password: string) =>
     invoke<AuthSessionInfo>("cmd_login", { username, password }),
-  logout: (token: string) => invoke<void>("cmd_logout", { token }),
+  logout: (token: string) => {
+    clearPendingIpcRequests();
+    return invoke<void>("cmd_logout", { token });
+  },
   authStatus: (token?: string) =>
     invoke<AuthStatusResponse>("cmd_auth_status", { token: token ?? getAuthToken() }),
   changePassword: (currentPassword: string, newPassword: string) =>
     authedInvoke<void>("cmd_change_password", { currentPassword, newPassword }),
 
   // Business Profile & Product Catalog
-  getBusinessProfile: () => authedInvoke<BusinessProfile>("cmd_get_business_profile"),
+  getBusinessProfile: () => authedReadInvoke<BusinessProfile>("cmd_get_business_profile"),
   updateBusinessProfile: (input: UpdateBusinessProfileInput) =>
     authedInvoke<BusinessProfile>("cmd_update_business_profile", { input }),
   listProductCatalog: (search?: string, includeInactive = false) =>
-    authedInvoke<ProductCatalogItem[]>("cmd_list_product_catalog", { search, includeInactive }),
+    authedReadInvoke<ProductCatalogItem[]>("cmd_list_product_catalog", { search, includeInactive }),
   upsertProductCatalog: (input: UpsertProductCatalogInput) =>
     authedInvoke<ProductCatalogItem>("cmd_upsert_product_catalog", { input }),
 
   // Customers
   listCustomers: (filter: CustomerListFilter = {}) =>
-    authedInvoke<PaginatedResponse<CustomerRecord>>("cmd_list_customers", { filter }),
+    authedReadInvoke<PaginatedResponse<CustomerRecord>>("cmd_list_customers", { filter }),
   createCustomer: (input: CreateCustomerInput) =>
     authedInvoke<CustomerRecord>("cmd_create_customer", { input }),
   updateCustomer: (input: UpdateCustomerInput) =>
     authedInvoke<CustomerRecord>("cmd_update_customer", { input }),
   getCustomerDetail: (customerId: string) =>
-    authedInvoke<CustomerDetailResponse>("cmd_get_customer_detail", { customerId }),
+    authedReadInvoke<CustomerDetailResponse>("cmd_get_customer_detail", { customerId }),
 
   // Sales, Adjustments, Reversals & Payments
   postSale: (input: PostSaleInput) => authedInvoke<TransactionRecord>("cmd_post_sale", { input }),
@@ -1270,19 +1390,19 @@ export const ipc = {
   updatePayment: (input: UpdatePaymentInput) =>
     authedInvoke<TransactionRecord>("cmd_update_payment", { input }),
   getEntryActivity: (filter: EntryActivityFilter = {}) =>
-    authedInvoke<EntryActivityResponse>("cmd_get_entry_activity", { filter }),
+    authedReadInvoke<EntryActivityResponse>("cmd_get_entry_activity", { filter }),
   listTransactions: (filter: TransactionFilter = {}) =>
-    authedInvoke<PaginatedResponse<TransactionRecord>>("cmd_list_transactions", { filter }),
+    authedReadInvoke<PaginatedResponse<TransactionRecord>>("cmd_list_transactions", { filter }),
   listSalesRegister: (filter: TransactionFilter = {}) =>
-    authedInvoke<SalesRegisterResponse>("cmd_list_sales_register", { filter }),
+    authedReadInvoke<SalesRegisterResponse>("cmd_list_sales_register", { filter }),
   listPayments: (filter: TransactionFilter = {}) =>
-    authedInvoke<PaymentsPageResponse>("cmd_list_payments", { filter }),
+    authedReadInvoke<PaymentsPageResponse>("cmd_list_payments", { filter }),
   attachReceipt: (txId: string, attachmentId: string) =>
     authedInvoke<TransactionRecord>("cmd_attach_receipt", { txId, attachmentId }),
 
   // Expenses
   listExpenseCategories: () =>
-    authedInvoke<ExpenseCategoryRecord[]>("cmd_list_expense_categories"),
+    authedReadInvoke<ExpenseCategoryRecord[]>("cmd_list_expense_categories"),
   createExpenseCategory: (name: string) =>
     authedInvoke<ExpenseCategoryRecord>("cmd_create_expense_category", { input: { name } }),
   createExpense: (input: CreateExpenseInput) =>
@@ -1290,7 +1410,7 @@ export const ipc = {
   markExpensePaid: (expenseId: string, paymentMethod?: PaymentMethod, paidDate?: string) =>
     authedInvoke<ExpenseRecord>("cmd_mark_expense_paid", { expenseId, paymentMethod, paidDate }),
   listExpenses: (filter: ExpenseFilter = {}) =>
-    authedInvoke<ExpenseListResponse>("cmd_list_expenses", { filter }),
+    authedReadInvoke<ExpenseListResponse>("cmd_list_expenses", { filter }),
   reverseExpense: (expenseId: string, reason?: string) =>
     authedInvoke<void>("cmd_reverse_expense", { expenseId, reason }),
 
@@ -1372,42 +1492,44 @@ export const ipc = {
 
   // Dashboard & Analysis
   getDashboardStats: (filter: DateRangeFilter = {}) =>
-    authedInvoke<DashboardStatsResponse>("cmd_get_dashboard_stats", { filter }),
+    authedReadInvoke<DashboardStatsResponse>("cmd_get_dashboard_stats", { filter }),
   getAnalysis: (filter: DateRangeFilter = {}) =>
-    authedInvoke<AnalysisResponse>("cmd_get_analysis", { filter }),
+    authedReadInvoke<AnalysisResponse>("cmd_get_analysis", { filter }),
   getSalesTrends: (granularity: SalesTrendGranularity) =>
-    authedInvoke<SalesTrendsResponse>("cmd_get_sales_trends", { granularity }),
+    authedReadInvoke<SalesTrendsResponse>("cmd_get_sales_trends", { granularity }),
   getTrialBalance: (asOfDate?: string) =>
-    authedInvoke<TrialBalanceResponse>("cmd_get_trial_balance", { asOfDate }),
+    authedReadInvoke<TrialBalanceResponse>("cmd_get_trial_balance", { asOfDate }),
 
   // Attachments
   storeAttachmentBase64: (filename: string, base64Data: string, keepOriginal = false) =>
     authedInvoke<AttachmentInfo>("cmd_store_attachment_base64", { filename, base64Data, keepOriginal }),
   getAttachmentPreview: (attachmentId: string, preferThumbnail = false) =>
-    authedInvoke<AttachmentPreviewResponse>("cmd_get_attachment_preview", {
+    authedReadInvoke<AttachmentPreviewResponse>("cmd_get_attachment_preview", {
       attachmentId,
       preferThumbnail,
     }),
   resolveAttachmentPath: (attachmentId: string) =>
-    authedInvoke<string>("cmd_resolve_attachment_path", { attachmentId }),
+    authedReadInvoke<string>("cmd_resolve_attachment_path", { attachmentId }),
 
   // Backups, Diagnostics & Shortcuts
   createBackup: (customDir?: string, label?: string) =>
     authedInvoke<BackupEntry>("cmd_create_backup", { customDir, label }),
   listBackups: (customDir?: string) =>
-    authedInvoke<BackupEntry[]>("cmd_list_backups", { customDir }),
-  listPreRestores: () => authedInvoke<PreRestoreEntry[]>("cmd_list_pre_restores"),
-  restoreBackup: (
+    authedReadInvoke<BackupEntry[]>("cmd_list_backups", { customDir }),
+  listPreRestores: () => authedReadInvoke<PreRestoreEntry[]>("cmd_list_pre_restores"),
+  restoreBackup: async (
     backupPath: string,
     options?: { password?: string; confirmText?: string; allowPreCleanupRestore?: boolean },
-  ) =>
-    invoke<string>("cmd_validate_and_restore_backup", {
+  ) => {
+    clearPendingIpcRequests();
+    return invoke<string>("cmd_validate_and_restore_backup", {
       token: getAuthToken() || null,
       backupPath,
       password: options?.password ?? null,
       confirmText: options?.confirmText ?? null,
       allowPreCleanupRestore: options?.allowPreCleanupRestore ?? null,
-    }),
+    });
+  },
 
   // Customer & Worker Ledger Cleanup + Automatic Maintenance
   getCustomerDataStatus: (customerId: string) =>
@@ -1533,13 +1655,17 @@ export const ipc = {
       googleEndpointOverride: options?.googleEndpointOverride,
       r2Config: options?.r2Config,
     }),
-  getDiagnostics: () => authedInvoke<DiagnosticsResponse>("cmd_get_diagnostics"),
-  getShortcuts: () => authedInvoke<ShortcutBinding[]>("cmd_get_shortcuts"),
+  getDiagnostics: () => authedReadInvoke<DiagnosticsResponse>("cmd_get_diagnostics"),
+  getSystemHealthSummary: () =>
+    authedReadInvoke<SystemHealthSummary>("cmd_get_system_health_summary"),
+  runSystemIntegrityCheck: () =>
+    authedInvoke<SystemIntegrityReport>("cmd_run_system_integrity_check"),
+  getShortcuts: () => authedReadInvoke<ShortcutBinding[]>("cmd_get_shortcuts"),
   saveShortcuts: (updates: { actionId: string; keys: string }[]) =>
     authedInvoke<ShortcutBinding[]>("cmd_save_shortcuts", { updates }),
   resetShortcuts: () => authedInvoke<ShortcutBinding[]>("cmd_reset_shortcuts"),
   getDbInstanceInfo: () =>
-    authedInvoke<{ dbInstanceId: string; appVersion: string; appName: string }>(
+    authedReadInvoke<{ dbInstanceId: string; appVersion: string; appName: string }>(
       "cmd_get_db_instance_info"
     ),
 
@@ -1549,7 +1675,12 @@ export const ipc = {
     authedInvoke<[ExportResult, InvoiceRecord]>("cmd_generate_invoice_pdf", { input }),
   generateLinkedInvoicePdf: (input: GenerateLinkedInvoiceInput) =>
     authedInvoke<[ExportResult, InvoiceRecord]>("cmd_generate_linked_invoice_pdf", { input }),
-  listInvoices: (limit = 50) => authedInvoke<InvoiceRecord[]>("cmd_list_invoices", { limit }),
+  listInvoices: (limit = 50) => authedReadInvoke<InvoiceRecord[]>("cmd_list_invoices", { limit }),
+  listInvoicesPaginated: (page = 1, limit = 50) =>
+    authedReadInvoke<PaginatedResponse<InvoiceRecord>>("cmd_list_invoices_paginated", {
+      page,
+      limit,
+    }),
   getInvoicePdf: (invoiceId: string) =>
     authedInvoke<ExportResult>("cmd_get_invoice_pdf", { invoiceId }),
   exportFullJson: () => authedInvoke<ExportResult>("cmd_export_full_json"),

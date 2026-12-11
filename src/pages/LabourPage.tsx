@@ -31,6 +31,7 @@ import { useAuth } from "../lib/auth";
 import { Modal } from "../components/Modal";
 import { ManageWorkerRecordsModal } from "../components/ManageWorkerRecordsModal";
 import { ExportActionButtons } from "../components/ExportActionButtons";
+import { useDebouncedValue } from "../lib/useDebouncedValue";
 import {
   BulkAttendanceModal,
   GiveAdvanceModal,
@@ -88,6 +89,7 @@ export function LabourPage() {
 
   const [selectedMonth, setSelectedMonth] = useState(currentMonthIST());
   const [search, setSearch] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 280);
 
   // Worker add / edit modal
   const [workerOpen, setWorkerOpen] = useState(false);
@@ -117,11 +119,11 @@ export function LabourPage() {
   }, [searchParams, setSearchParams]);
 
   const { data: register, isLoading } = useQuery({
-    queryKey: ["payroll-register", selectedMonth, search],
+    queryKey: ["payroll-register", selectedMonth, debouncedSearch],
     queryFn: () =>
       ipc.getPayrollRegister({
         month: selectedMonth,
-        search: search.trim() || undefined,
+        search: debouncedSearch.trim() || undefined,
       }),
   });
 
@@ -153,7 +155,7 @@ export function LabourPage() {
     qc.invalidateQueries({ queryKey: ["worker-payroll-detail"] });
     qc.invalidateQueries({ queryKey: ["bulk-att-date"] });
     qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
-    qc.invalidateQueries({ queryKey: ["analysis-report"] });
+    qc.invalidateQueries({ queryKey: ["hisab-analysis"] });
   };
 
   const saveWorkerMut = useMutation({

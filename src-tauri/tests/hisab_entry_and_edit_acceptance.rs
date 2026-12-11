@@ -163,7 +163,7 @@ fn entry_v13_to_v14_migration_zero_fabricated_entries_and_financial_parity() {
             )?;
             let ver = run_migrations(conn, &state.paths.db_path, &state.paths.backups_dir)?;
             assert_eq!(ver, SCHEMA_VERSION);
-            assert_eq!(SCHEMA_VERSION, 14);
+            assert!(SCHEMA_VERSION >= 14);
 
             // Must NEVER fabricate entry timestamps for pre-existing historical transactions
             let entry_cnt: i64 =
@@ -601,6 +601,7 @@ fn safe_transaction_editing_full_accounting_parity_and_safeguards() {
                 conn,
                 UpdateSaleInput {
                     tx_id: s1.tx_id.clone(),
+                    expected_revision: 1,
                     customer_id: cb.id.clone(),
                     sale_type: "sent".into(),
                     items: vec![
@@ -633,6 +634,7 @@ fn safe_transaction_editing_full_accounting_parity_and_safeguards() {
                 conn,
                 UpdateSaleInput {
                     tx_id: s1.tx_id.clone(),
+                    expected_revision: 2,
                     customer_id: cb.id.clone(),
                     sale_type: "sent".into(),
                     items: vec![
@@ -691,6 +693,7 @@ fn safe_transaction_editing_full_accounting_parity_and_safeguards() {
                 conn,
                 UpdatePaymentInput {
                     tx_id: p1.id.clone(),
+                    expected_revision: 1,
                     customer_id: cb.id.clone(),
                     payment_type: "received".into(),
                     payment_method: "upi".into(),
@@ -743,6 +746,7 @@ fn safe_transaction_editing_full_accounting_parity_and_safeguards() {
                 conn,
                 UpdateSaleInput {
                     tx_id: s_inline.tx_id.clone(),
+                    expected_revision: 1,
                     customer_id: ca.id.clone(),
                     sale_type: "sent".into(),
                     items: vec![SaleItemInput {
@@ -773,6 +777,7 @@ fn safe_transaction_editing_full_accounting_parity_and_safeguards() {
                 conn,
                 UpdateSaleInput {
                     tx_id: s_inline.tx_id.clone(),
+                    expected_revision: 1,
                     customer_id: ca.id.clone(),
                     sale_type: "sent".into(),
                     items: vec![SaleItemInput {
@@ -824,6 +829,7 @@ fn safe_transaction_editing_full_accounting_parity_and_safeguards() {
                 conn,
                 UpdatePaymentInput {
                     tx_id: p2.id.clone(),
+                    expected_revision: 1,
                     customer_id: cb.id.clone(),
                     payment_type: "received".into(),
                     payment_method: "upi".into(),
@@ -855,6 +861,7 @@ fn safe_transaction_editing_full_accounting_parity_and_safeguards() {
                 conn,
                 UpdateSaleInput {
                     tx_id: s_inline.tx_id.clone(),
+                    expected_revision: 2,
                     customer_id: ca.id.clone(),
                     sale_type: "sent".into(),
                     items: vec![SaleItemInput {
@@ -893,6 +900,7 @@ fn safe_transaction_editing_full_accounting_parity_and_safeguards() {
                 conn,
                 UpdatePaymentInput {
                     tx_id: p2.id.clone(),
+                    expected_revision: 1,
                     customer_id: cb.id.clone(),
                     payment_type: "received".into(),
                     payment_method: "upi".into(),
@@ -912,6 +920,7 @@ fn safe_transaction_editing_full_accounting_parity_and_safeguards() {
                 conn,
                 UpdateSaleInput {
                     tx_id: s1.tx_id.clone(),
+                    expected_revision: 3,
                     customer_id: ca.id.clone(), // target under legal hold
                     sale_type: "sent".into(),
                     items: vec![SaleItemInput {
@@ -944,6 +953,7 @@ fn safe_transaction_editing_full_accounting_parity_and_safeguards() {
                 conn,
                 UpdatePaymentInput {
                     tx_id: p2.id.clone(),
+                    expected_revision: 1,
                     customer_id: cb.id.clone(),
                     payment_type: "received".into(),
                     payment_method: "cash".into(),

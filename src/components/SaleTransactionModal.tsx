@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Paperclip, Plus, Trash2 } from "lucide-react";
 import toast from "react-hot-toast";
@@ -253,6 +253,8 @@ export function SaleTransactionModal({
   const [receiptName, setReceiptName] = useState("");
   const [keepOriginalReceipt, setKeepOriginalReceipt] = useState(false);
   const [showUnitCost, setShowUnitCost] = useState(false);
+  const submittingRef = useRef(false);
+  const lastSaleAttemptRef = useRef<{ signature: string; idempotencyKey: string } | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -414,6 +416,7 @@ export function SaleTransactionModal({
       if (editingTransaction) {
         return ipc.updateSale({
           txId: editingTransaction.id,
+          expectedRevision: editingTransaction.revision,
           customerId: targetCustomerId,
           saleType: effectiveSaleType,
           items: payloadLines,
@@ -427,6 +430,25 @@ export function SaleTransactionModal({
           notes: notes.trim(),
         });
       }
+      const draftSignature = JSON.stringify({
+        customerId: targetCustomerId,
+        saleType: effectiveSaleType,
+        items: payloadLines,
+        transport: transport.trim(),
+        billDiscount: billDiscount.trim(),
+        cgstPct,
+        sgstPct,
+        igstPct,
+        txDate,
+        receiptId,
+        notes: notes.trim(),
+      });
+      if (lastSaleAttemptRef.current?.signature !== draftSignature) {
+        lastSaleAttemptRef.current = {
+          signature: draftSignature,
+          idempotencyKey: generateIdempotencyKey(),
+        };
+      }
       return ipc.postSale({
         customerId: targetCustomerId,
         saleType: effectiveSaleType,
@@ -439,11 +461,12 @@ export function SaleTransactionModal({
         paidAmountPaise: 0,
         date: txDate,
         receiptAttachmentId: receiptId,
-        idempotencyKey: generateIdempotencyKey(),
+        idempotencyKey: lastSaleAttemptRef.current.idempotencyKey,
         notes: notes.trim(),
       });
     },
     onSuccess: () => {
+      lastSaleAttemptRef.current = null;
       toast.success(
         isEditing
           ? "Transaction updated"
@@ -468,6 +491,9 @@ export function SaleTransactionModal({
       onClose();
     },
     onError: (err) => toast.error(parseIpcError(err)),
+    onSettled: () => {
+      submittingRef.current = false;
+    },
   });
 
   const handleUploadReceipt = async (file: File) => {
@@ -484,6 +510,7 @@ export function SaleTransactionModal({
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || postMutation.isPending) return;
     if (!(fixedCustomer?.id || customerId)) {
       toast.error("Please select a customer");
       return;
@@ -496,6 +523,7 @@ export function SaleTransactionModal({
       toast.error("Please enter a custom unit or pick one from the dropdown");
       return;
     }
+    submittingRef.current = true;
     postMutation.mutate();
   };
 

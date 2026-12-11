@@ -16,6 +16,9 @@ import { AttachmentViewer } from "../components/AttachmentViewer";
 import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
 import { TxTypeBadge } from "../components/TxTypeBadge";
 import { DateInput } from "../components/DateInput";
+import { PaginationBar } from "../components/PaginationBar";
+import { useDebouncedValue } from "../lib/useDebouncedValue";
+import type { LedgerPageCursor } from "../lib/ipc";
 
 export function PaymentsPage() {
   const navigate = useNavigate();
@@ -31,6 +34,12 @@ export function PaymentsPage() {
   const [customEnd, setCustomEnd] = useState("");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(50);
+  const [cursorState, setCursorState] = useState<{
+    cursor: LedgerPageCursor;
+    dir: "next" | "prev";
+  } | null>(null);
+  const debouncedSearch = useDebouncedValue(search, 280);
 
   const [viewerAttachmentId, setViewerAttachmentId] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
@@ -56,6 +65,11 @@ export function PaymentsPage() {
     };
   }, [datePreset, customStart, customEnd, fyStart]);
 
+  useEffect(() => {
+    setPage(1);
+    setCursorState(null);
+  }, [customerIdFilter, typeFilter, methodFilter, dateRange.startDate, dateRange.endDate, debouncedSearch, limit]);
+
   const filter = useMemo(
     () => ({
       customerId: customerIdFilter || undefined,
@@ -63,15 +77,19 @@ export function PaymentsPage() {
       paymentMethod: methodFilter || undefined,
       startDate: dateRange.startDate,
       endDate: dateRange.endDate,
-      search: search.trim() || undefined,
+      search: debouncedSearch.trim() || undefined,
       includeReversed: false,
       page,
-      limit: 50,
+      limit,
+      cursorEpochMs: cursorState?.cursor.epochMs,
+      cursorCreatedAt: cursorState?.cursor.createdAt,
+      cursorId: cursorState?.cursor.id,
+      cursorDir: cursorState?.dir,
     }),
-    [customerIdFilter, typeFilter, methodFilter, dateRange, search, page]
+    [customerIdFilter, typeFilter, methodFilter, dateRange, debouncedSearch, page, limit, cursorState]
   );
 
-  const { data: resp, isLoading } = useQuery({
+  const { data: resp, isLoading, isFetching } = useQuery({
     queryKey: ["payments-register", filter],
     queryFn: () => ipc.listPayments(filter),
   });
@@ -346,6 +364,31 @@ export function PaymentsPage() {
             </tbody>
           </table>
         </div>
+        {resp && (
+          <PaginationBar
+            page={resp.page}
+            limit={limit}
+            total={resp.total}
+            totalPages={resp.totalPages}
+            itemLabel="payments"
+            isFetching={isFetching}
+            onPageChange={(nextPage, dir) => {
+              if (dir === "next" && resp.nextCursor) {
+                setCursorState({ cursor: resp.nextCursor, dir: "next" });
+              } else if (dir === "prev" && resp.prevCursor) {
+                setCursorState({ cursor: resp.prevCursor, dir: "prev" });
+              } else {
+                setCursorState(null);
+              }
+              setPage(nextPage);
+            }}
+            onLimitChange={(nextLimit) => {
+              setLimit(nextLimit);
+              setPage(1);
+              setCursorState(null);
+            }}
+          />
+        )}
       </div>
 
       <PaymentTransactionModal open={open} onClose={() => setOpen(false)} />

@@ -115,9 +115,25 @@ export function SettingsPage() {
   const recentBackups = backups.slice(0, 3);
   const recentRestores = preRestores.slice(0, 3);
 
-  const { data: diagnostics } = useQuery({
-    queryKey: ["diagnostics"],
-    queryFn: () => ipc.getDiagnostics(),
+  const { data: healthSummary, isFetching: healthFetching, refetch: refetchHealth } = useQuery({
+    queryKey: ["system-health-summary"],
+    queryFn: () => ipc.getSystemHealthSummary(),
+    staleTime: 60_000,
+  });
+
+  const [integrityReport, setIntegrityReport] = useState<import("../lib/ipc").SystemIntegrityReport | null>(null);
+  const integrityMut = useMutation({
+    mutationFn: () => ipc.runSystemIntegrityCheck(),
+    onSuccess: (report) => {
+      setIntegrityReport(report);
+      void qc.invalidateQueries({ queryKey: ["system-health-summary"] });
+      if (report.healthy) {
+        toast.success(`Integrity verified in ${report.elapsedMs} ms`);
+      } else {
+        toast.error("Database integrity check detected issues");
+      }
+    },
+    onError: (err) => toast.error(parseIpcError(err)),
   });
 
   const saveProfileMut = useMutation({
@@ -508,11 +524,11 @@ export function SettingsPage() {
                 <FolderOpen className="w-3.5 h-3.5 text-brand" />
                 Backup & Restore Storage Folder
               </span>
-              {diagnostics?.backupsDir && (
+              {healthSummary?.backupsDir && (
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard?.writeText(diagnostics.backupsDir);
+                    void navigator.clipboard?.writeText(healthSummary.backupsDir);
                     toast.success("Backup folder path copied");
                   }}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-border hover:bg-surface-hover text-[11px] text-muted"
@@ -522,7 +538,7 @@ export function SettingsPage() {
               )}
             </div>
             <div className="font-mono text-[11px] text-muted break-all">
-              {diagnostics?.backupsDir || "Loading folder path..."}
+              {healthSummary?.backupsDir || "Loading folder path..."}
             </div>
             <div className="text-[11px] text-muted">
               Hisab keeps up to 3 verified regular backups after a backup. On startup and after
@@ -709,26 +725,124 @@ export function SettingsPage() {
             </button>
           </form>
 
-          {diagnostics && (
-            <div className="p-3 rounded-xl bg-background border border-border text-xs space-y-1">
-              <div className="font-semibold flex items-center gap-1.5 text-foreground">
-                <Activity className="w-3.5 h-3.5 text-emerald-500" />
-                System Integrity & Diagnostics
+          <div className="p-4 rounded-xl bg-background border border-border text-xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Activity className="w-4 h-4 text-emerald-500" />
+                <span className="font-semibold text-sm text-foreground">System Health</span>
+                {healthSummary && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                      healthSummary.lastIntegrityOk === false
+                        ? "bg-rose-500/15 text-rose-500"
+                        : "bg-emerald-500/15 text-emerald-500"
+                    }`}
+                  >
+                    {healthSummary.lastIntegrityOk === false ? "Attention Needed" : "Healthy"}
+                  </span>
+                )}
               </div>
-              <div className="text-muted">
-                App: Hisab v{diagnostics.appVersion} (Schema v{diagnostics.schemaVersion})
-              </div>
-              <div className="text-muted truncate">Baseline: {diagnostics.sourceBaseline}</div>
-              <div className="flex flex-wrap gap-3 pt-1">
-                <span className="inline-flex items-center gap-1 text-emerald-500">
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  DB Integrity: {diagnostics.dbIntegrityOk ? "OK" : "FAIL"}
-                </span>
-                <span>FKs: {diagnostics.foreignKeyOk ? "OK" : "FAIL"}</span>
-                <span>Balance Mismatches: {diagnostics.customerBalanceMismatches}</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void refetchHealth()}
+                  disabled={healthFetching}
+                  className="px-2.5 py-1 rounded-lg border border-border bg-surface hover:bg-surface-hover text-[11px] font-medium disabled:opacity-50"
+                >
+                  {healthFetching ? "Refreshing..." : "Refresh Stats"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => integrityMut.mutate()}
+                  disabled={integrityMut.isPending}
+                  className="px-2.5 py-1 rounded-lg bg-brand-600 hover:bg-brand-500 text-white text-[11px] font-semibold disabled:opacity-50"
+                >
+                  {integrityMut.isPending ? "Checking..." : "Run Integrity Check"}
+                </button>
               </div>
             </div>
-          )}
+
+            {healthSummary && (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div className="p-2.5 rounded-lg bg-surface border border-border">
+                    <div className="text-[11px] text-muted">Database + WAL</div>
+                    <div className="text-sm font-bold text-foreground mt-0.5 tabular-nums">
+                      {((healthSummary.dbSizeBytes + healthSummary.walSizeBytes) / (1024 * 1024)).toFixed(2)} MB
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-surface border border-border">
+                    <div className="text-[11px] text-muted">Attachments ({healthSummary.attachmentCount})</div>
+                    <div className="text-sm font-bold text-foreground mt-0.5 tabular-nums">
+                      {(healthSummary.attachmentBytes / (1024 * 1024)).toFixed(2)} MB
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-surface border border-border">
+                    <div className="text-[11px] text-muted">Financial Records</div>
+                    <div className="text-sm font-bold text-foreground mt-0.5 tabular-nums">
+                      {healthSummary.transactionCount.toLocaleString("en-IN")}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-surface border border-border">
+                    <div className="text-[11px] text-muted">Available Disk Space</div>
+                    <div className="text-sm font-bold text-foreground mt-0.5 tabular-nums">
+                      {healthSummary.availableDiskBytes != null
+                        ? `${(healthSummary.availableDiskBytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
+                        : "Unavailable"}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-muted pt-1">
+                  <div>
+                    Local backups: {healthSummary.localBackupCount} (
+                    {(healthSummary.localBackupBytes / (1024 * 1024)).toFixed(2)} MB) • Customers:{" "}
+                    {healthSummary.customerCount.toLocaleString("en-IN")} • Invoices:{" "}
+                    {healthSummary.invoiceCount.toLocaleString("en-IN")}
+                  </div>
+                  <div>
+                    Schema v{healthSummary.schemaVersion} • App v{healthSummary.appVersion} • Last integrity check:{" "}
+                    {healthSummary.lastIntegrityCheckAt
+                      ? `${formatDateTimeDDMMYYYY(healthSummary.lastIntegrityCheckAt)} (${healthSummary.lastIntegrityOk ? "OK" : "Issues"})`
+                      : "Not run yet (on demand)"}
+                  </div>
+                </div>
+
+                {healthSummary.cloudProviders.length > 0 && (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {healthSummary.cloudProviders.map((cp) => (
+                      <div
+                        key={cp.provider}
+                        className="px-2.5 py-1 rounded-lg bg-surface border border-border text-[11px]"
+                      >
+                        <span className="font-medium text-foreground">
+                          {cp.provider === "google_drive" ? "Google Drive" : "Cloudflare R2"}
+                        </span>{" "}
+                        <span className="text-muted">
+                          ({cp.status} • Cached
+                          {cp.lastBackupAt ? ` • ${formatDateTimeDDMMYYYY(cp.lastBackupAt)}` : ""})
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+
+            {integrityReport && (
+              <div className="p-2.5 rounded-lg bg-surface border border-border text-[11px] space-y-1">
+                <div className="font-semibold text-foreground">
+                  On-Demand Integrity Report ({integrityReport.elapsedMs} ms)
+                </div>
+                <div className="text-muted">
+                  SQLite integrity: {integrityReport.dbIntegrityOk ? "OK" : "FAILED"} • Foreign keys:{" "}
+                  {integrityReport.foreignKeyOk ? "OK" : "FAILED"} • Balance mismatches:{" "}
+                  {integrityReport.customerBalanceMismatches} • Missing attachments:{" "}
+                  {integrityReport.missingAttachments.length}
+                </div>
+              </div>
+            )}
+          </div>
 
           <div className="text-xs text-muted">
             Shortcuts configured: {bindings.length} (

@@ -158,6 +158,7 @@ const sampleMultiItemSale: TransactionRecord = {
     },
   ],
   createdAt: "2026-12-03T10:00:00Z",
+  revision: 1,
 };
 
 const samplePaymentTx: TransactionRecord = {
@@ -188,6 +189,7 @@ const samplePaymentTx: TransactionRecord = {
   linkedInvoiceNumber: null,
   items: [],
   createdAt: "2026-12-03T11:00:00Z",
+  revision: 1,
 };
 
 function installDefaultInvokeMocks() {
@@ -535,6 +537,34 @@ function installDefaultInvokeMocks() {
         });
       case "cmd_get_next_invoice_number":
         return Promise.resolve("HSB-0012");
+      case "cmd_list_invoices_paginated":
+        return Promise.resolve({
+          data: [
+            {
+              id: "inv_1",
+              invoiceNumber: "HSB-0011",
+              invoiceDate: "2026-12-03",
+              isGstInvoice: true,
+              customerId: "cust_1",
+              customerName: "Rajeshwari Traders",
+              linkedSaleTxId: "tx_sale_1",
+              subtotalPaise: 506000,
+              discountPaise: 0,
+              transportationCostPaise: 10000,
+              cgstPaise: 0,
+              sgstPaise: 0,
+              igstPaise: 0,
+              grandTotalPaise: 516000,
+              paidAmountPaise: 100000,
+              paymentMethod: "upi",
+              createdAt: "2026-12-03T10:05:00Z",
+            },
+          ],
+          total: 1,
+          page: 1,
+          limit: 50,
+          totalPages: 1,
+        });
       case "cmd_list_invoices":
         return Promise.resolve([
           {
@@ -876,6 +906,50 @@ function installDefaultInvokeMocks() {
           lastSuccessfulBackupAt: "2026-12-07T10:30:00Z",
           refreshedFromRemote: false,
           measuredAt: "2026-12-07T10:35:00Z",
+        });
+      case "cmd_get_system_health_summary":
+        return Promise.resolve({
+          dataDir: "/tmp/hisab-data",
+          backupsDir: "/tmp/hisab-data/backups",
+          dbPath: "/tmp/hisab-data/data/hisab.db",
+          dbSizeBytes: 245760,
+          walSizeBytes: 0,
+          attachmentCount: 1,
+          attachmentBytes: 1200,
+          quarantinedFiles: 0,
+          localBackupCount: 2,
+          localBackupBytes: 524288,
+          availableDiskBytes: 86 * 1024 * 1024 * 1024,
+          customerCount: 12,
+          transactionCount: 120,
+          invoiceCount: 4,
+          expenseCount: 9,
+          schemaVersion: 15,
+          appVersion: "1.0.0",
+          cloudProviders: [
+            {
+              provider: "google_drive",
+              status: "IDLE",
+              lastBackupAt: "2026-12-07T10:30:00Z",
+              lastError: null,
+              isCached: true,
+            },
+          ],
+          lastIntegrityCheckAt: null,
+          lastIntegrityOk: null,
+          lastIntegrityMismatches: null,
+          collectedMs: 1,
+        });
+      case "cmd_run_system_integrity_check":
+        return Promise.resolve({
+          checkedAt: "2026-12-11T10:00:00Z",
+          dbIntegrityOk: true,
+          foreignKeyOk: true,
+          customerBalanceMismatches: 0,
+          missingAttachments: [],
+          quarantinedFiles: 0,
+          healthy: true,
+          elapsedMs: 14,
         });
       case "cmd_get_diagnostics":
         return Promise.resolve({
@@ -2471,5 +2545,126 @@ describe("EntryPage chronological log, Day/Week navigation & safe editing", () =
     fireEvent.click(screen.getByRole("tab", { name: "Week" }));
     expect(await screen.findByText("10-12-2026 — Thursday")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Linked to statutory invoice INV-001" })).toBeDisabled();
+  });
+});
+
+describe("Performance, Pagination, Concurrency & System Health", () => {
+  it("coalesces identical simultaneous read-only IPC calls, isolates across sessions, and never coalesces mutations", async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_list_customers") {
+        return new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve({
+                data: [],
+                total: 0,
+                page: 1,
+                limit: 50,
+                totalPages: 1,
+              }),
+            20,
+          ),
+        );
+      }
+      if (cmd === "cmd_post_sale") {
+        return Promise.resolve({ ...sampleMultiItemSale, id: `tx_${Math.random()}` });
+      }
+      return Promise.resolve({});
+    });
+
+    invoiceExports.setAuthToken("tok_session_a");
+    const [r1, r2] = await Promise.all([
+      invoiceExports.ipc.listCustomers({ page: 1, limit: 50 }),
+      invoiceExports.ipc.listCustomers({ limit: 50, page: 1, search: undefined }),
+    ]);
+    expect(r1).toBe(r2);
+    expect(invokeMock.mock.calls.filter((c) => c[0] === "cmd_list_customers")).toHaveLength(1);
+
+    // Different session token must never share in-flight promise
+    invoiceExports.setAuthToken("tok_session_a");
+    const pA = invoiceExports.ipc.listCustomers({ page: 2, limit: 50 });
+    invoiceExports.setAuthToken("tok_session_b");
+    const pB = invoiceExports.ipc.listCustomers({ page: 2, limit: 50 });
+    await Promise.all([pA, pB]);
+    expect(invokeMock.mock.calls.filter((c) => c[0] === "cmd_list_customers")).toHaveLength(3);
+
+    // Mutations must never be coalesced
+    await Promise.all([
+      invoiceExports.ipc.postSale({
+        customerId: "cust_1",
+        saleType: "sent",
+        items: [{ name: "Fan", qtyMilli: 1000, pricePaise: 50000 }],
+        idempotencyKey: "k1",
+      }),
+      invoiceExports.ipc.postSale({
+        customerId: "cust_1",
+        saleType: "sent",
+        items: [{ name: "Fan", qtyMilli: 1000, pricePaise: 50000 }],
+        idempotencyKey: "k1",
+      }),
+    ]);
+    expect(invokeMock.mock.calls.filter((c) => c[0] === "cmd_post_sale")).toHaveLength(2);
+    invoiceExports.clearPendingIpcRequests();
+  });
+
+  it("renders Settings System Health cleanly on demand without running full integrity check until requested", async () => {
+    invokeMock.mockClear();
+    wrap(<SettingsPage />, "/settings");
+
+    expect(await screen.findByText("System Health")).toBeInTheDocument();
+    expect(screen.getByText(/Not run yet \(on demand\)/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Google Drive/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/IDLE • Cached/i)).toBeInTheDocument();
+
+    // Opening Settings must NOT run heavy PRAGMA integrity_check automatically
+    expect(
+      invokeMock.mock.calls.filter((c) => c[0] === "cmd_run_system_integrity_check"),
+    ).toHaveLength(0);
+    expect(invokeMock.mock.calls.filter((c) => c[0] === "cmd_get_diagnostics")).toHaveLength(0);
+
+    // Explicit click runs on-demand integrity verification
+    fireEvent.click(screen.getByRole("button", { name: "Run Integrity Check" }));
+    expect(await screen.findByText(/On-Demand Integrity Report/i)).toBeInTheDocument();
+    expect(
+      invokeMock.mock.calls.filter((c) => c[0] === "cmd_run_system_integrity_check"),
+    ).toHaveLength(1);
+  });
+
+  it("debounces search input by 280ms on SalesPage and renders 50/100/200 PaginationBar", async () => {
+    invokeMock.mockClear();
+    wrap(<SalesPage />, "/sales");
+
+    expect(await screen.findByText(/Per page:/i)).toBeInTheDocument();
+    const initialCalls = invokeMock.mock.calls.filter((c) => c[0] === "cmd_list_sales_register").length;
+
+    const searchInput = screen.getByPlaceholderText(/Search customer or notes/i);
+    fireEvent.change(searchInput, { target: { value: "c" } });
+    fireEvent.change(searchInput, { target: { value: "ce" } });
+    fireEvent.change(searchInput, { target: { value: "ceil" } });
+    fireEvent.change(searchInput, { target: { value: "ceiling" } });
+
+    // Immediately after rapid typing, debounced IPC must not have fired 4 times
+    const immediatelyAfter = invokeMock.mock.calls.filter(
+      (c) => c[0] === "cmd_list_sales_register",
+    ).length;
+    expect(immediatelyAfter).toBe(initialCalls);
+
+    await waitFor(
+      () => {
+        const matchingCalls = invokeMock.mock.calls.filter(
+          (c) =>
+            c[0] === "cmd_list_sales_register" &&
+            (c[1] as { filter?: { search?: string } })?.filter?.search === "ceiling",
+        );
+        expect(matchingCalls.length).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 1000 },
+    );
+    const allSearchCalls = invokeMock.mock.calls.filter(
+      (c) =>
+        c[0] === "cmd_list_sales_register" &&
+        Boolean((c[1] as { filter?: { search?: string } })?.filter?.search),
+    );
+    expect(allSearchCalls).toHaveLength(1);
   });
 });

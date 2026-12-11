@@ -140,6 +140,7 @@ export function PaymentTransactionModal({
     mutationFn: (allowDuplicate: boolean) =>
       ipc.updatePayment({
         txId: editingTransaction!.id,
+        expectedRevision: editingTransaction!.revision,
         customerId: draft.customerId,
         paymentType: draft.paymentType,
         paymentMethod: draft.paymentMethod,

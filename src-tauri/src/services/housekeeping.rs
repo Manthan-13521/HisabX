@@ -338,11 +338,22 @@ pub fn clean_unnecessary_files(
     Ok(summary)
 }
 
+fn resolve_existing_dir_ancestor(dir: &Path) -> PathBuf {
+    let mut current = dir.to_path_buf();
+    while !current.exists() {
+        if !current.pop() {
+            return dir.to_path_buf();
+        }
+    }
+    current
+}
+
 #[cfg(windows)]
 pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let wide: Vec<u16> = dir
+    let target = resolve_existing_dir_ancestor(dir);
+    let wide: Vec<u16> = target
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -365,9 +376,10 @@ pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
 
 #[cfg(not(windows))]
 pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    let target = resolve_existing_dir_ancestor(dir);
     let out = std::process::Command::new("df")
         .arg("-k")
-        .arg(dir)
+        .arg(&target)
         .output()
         .ok()?;
     if !out.status.success() {
@@ -378,6 +390,35 @@ pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
     let cols: Vec<&str> = line.split_whitespace().collect();
     let avail_kb: u64 = cols.get(3)?.parse().ok()?;
     Some(avail_kb.saturating_mul(1024))
+}
+
+pub fn check_disk_space_bytes(
+    available_bytes: Option<u64>,
+    required_bytes: u64,
+    operation: &str,
+) -> AppResult<()> {
+    if let Some(avail) = available_bytes {
+        if avail < required_bytes {
+            let need_mb = (required_bytes as f64) / (1024.0 * 1024.0);
+            let avail_mb = (avail as f64) / (1024.0 * 1024.0);
+            return Err(AppError::PreconditionFailed(format!(
+                "Insufficient free disk space for {operation}: need about {need_mb:.1} MB, only {avail_mb:.1} MB available."
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn ensure_disk_space(target_dir: &Path, required_bytes: u64, operation: &str) -> AppResult<()> {
+    check_disk_space_bytes(available_disk_bytes(target_dir), required_bytes, operation)
+}
+
+pub fn estimate_db_with_wal_bytes(db_path: &Path) -> u64 {
+    let db_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+    let wal_bytes = fs::metadata(wal_file_path(db_path))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    db_bytes.saturating_add(wal_bytes)
 }
 
 fn wal_file_path(db_path: &Path) -> PathBuf {

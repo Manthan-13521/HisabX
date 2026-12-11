@@ -208,6 +208,31 @@ describe("AuthProvider session sync & backup restore", () => {
               valid: true,
             },
           ]);
+        case "cmd_get_system_health_summary":
+          return Promise.resolve({
+            dataDir: "C:\\Users\\manth\\AppData\\Local\\com.hisab.business",
+            backupsDir: "C:\\Users\\manth\\AppData\\Local\\com.hisab.business\\backups",
+            dbPath: "C:\\Users\\manth\\AppData\\Local\\com.hisab.business\\data\\hisab.db",
+            dbSizeBytes: 102400,
+            walSizeBytes: 0,
+            attachmentCount: 0,
+            attachmentBytes: 0,
+            quarantinedFiles: 0,
+            localBackupCount: 1,
+            localBackupBytes: 102400,
+            availableDiskBytes: 80 * 1024 * 1024 * 1024,
+            customerCount: 1,
+            transactionCount: 1,
+            invoiceCount: 0,
+            expenseCount: 0,
+            schemaVersion: 15,
+            appVersion: "1.0.0",
+            cloudProviders: [],
+            lastIntegrityCheckAt: null,
+            lastIntegrityOk: null,
+            lastIntegrityMismatches: null,
+            collectedMs: 1,
+          });
         case "cmd_get_diagnostics":
           return Promise.resolve({
             appName: "Hisab",
@@ -308,6 +333,31 @@ describe("AuthProvider session sync & backup restore", () => {
           return Promise.resolve([]);
         case "cmd_list_pre_restores":
           return Promise.resolve([]);
+        case "cmd_get_system_health_summary":
+          return Promise.resolve({
+            dataDir: "/tmp/hisab",
+            backupsDir: "/tmp/hisab/backups",
+            dbPath: "/tmp/hisab/data/hisab.db",
+            dbSizeBytes: 102400,
+            walSizeBytes: 0,
+            attachmentCount: 0,
+            attachmentBytes: 0,
+            quarantinedFiles: 0,
+            localBackupCount: 0,
+            localBackupBytes: 0,
+            availableDiskBytes: 80 * 1024 * 1024 * 1024,
+            customerCount: 0,
+            transactionCount: 0,
+            invoiceCount: 0,
+            expenseCount: 0,
+            schemaVersion: 15,
+            appVersion: "1.0.0",
+            cloudProviders: [],
+            lastIntegrityCheckAt: null,
+            lastIntegrityOk: null,
+            lastIntegrityMismatches: null,
+            collectedMs: 1,
+          });
         case "cmd_get_diagnostics":
           return Promise.resolve({
             appName: "Hisab",

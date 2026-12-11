@@ -427,7 +427,7 @@ fn query_expenses(
         (-1, 0)
     } else {
         let page = filter.page.unwrap_or(1).max(1);
-        let limit = filter.limit.unwrap_or(100).clamp(1, 500);
+        let limit = filter.limit.unwrap_or(50).clamp(1, 200);
         (limit, crate::services::calc_page_offset(page, limit)?)
     };
     let mut page_params = bind_vals;

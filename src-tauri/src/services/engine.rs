@@ -673,18 +673,21 @@ pub fn update_sale_in_tx(tx: &Connection, input: UpdateSaleInput) -> AppResult<E
     if tx_id.is_empty() {
         return Err(AppError::Validation("Transaction ID is required".into()));
     }
+    if input.expected_revision < 1 {
+        return Err(AppError::Validation("Valid transaction revision token is required".into()));
+    }
 
     let old_opt: Option<(
         String, String, i64, String, String, String, Option<String>,
         i64, i64, i64, i64, i64, i64, i64, i64,
-        Option<String>, String, String, Option<String>, i64, i64, i64, String,
+        Option<String>, String, String, Option<String>, i64, i64, i64, String, i64,
     )> = tx
         .query_row(
             "SELECT customer_id, tx_date, tx_date_epoch_ms, category, transaction_type,
                     doc_kind, received_kind, amount_paise, paid_amount_paise,
                     transportation_cost_paise, discount_paise, cgst_paise, sgst_paise, igst_paise,
                     subtotal_paise, payment_method, reference_no, notes, receipt_attachment_id,
-                    is_reversed, total_direct_cost_paise, gross_profit_paise, cost_status
+                    is_reversed, total_direct_cost_paise, gross_profit_paise, cost_status, revision
              FROM transactions WHERE id = ?1",
             [&tx_id],
             |r| {
@@ -693,7 +696,7 @@ pub fn update_sale_in_tx(tx: &Connection, input: UpdateSaleInput) -> AppResult<E
                     r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?,
                     r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?,
                     r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?,
-                    r.get(19)?, r.get(20)?, r.get(21)?, r.get(22)?,
+                    r.get(19)?, r.get(20)?, r.get(21)?, r.get(22)?, r.get(23)?,
                 ))
             },
         )
@@ -704,7 +707,7 @@ pub fn update_sale_in_tx(tx: &Connection, input: UpdateSaleInput) -> AppResult<E
         old_doc_kind, old_received_kind, old_amount, old_paid,
         old_transport, old_discount, old_cgst, old_sgst, old_igst,
         old_subtotal, old_pm, old_ref, old_notes, old_att_id,
-        old_is_rev, old_direct_cost, old_gross_profit, old_cost_status,
+        old_is_rev, old_direct_cost, old_gross_profit, old_cost_status, old_revision,
     )) = old_opt else {
         return Err(AppError::NotFound("Transaction not found".into()));
     };
@@ -715,6 +718,11 @@ pub fn update_sale_in_tx(tx: &Connection, input: UpdateSaleInput) -> AppResult<E
     if old_cat != "SALE" {
         return Err(AppError::Validation(
             "Only Product Sent / Product Received / Sales Return transactions can be edited here.".into(),
+        ));
+    }
+    if old_revision != input.expected_revision {
+        return Err(AppError::Conflict(
+            "This transaction was modified since you opened it. Please refresh and try again.".into(),
         ));
     }
 
@@ -793,7 +801,7 @@ pub fn update_sale_in_tx(tx: &Connection, input: UpdateSaleInput) -> AppResult<E
     let (total_direct_cost, gross_profit, cost_status) =
         insert_sale_items_and_compute_cost_in_tx(tx, &tx_id, &prep)?;
 
-    tx.execute(
+    let updated = tx.execute(
         "UPDATE transactions
          SET customer_id = ?1, tx_date = ?2, tx_date_epoch_ms = ?3,
              transaction_type = ?4, amount_paise = ?5, paid_amount_paise = ?6,
@@ -802,8 +810,8 @@ pub fn update_sale_in_tx(tx: &Connection, input: UpdateSaleInput) -> AppResult<E
              payment_method = ?13, reference_no = ?14, notes = ?15, receipt_attachment_id = ?16,
              doc_kind = ?17, received_kind = ?18,
              total_direct_cost_paise = ?19, gross_profit_paise = ?20, cost_status = ?21,
-             updated_at = ?22
-         WHERE id = ?23",
+             updated_at = ?22, revision = revision + 1
+         WHERE id = ?23 AND revision = ?24",
         params![
             input.customer_id,
             prep.tx_date,
@@ -827,9 +835,15 @@ pub fn update_sale_in_tx(tx: &Connection, input: UpdateSaleInput) -> AppResult<E
             gross_profit,
             cost_status,
             now,
-            tx_id
+            tx_id,
+            input.expected_revision
         ],
     )?;
+    if updated == 0 {
+        return Err(AppError::Conflict(
+            "This transaction was modified concurrently. Please refresh and try again.".into(),
+        ));
+    }
 
     let gl_lines = build_sale_gl_lines(&input.customer_id, &prep);
     let new_gl_input = (gl_lines.len() >= 2).then(|| PostJournalInput {
@@ -1132,7 +1146,7 @@ pub fn reverse_transaction_in_tx(tx: &Connection, input: ReverseTransactionInput
     )?;
 
     tx.execute(
-        "UPDATE transactions SET is_reversed = 1, updated_at = ?1 WHERE id = ?2",
+        "UPDATE transactions SET is_reversed = 1, updated_at = ?1, revision = revision + 1 WHERE id = ?2",
         params![now, input.original_tx_id],
     )?;
 

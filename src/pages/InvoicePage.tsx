@@ -22,6 +22,7 @@ import { useAuth } from "../lib/auth";
 import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { ProductSearchSelect } from "../components/ProductSearchSelect";
 import { DateInput } from "../components/DateInput";
+import { PaginationBar } from "../components/PaginationBar";
 
 interface InvLineDraft {
   key: string;
@@ -73,15 +74,19 @@ export function InvoicePage() {
   const [terms, setTerms] = useState("");
   const [lines, setLines] = useState<InvLineDraft[]>([emptyInvLine()]);
 
+  const [invPage, setInvPage] = useState(1);
+  const [invLimit, setInvLimit] = useState(50);
+
   const { data: nextNum } = useQuery({
     queryKey: ["next-invoice-num"],
     queryFn: () => ipc.getNextInvoiceNumber(),
   });
 
-  const { data: history = [] } = useQuery({
-    queryKey: ["invoices-history"],
-    queryFn: () => ipc.listInvoices(50),
+  const { data: historyPage, isFetching: historyFetching } = useQuery({
+    queryKey: ["invoices-history", invPage, invLimit],
+    queryFn: () => ipc.listInvoicesPaginated(invPage, invLimit),
   });
+  const history = historyPage?.data ?? [];
 
   const { data: salesData } = useQuery({
     queryKey: ["linkable-sales"],
@@ -660,7 +665,7 @@ export function InvoicePage() {
           {/* Saved Invoice History */}
           <div className="p-4 rounded-2xl bg-surface border border-border space-y-2 no-print">
             <div className="text-xs font-semibold uppercase tracking-wider text-muted">
-              Generated Invoices ({history.length})
+              Generated Invoices ({historyPage?.total ?? history.length})
             </div>
             <div className="space-y-1.5 max-h-52 overflow-y-auto custom-scrollbar">
               {history.map((inv) => (
@@ -694,6 +699,21 @@ export function InvoicePage() {
                 </div>
               ))}
             </div>
+            {historyPage && (
+              <PaginationBar
+                page={historyPage.page}
+                limit={invLimit}
+                total={historyPage.total}
+                totalPages={historyPage.totalPages}
+                itemLabel="invoices"
+                isFetching={historyFetching}
+                onPageChange={(nextPage) => setInvPage(nextPage)}
+                onLimitChange={(nextLimit) => {
+                  setInvLimit(nextLimit);
+                  setInvPage(1);
+                }}
+              />
+            )}
           </div>
         </div>
       </div>

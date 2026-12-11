@@ -162,6 +162,7 @@ pub struct CustomerRecord {
     pub current_due_paise: i64,
     pub created_at: String,
     pub updated_at: String,
+    pub revision: i64,
     pub last_sale: Option<CustomerActivitySummary>,
     pub last_payment: Option<CustomerActivitySummary>,
 }
@@ -202,6 +203,7 @@ pub struct CreateCustomerInput {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCustomerInput {
     pub id: String,
+    pub expected_revision: i64,
     pub name: String,
     pub phone: Option<String>,
     pub business_name: Option<String>,
@@ -223,6 +225,14 @@ pub struct CustomerListFilter {
     pub limit: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerPageCursor {
+    pub epoch_ms: i64,
+    pub created_at: String,
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaginatedResponse<T> {
@@ -231,6 +241,10 @@ pub struct PaginatedResponse<T> {
     pub page: i64,
     pub limit: i64,
     pub total_pages: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<LedgerPageCursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev_cursor: Option<LedgerPageCursor>,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -282,6 +296,7 @@ pub struct TransactionRecord {
     pub linked_invoice_number: Option<String>,
     pub items: Vec<TransactionItemDto>,
     pub created_at: String,
+    pub revision: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -376,6 +391,7 @@ pub struct CreatePaymentInput {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSaleInput {
     pub tx_id: String,
+    pub expected_revision: i64,
     pub customer_id: String,
     pub sale_type: String,
     pub items: Vec<SaleItemInput>,
@@ -401,6 +417,7 @@ pub struct UpdateSaleInput {
 #[serde(rename_all = "camelCase")]
 pub struct UpdatePaymentInput {
     pub tx_id: String,
+    pub expected_revision: i64,
     pub customer_id: String,
     pub payment_type: String,
     pub payment_method: String,
@@ -493,6 +510,10 @@ pub struct TransactionFilter {
     pub include_reversed: Option<bool>,
     pub page: Option<i64>,
     pub limit: Option<i64>,
+    pub cursor_epoch_ms: Option<i64>,
+    pub cursor_created_at: Option<String>,
+    pub cursor_id: Option<String>,
+    pub cursor_dir: Option<String>, // "next" | "prev"
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -514,6 +535,10 @@ pub struct PaymentsPageResponse {
     pub page: i64,
     pub limit: i64,
     pub total_pages: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<LedgerPageCursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev_cursor: Option<LedgerPageCursor>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -532,6 +557,10 @@ pub struct SalesRegisterResponse {
     pub page: i64,
     pub limit: i64,
     pub total_pages: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<LedgerPageCursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prev_cursor: Option<LedgerPageCursor>,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1324,4 +1353,54 @@ pub struct DiagnosticsResponse {
     pub schema_version: i64,
     pub app_version: String,
     pub source_baseline: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudProviderCachedStatus {
+    pub provider: String,
+    pub status: String,
+    pub last_backup_at: Option<String>,
+    pub last_error: Option<String>,
+    pub is_cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemHealthSummary {
+    pub data_dir: String,
+    pub backups_dir: String,
+    pub db_path: String,
+    pub db_size_bytes: u64,
+    pub wal_size_bytes: u64,
+    pub attachment_count: i64,
+    pub attachment_bytes: u64,
+    pub quarantined_files: usize,
+    pub local_backup_count: usize,
+    pub local_backup_bytes: u64,
+    pub available_disk_bytes: Option<u64>,
+    pub customer_count: i64,
+    pub transaction_count: i64,
+    pub invoice_count: i64,
+    pub expense_count: i64,
+    pub schema_version: i64,
+    pub app_version: String,
+    pub cloud_providers: Vec<CloudProviderCachedStatus>,
+    pub last_integrity_check_at: Option<String>,
+    pub last_integrity_ok: Option<bool>,
+    pub last_integrity_mismatches: Option<i64>,
+    pub collected_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemIntegrityReport {
+    pub checked_at: String,
+    pub db_integrity_ok: bool,
+    pub foreign_key_ok: bool,
+    pub customer_balance_mismatches: i64,
+    pub missing_attachments: Vec<String>,
+    pub quarantined_files: usize,
+    pub healthy: bool,
+    pub elapsed_ms: i64,
 }

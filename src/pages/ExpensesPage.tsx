@@ -28,6 +28,8 @@ import { Modal } from "../components/Modal";
 import { ExportActionButtons } from "../components/ExportActionButtons";
 import { AttachmentViewer } from "../components/AttachmentViewer";
 import { DateInput } from "../components/DateInput";
+import { PaginationBar } from "../components/PaginationBar";
+import { useDebouncedValue } from "../lib/useDebouncedValue";
 
 export function ExpensesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -42,6 +44,9 @@ export function ExpensesPage() {
   const [methodFilter, setMethodFilter] = useState("");
   const [paidFilter, setPaidFilter] = useState<"" | "paid" | "unpaid">("");
   const [search, setSearch] = useState("");
+  const debouncedSearch = useDebouncedValue(search, 280);
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(50);
 
   const [viewerAttachmentId, setViewerAttachmentId] = useState<string | null>(null);
 
@@ -88,11 +93,11 @@ export function ExpensesPage() {
       category: catFilter || undefined,
       paymentMethod: methodFilter || undefined,
       isPaid: paidFilter === "" ? undefined : paidFilter === "paid",
-      search: search.trim() || undefined,
-      page: 1,
-      limit: 200,
+      search: debouncedSearch.trim() || undefined,
+      page,
+      limit,
     }),
-    [dateRange, catFilter, methodFilter, paidFilter, search]
+    [dateRange, catFilter, methodFilter, paidFilter, debouncedSearch, page, limit]
   );
 
   const { data: categories = [] } = useQuery({
@@ -100,7 +105,7 @@ export function ExpensesPage() {
     queryFn: () => ipc.listExpenseCategories(),
   });
 
-  const { data: resp, isLoading } = useQuery({
+  const { data: resp, isLoading, isFetching } = useQuery({
     queryKey: ["expenses-list", filter],
     queryFn: () => ipc.listExpenses(filter),
   });
@@ -272,7 +277,10 @@ export function ExpensesPage() {
             <input
               type="search"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
               placeholder="Search description, vendor..."
               className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
             />
@@ -441,6 +449,21 @@ export function ExpensesPage() {
             </tbody>
           </table>
         </div>
+        {resp && (
+          <PaginationBar
+            page={page}
+            limit={limit}
+            total={resp.totalCount}
+            totalPages={Math.max(1, Math.ceil((resp.totalCount || 0) / limit))}
+            itemLabel="expenses"
+            isFetching={isFetching}
+            onPageChange={(nextPage) => setPage(nextPage)}
+            onLimitChange={(nextLimit) => {
+              setLimit(nextLimit);
+              setPage(1);
+            }}
+          />
+        )}
       </div>
 
       {/* Add Expense Modal */}

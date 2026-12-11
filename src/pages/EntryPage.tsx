@@ -22,6 +22,7 @@ import { AttachmentViewer } from "../components/AttachmentViewer";
 import { Modal } from "../components/Modal";
 import { SaleTransactionModal } from "../components/SaleTransactionModal";
 import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
+import { PaginationBar } from "../components/PaginationBar";
 import {
   LedgerTransactionTable,
   type EntryRowMeta,
@@ -35,6 +36,7 @@ export function EntryPage() {
   const [selectedDateIst, setSelectedDateIst] = useState<string | undefined>(undefined);
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
   const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(50);
   const [uploadingTxId, setUploadingTxId] = useState<string | null>(null);
   const [viewerAttachmentId, setViewerAttachmentId] = useState<string | null>(null);
   const [editingSaleTx, setEditingSaleTx] = useState<TransactionRecord | null>(null);
@@ -42,15 +44,15 @@ export function EntryPage() {
   const [reverseTxId, setReverseTxId] = useState<string | null>(null);
   const [reverseReason, setReverseReason] = useState("");
 
-  const { data, isLoading } = useQuery({
-    queryKey: ["entry-activity", mode, selectedDateIst ?? "today", sortDir, page],
+  const { data, isLoading, isFetching } = useQuery({
+    queryKey: ["entry-activity", mode, selectedDateIst ?? "today", sortDir, page, limit],
     queryFn: () =>
       ipc.getEntryActivity({
         mode,
         dateIst: mode === "day" ? selectedDateIst : undefined,
         sortDir,
         page,
-        limit: 200,
+        limit,
       }),
   });
 
@@ -342,30 +344,20 @@ export function EntryPage() {
         onReverseTx={(txId) => setReverseTxId(txId)}
       />
 
-      {data && data.totalPages > 1 && (
-        <div className="flex items-center justify-between text-xs text-muted pt-1">
-          <span>
-            Showing page {data.page} of {data.totalPages} ({data.total} total entries)
-          </span>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={page <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-surface hover:bg-surface-hover disabled:opacity-40"
-            >
-              <ChevronLeft className="w-3.5 h-3.5" /> Prev
-            </button>
-            <button
-              type="button"
-              disabled={page >= data.totalPages}
-              onClick={() => setPage((p) => Math.min(data.totalPages, p + 1))}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-surface hover:bg-surface-hover disabled:opacity-40"
-            >
-              Next <ChevronRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
+      {data && (
+        <PaginationBar
+          page={data.page}
+          limit={limit}
+          total={data.total}
+          totalPages={data.totalPages}
+          itemLabel="entries"
+          isFetching={isFetching}
+          onPageChange={(nextPage) => setPage(nextPage)}
+          onLimitChange={(nextLimit) => {
+            setLimit(nextLimit);
+            setPage(1);
+          }}
+        />
       )}
 
       {/* Prefilled Edit Modals */}
