@@ -486,9 +486,17 @@ pub fn export_sales_register_pdf(
     let biz = get_business_profile(conn)?;
     let reg = sales_register_for_export(conn, filter)?;
     let cust_lbl = customer_label_opt(conn, filter.customer_id.as_deref())?;
+    let total_sent_all = reg.sent_total_paise + reg.historical_sent_total_paise;
+    let total_recv_all = reg.received_total_paise + reg.historical_received_total_paise;
+    let reg_total = reg.total;
+    let reg_sent_count = reg.sent_count;
+    let reg_received_count = reg.received_count;
+    let hist_sent_count = reg.historical_sent_count;
+    let hist_received_count = reg.historical_received_count;
+    let active_tx_count = reg.data.len();
 
-    let mut pdf_rows = Vec::new();
-    for tx in &reg.data {
+    let mut pdf_rows = Vec::with_capacity(active_tx_count);
+    for tx in reg.data {
         let type_lbl = if tx.transaction_type == "received" {
             match tx.received_kind.as_deref() {
                 Some("SALES_RETURN") => "Sales Return",
@@ -535,8 +543,6 @@ pub fn export_sales_register_pdf(
         }
     }
 
-    let total_sent_all = reg.sent_total_paise + reg.historical_sent_total_paise;
-    let total_recv_all = reg.received_total_paise + reg.historical_received_total_paise;
     let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     Ok(render_pdf_report(PdfReportSpec {
         filename: format!("hisab_sales_register_{}.pdf", Utc::now().format("%Y%m%d")),
@@ -547,14 +553,14 @@ pub fn export_sales_register_pdf(
         generated_at: Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
         summary_lines: vec![format!(
             "Transactions: {} | Product Sent ({} entries): {} | Product Received ({} entries): {}",
-            reg.total + reg.historical_sent_count + reg.historical_received_count,
-            reg.sent_count + reg.historical_sent_count,
+            reg_total + hist_sent_count + hist_received_count,
+            reg_sent_count + hist_sent_count,
             format_inr_plain(total_sent_all),
-            reg.received_count + reg.historical_received_count,
+            reg_received_count + hist_received_count,
             format_inr_plain(total_recv_all),
         )],
         sections: vec![PdfSection {
-            heading: format!("Sales & Product Entries ({} active transactions)", reg.data.len()),
+            heading: format!("Sales & Product Entries ({} active transactions)", active_tx_count),
             cols: vec![
                 PdfCol { header: "Date", x_mm: 12.0, max_chars: 11, bold: false },
                 PdfCol { header: "Customer", x_mm: 30.0, max_chars: 16, bold: true },
@@ -586,9 +592,11 @@ pub fn export_sales_register_xlsx(
     let biz = get_business_profile(conn)?;
     let reg = sales_register_for_export(conn, filter)?;
     let cust_lbl = customer_label_opt(conn, filter.customer_id.as_deref())?;
+    let total_sent_all = reg.sent_total_paise + reg.historical_sent_total_paise;
+    let total_recv_all = reg.received_total_paise + reg.historical_received_total_paise;
 
-    let mut x_rows = Vec::new();
-    for tx in &reg.data {
+    let mut x_rows = Vec::with_capacity(reg.data.len());
+    for tx in reg.data {
         let type_lbl = if tx.transaction_type == "received" {
             match tx.received_kind.as_deref() {
                 Some("SALES_RETURN") => "Sales Return",
@@ -632,8 +640,6 @@ pub fn export_sales_register_xlsx(
         }
     }
 
-    let total_sent_all = reg.sent_total_paise + reg.historical_sent_total_paise;
-    let total_recv_all = reg.received_total_paise + reg.historical_received_total_paise;
     let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     render_xlsx_report(
         format!("hisab_sales_register_{}.xlsx", Utc::now().format("%Y%m%d")),
@@ -682,9 +688,13 @@ pub fn export_payments_register_pdf(
     let biz = get_business_profile(conn)?;
     let resp = payments_register_for_export(conn, filter)?;
     let cust_lbl = customer_label_opt(conn, filter.customer_id.as_deref())?;
+    let total_rx_all = resp.summary.total_receipts_paise + resp.summary.historical_receipts_paise;
+    let total_tx_all = resp.summary.total_disbursements_paise + resp.summary.historical_disbursements_paise;
+    let net_cashflow = resp.summary.net_cashflow_paise;
+    let active_entries = resp.data.len();
 
-    let mut rows = Vec::with_capacity(resp.data.len());
-    for tx in &resp.data {
+    let mut rows = Vec::with_capacity(active_entries);
+    for tx in resp.data {
         let (ptype, amt) = match (tx.category.as_str(), tx.transaction_type.as_str()) {
             ("PAYMENT", "received") => ("Payment Received", tx.amount_paise),
             ("PAYMENT", "paid") | ("PAYMENT", "sent") => ("Payment Given", tx.amount_paise),
@@ -714,8 +724,6 @@ pub fn export_payments_register_pdf(
         ]);
     }
 
-    let total_rx_all = resp.summary.total_receipts_paise + resp.summary.historical_receipts_paise;
-    let total_tx_all = resp.summary.total_disbursements_paise + resp.summary.historical_disbursements_paise;
     let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     Ok(render_pdf_report(PdfReportSpec {
         filename: format!("hisab_payments_register_{}.pdf", Utc::now().format("%Y%m%d")),
@@ -726,13 +734,13 @@ pub fn export_payments_register_pdf(
         generated_at: Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
         summary_lines: vec![format!(
             "Entries: {} | Payments Received: {} | Payments Given: {} | Net Cashflow: {}",
-            resp.data.len(),
+            active_entries,
             format_inr_plain(total_rx_all),
             format_inr_plain(total_tx_all),
-            format_inr_plain(resp.summary.net_cashflow_paise),
+            format_inr_plain(net_cashflow),
         )],
         sections: vec![PdfSection {
-            heading: format!("Payments & Linked Receipts ({} active entries)", resp.data.len()),
+            heading: format!("Payments & Linked Receipts ({} active entries)", active_entries),
             cols: vec![
                 PdfCol { header: "Date", x_mm: 12.0, max_chars: 11, bold: false },
                 PdfCol { header: "Customer", x_mm: 30.0, max_chars: 20, bold: true },
@@ -744,11 +752,11 @@ pub fn export_payments_register_pdf(
             rows,
             totals: Some(vec![
                 "NET".into(),
-                format!("{} entries", resp.data.len()),
+                format!("{} entries", active_entries),
                 format!("In: {}", format_num_inr(total_rx_all)),
                 "".into(),
                 format!("Out: {}", format_num_inr(total_tx_all)),
-                format_num_inr(resp.summary.net_cashflow_paise),
+                format_num_inr(net_cashflow),
             ]),
             empty_note: "No payment entries matched the selected filters.",
         }],
@@ -762,9 +770,12 @@ pub fn export_payments_register_xlsx(
     let biz = get_business_profile(conn)?;
     let resp = payments_register_for_export(conn, filter)?;
     let cust_lbl = customer_label_opt(conn, filter.customer_id.as_deref())?;
+    let total_rx_all = resp.summary.total_receipts_paise + resp.summary.historical_receipts_paise;
+    let total_tx_all = resp.summary.total_disbursements_paise + resp.summary.historical_disbursements_paise;
+    let net_cashflow = resp.summary.net_cashflow_paise;
 
     let mut rows = Vec::with_capacity(resp.data.len());
-    for tx in &resp.data {
+    for tx in resp.data {
         let (ptype, amt) = match (tx.category.as_str(), tx.transaction_type.as_str()) {
             ("PAYMENT", "received") => ("Payment Received", tx.amount_paise),
             ("PAYMENT", "paid") | ("PAYMENT", "sent") => ("Payment Given", tx.amount_paise),
@@ -790,8 +801,6 @@ pub fn export_payments_register_xlsx(
             XlsxCell::InrPaise(amt),
         ]);
     }
-    let total_rx_all = resp.summary.total_receipts_paise + resp.summary.historical_receipts_paise;
-    let total_tx_all = resp.summary.total_disbursements_paise + resp.summary.historical_disbursements_paise;
     let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     render_xlsx_report(
         format!("hisab_payments_register_{}.xlsx", Utc::now().format("%Y%m%d")),
@@ -803,7 +812,7 @@ pub fn export_payments_register_xlsx(
                 period,
                 format_inr_plain(total_rx_all),
                 format_inr_plain(total_tx_all),
-                format_inr_plain(resp.summary.net_cashflow_paise)
+                format_inr_plain(net_cashflow)
             ),
             widths: vec![13.0, 26.0, 22.0, 12.0, 32.0, 16.0],
             headers: vec![
@@ -827,7 +836,7 @@ pub fn export_payments_register_xlsx(
                 )),
                 XlsxCell::Text("".into()),
                 XlsxCell::Text("Net Cash Movement".into()),
-                XlsxCell::InrPaise(resp.summary.net_cashflow_paise),
+                XlsxCell::InrPaise(net_cashflow),
             ]),
             empty_note: "No payment entries matched.",
         }],

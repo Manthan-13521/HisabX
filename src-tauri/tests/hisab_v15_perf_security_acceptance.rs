@@ -2,7 +2,10 @@
 
 use hisab_desktop_lib::{
     backup,
-    cloud::secrets::{MemorySecretStore, SecretStore},
+    cloud::{
+        crypto::{decrypt_backup_file_to_folder, encrypt_backup_folder_to_file},
+        secrets::{MemorySecretStore, SecretStore},
+    },
     db::{run_migrations, verify_foreign_keys, SCHEMA_VERSION},
     error::AppError,
     models::{
@@ -11,11 +14,12 @@ use hisab_desktop_lib::{
         UpdatePaymentInput, UpdateSaleInput,
     },
     services::{
-        analytics, customer_export, customers, engine, exports, housekeeping, ledger, system_health,
+        analytics, customer_export, customers, engine, exports, housekeeping, ledger,
+        report_exports, system_health,
     },
     state::AppState,
 };
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -583,4 +587,142 @@ fn v15_migration_from_v14_and_backup_restore_parity() {
         assert!(verify_foreign_keys(&conn).unwrap());
     }
     let _ = exports::list_invoices_paginated;
+}
+
+fn read_rss_mb() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+        {
+            let kb = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<f64>()
+                .unwrap_or(0.0);
+            return kb / 1024.0;
+        }
+    }
+    0.0
+}
+
+#[test]
+fn v15_large_export_rss_and_cloud_backup_archive_size() {
+    let (_dir, state) = setup_isolated_state();
+
+    // Check low-disk preflight wording matches disk-full tests ("no space")
+    let low_disk =
+        housekeeping::check_disk_space_bytes(Some(2 * 1024 * 1024), 8 * 1024 * 1024, "exporting report")
+            .unwrap_err();
+    assert!(
+        low_disk.to_string().to_ascii_lowercase().contains("no space"),
+        "Expected 'no space' wording in error: {low_disk}"
+    );
+
+    // Seed 50,000 Schema v15 transactions directly for realistic large-export + encrypted backup sizing
+    state
+        .with_conn(|conn| {
+            let cid = "cust-exp-50k";
+            conn.execute(
+                "INSERT INTO customers (
+                    id, name, name_lower, phone, business_name, business_name_lower,
+                    gst_number, address, notes, opening_balance_paise,
+                    total_purchase_paise, total_paid_paise, current_due_paise,
+                    created_at, created_at_epoch_ms, updated_at, revision
+                 ) VALUES (?1, 'Bulk Export Party', 'bulk export party', '9988776655', 'Bulk Ltd', 'bulk ltd', '', 'IN', '', 0, 2500000000, 0, 2500000000, '2026-01-01T00:00:00Z', 1767225600000, '2026-01-01T00:00:00Z', 1)",
+                [cid],
+            )?;
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut st_tx = tx.prepare_cached(
+                    "INSERT INTO transactions (
+                        id, customer_id, tx_date, tx_date_epoch_ms,
+                        category, transaction_type, amount_paise, paid_amount_paise,
+                        transportation_cost_paise, outward_freight_paise, discount_paise,
+                        cgst_paise, sgst_paise, igst_paise, subtotal_paise,
+                        payment_method, reference_no, notes, receipt_attachment_id,
+                        idempotency_key, doc_kind, received_kind, is_reversed, reversal_of_tx_id,
+                        total_direct_cost_paise, gross_profit_paise, cost_status,
+                        created_at, updated_at, revision
+                    ) VALUES (
+                        ?1, ?2, '2026-12-05', ?3,
+                        'SALE', 'sent', 50000, 0,
+                        0, 0, 0,
+                        0, 0, 0, 50000,
+                        NULL, '', 'Large export line', NULL,
+                        ?4, 'SALE', NULL, 0, NULL,
+                        30000, 20000, 'COSTED',
+                        '2026-12-05T10:00:00+05:30', '2026-12-05T10:00:00+05:30', 1
+                    )",
+                )?;
+                let mut st_item = tx.prepare_cached(
+                    "INSERT INTO transaction_items (
+                        transaction_id, line_order, product_id, name, unit,
+                        qty_milli, price_paise, discount_paise, tax_bps, hsn_code, direct_cost_paise
+                    ) VALUES (?1, 0, NULL, 'Heavy Ceiling Fan', 'Pcs', 2000, 25000, 0, 0, '8414', 15000)",
+                )?;
+                for i in 0..50_000i64 {
+                    let tid = format!("exp50k-{i:06}");
+                    st_tx.execute(params![tid, cid, 1764912600000i64 + i, format!("ik-e50k-{i}")])?;
+                    st_item.execute(params![tid])?;
+                }
+            }
+            tx.commit()?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            Ok(())
+        })
+        .unwrap();
+
+    let rss_before = read_rss_mb();
+    let (xlsx_size, pdf_size, sreg_xlsx_size, sreg_pdf_size, bkp_dir, enc_bytes) = state
+        .with_conn(|conn| {
+            let filter = TransactionFilter {
+                include_reversed: Some(false),
+                ..Default::default()
+            };
+            let tx_xlsx = exports::export_transactions_xlsx(conn, &filter)?;
+            let tx_pdf = exports::export_transactions_pdf(conn, &filter)?;
+            let sr_xlsx = report_exports::export_sales_register_xlsx(conn, &filter)?;
+            let sr_pdf = report_exports::export_sales_register_pdf(conn, &filter)?;
+
+            let bkp = backup::create_backup(conn, &state.paths, None, "v15_50k_cloud_test")?;
+            let enc_out = tempfile::tempdir()?;
+            let enc_file = enc_out.path().join("backup_50k.hisab.enc");
+            let archive_meta = encrypt_backup_folder_to_file(
+                std::path::Path::new(&bkp.path),
+                &enc_file,
+                "CloudPass#2026!",
+                "biz_test",
+                "Test Biz",
+                &bkp.backup_id,
+                &bkp.created_at,
+                "fp-50k",
+            )?;
+            let restored_dir = enc_out.path().join("decrypted");
+            std::fs::create_dir(&restored_dir)?;
+            decrypt_backup_file_to_folder(&enc_file, "CloudPass#2026!", &restored_dir)?;
+            assert!(restored_dir.join("hisab.db").exists());
+            Ok((
+                tx_xlsx.size_bytes,
+                tx_pdf.size_bytes,
+                sr_xlsx.size_bytes,
+                sr_pdf.size_bytes,
+                bkp.db_size_bytes,
+                archive_meta.ciphertext_size_bytes,
+            ))
+        })
+        .unwrap();
+    let rss_after = read_rss_mb();
+    let ratio = bkp_dir as f64 / enc_bytes.max(1) as f64;
+    eprintln!(
+        "LARGE_EXPORT_50K: rss_before_mb={rss_before:.1}, rss_after_mb={rss_after:.1}, \
+         tx_xlsx_bytes={xlsx_size}, tx_pdf_bytes={pdf_size}, sreg_xlsx_bytes={sreg_xlsx_size}, sreg_pdf_bytes={sreg_pdf_size}, \
+         raw_db_bytes={bkp_dir}, enc_cloud_bytes={enc_bytes}, ratio={ratio:.2}x"
+    );
+    assert!(xlsx_size > 100_000 && pdf_size > 100_000);
+    assert!(sreg_xlsx_size > 100_000 && sreg_pdf_size > 100_000);
+    // Schema v15 indexed SQLite compresses dramatically under tar.gz (expect > 2.5x compression)
+    assert!(ratio > 2.5, "Expected > 2.5x tar.gz compression ratio, got {ratio:.2}x");
+    // Compressed encrypted archive stays well below the 1 GiB cloud ceiling
+    assert!(enc_bytes < 1024 * 1024 * 1024);
 }

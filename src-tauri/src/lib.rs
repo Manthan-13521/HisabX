@@ -22,7 +22,7 @@ use crate::models::*;
 use crate::services::engine::EngineResult;
 use crate::services::{
     accounting, analytics, business, customer_export, customers, engine, expenses, exports,
-    health, labour, ledger, product_catalog, report_exports, system_health,
+    health, housekeeping, labour, ledger, product_catalog, report_exports, system_health,
 };
 use crate::state::AppState;
 use std::path::PathBuf;
@@ -1212,6 +1212,11 @@ fn cmd_export_full_json(
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
+            housekeeping::ensure_disk_space(
+                &state.paths.data_dir,
+                8 * 1024 * 1024,
+                "generating full JSON export",
+            )?;
             exports::export_full_json(conn)
         })
         .map_err(|e| e.to_ipc_string())
@@ -1232,6 +1237,11 @@ macro_rules! report_export_cmd {
             state
                 .with_conn(|conn| {
                     auth::require_session(conn, &token)?;
+                    housekeeping::ensure_disk_space(
+                        &state.paths.data_dir,
+                        8 * 1024 * 1024,
+                        "generating report export",
+                    )?;
                     $handler(conn, &$arg)
                 })
                 .map_err(|e| e.to_ipc_string())
@@ -1267,6 +1277,11 @@ fn cmd_export_payroll_register_pdf(
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
+            housekeeping::ensure_disk_space(
+                &state.paths.data_dir,
+                8 * 1024 * 1024,
+                "generating payroll PDF export",
+            )?;
             report_exports::export_payroll_register_pdf(conn, month.as_deref())
         })
         .map_err(|e| e.to_ipc_string())
@@ -1285,6 +1300,11 @@ fn cmd_export_payroll_register_xlsx(
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
+            housekeeping::ensure_disk_space(
+                &state.paths.data_dir,
+                8 * 1024 * 1024,
+                "generating payroll Excel export",
+            )?;
             report_exports::export_payroll_register_xlsx(conn, month.as_deref())
         })
         .map_err(|e| e.to_ipc_string())
@@ -1303,6 +1323,11 @@ fn cmd_export_worker_statement_pdf(
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
+            housekeeping::ensure_disk_space(
+                &state.paths.data_dir,
+                8 * 1024 * 1024,
+                "generating worker PDF export",
+            )?;
             report_exports::export_worker_statement_pdf(conn, &labour_id)
         })
         .map_err(|e| e.to_ipc_string())
@@ -1321,6 +1346,11 @@ fn cmd_export_worker_statement_xlsx(
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
+            housekeeping::ensure_disk_space(
+                &state.paths.data_dir,
+                8 * 1024 * 1024,
+                "generating worker Excel export",
+            )?;
             report_exports::export_worker_statement_xlsx(conn, &labour_id)
         })
         .map_err(|e| e.to_ipc_string())

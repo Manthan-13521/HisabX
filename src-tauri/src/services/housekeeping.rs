@@ -402,7 +402,7 @@ pub fn check_disk_space_bytes(
             let need_mb = (required_bytes as f64) / (1024.0 * 1024.0);
             let avail_mb = (avail as f64) / (1024.0 * 1024.0);
             return Err(AppError::PreconditionFailed(format!(
-                "Insufficient free disk space for {operation}: need about {need_mb:.1} MB, only {avail_mb:.1} MB available."
+                "Insufficient free disk space (no space left on disk) for {operation}: need about {need_mb:.1} MB, only {avail_mb:.1} MB available."
             )));
         }
     }
