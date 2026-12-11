@@ -311,7 +311,7 @@ pub fn consolidate_orphaned_v5_journals_in_tx(
              WHERE je.consolidation_key IS NULL
                AND je.source_id IS NOT NULL
                AND (
-                 (je.source_type IN ('SALE','PRODUCT_RECEIVED','PAYMENT','ADJ_RECEIVABLE','ADJ_PAYABLE')
+                 (je.source_type IN ('OPENING','SALE','PRODUCT_RECEIVED','PAYMENT','ADJ_RECEIVABLE','ADJ_PAYABLE')
                    AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.id = je.source_id))
                  OR (je.source_type IN ('EXPENSE','EXPENSE_SETTLE')
                    AND NOT EXISTS (SELECT 1 FROM expenses e WHERE e.id = je.source_id))
@@ -1104,11 +1104,11 @@ pub(super) fn get_cash_disbursements(
     };
     if let Some(s) = start_ms {
         exp_binds.push(ist_day(s)?);
-        exp_clauses.push("COALESCE(paid_date, expense_date) >= ?");
+        exp_clauses.push("COALESCE(NULLIF(TRIM(paid_date), ''), expense_date) >= ?");
     }
     if let Some(e) = end_exclusive_ms {
         exp_binds.push(ist_day(e)?);
-        exp_clauses.push("COALESCE(paid_date, expense_date) < ?");
+        exp_clauses.push("COALESCE(NULLIF(TRIM(paid_date), ''), expense_date) < ?");
     }
     let active_expense_payments_paise: i64 = conn.query_row(
         &format!(

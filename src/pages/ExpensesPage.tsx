@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -49,6 +49,9 @@ export function ExpensesPage() {
   const [limit, setLimit] = useState(50);
 
   const [viewerAttachmentId, setViewerAttachmentId] = useState<string | null>(null);
+  const [confirmReverseId, setConfirmReverseId] = useState<string | null>(null);
+  const submitLockRef = useRef(false);
+  const [draftIdempotencyKey, setDraftIdempotencyKey] = useState(() => generateIdempotencyKey());
 
   // Add Expense Modal
   const [open, setOpen] = useState(false);
@@ -133,7 +136,7 @@ export function ExpensesPage() {
         vendorName: vendorName.trim() || undefined,
         receiptAttachmentId: receiptId,
         notes: notes.trim() || undefined,
-        idempotencyKey: generateIdempotencyKey(),
+        idempotencyKey: draftIdempotencyKey,
       }),
     onSuccess: () => {
       toast.success("Expense recorded");
@@ -145,7 +148,8 @@ export function ExpensesPage() {
       setIsPaid(true);
       setReceiptId(undefined);
       setReceiptName("");
-    setKeepOriginalReceipt(false);
+      setKeepOriginalReceipt(false);
+      setDraftIdempotencyKey(generateIdempotencyKey());
       void qc.invalidateQueries({ queryKey: ["expenses-list"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
       void qc.invalidateQueries({ queryKey: ["hisab-analysis"] });
@@ -153,6 +157,9 @@ export function ExpensesPage() {
       void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
     },
     onError: (err) => toast.error(parseIpcError(err)),
+    onSettled: () => {
+      submitLockRef.current = false;
+    },
   });
 
   const markPaidMutation = useMutation({
@@ -195,10 +202,12 @@ export function ExpensesPage() {
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current || createMutation.isPending) return;
     if (!description.trim() || rupeesToPaise(amount) <= 0) {
       toast.error("Description and positive amount are required");
       return;
     }
+    submitLockRef.current = true;
     createMutation.mutate();
   };
 
@@ -228,7 +237,10 @@ export function ExpensesPage() {
           />
           <button
             type="button"
-            onClick={() => setOpen(true)}
+            onClick={() => {
+              setDraftIdempotencyKey(generateIdempotencyKey());
+              setOpen(true);
+            }}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold hover:opacity-90"
           >
             <Plus className="w-4 h-4" />
@@ -259,6 +271,14 @@ export function ExpensesPage() {
             <div className="text-xl font-bold tabular-nums text-emerald-500 mt-0.5">
               {formatRupees(resp.paidAmountPaise)}
             </div>
+            {(resp.historicalPaidAmountPaise ?? 0) > 0 && (
+              <div className="text-[11px] text-muted mt-0.5">
+                + {formatRupees(resp.historicalPaidAmountPaise ?? 0)} summarized ={" "}
+                <span className="font-semibold text-foreground">
+                  {formatRupees(resp.paidAmountPaise + (resp.historicalPaidAmountPaise ?? 0))}
+                </span>
+              </div>
+            )}
           </div>
           <div className="p-4 rounded-2xl bg-surface border border-border">
             <div className="text-xs text-muted">Unpaid / Pending</div>
@@ -289,7 +309,10 @@ export function ExpensesPage() {
           <select
             aria-label="Filter by category"
             value={catFilter}
-            onChange={(e) => setCatFilter(e.target.value)}
+            onChange={(e) => {
+              setCatFilter(e.target.value);
+              setPage(1);
+            }}
             className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
           >
             <option value="">All Categories</option>
@@ -303,7 +326,10 @@ export function ExpensesPage() {
           <select
             aria-label="Filter by payment method"
             value={methodFilter}
-            onChange={(e) => setMethodFilter(e.target.value)}
+            onChange={(e) => {
+              setMethodFilter(e.target.value);
+              setPage(1);
+            }}
             className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
           >
             <option value="">All Methods</option>
@@ -317,7 +343,10 @@ export function ExpensesPage() {
           <select
             aria-label="Filter by paid status"
             value={paidFilter}
-            onChange={(e) => setPaidFilter(e.target.value as "" | "paid" | "unpaid")}
+            onChange={(e) => {
+              setPaidFilter(e.target.value as "" | "paid" | "unpaid");
+              setPage(1);
+            }}
             className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
           >
             <option value="">Paid & Unpaid</option>
@@ -328,7 +357,10 @@ export function ExpensesPage() {
           <select
             aria-label="Filter by date range"
             value={datePreset}
-            onChange={(e) => setDatePreset(e.target.value as DatePresetKey)}
+            onChange={(e) => {
+              setDatePreset(e.target.value as DatePresetKey);
+              setPage(1);
+            }}
             className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
           >
             <option value="all">All Time</option>
@@ -344,13 +376,19 @@ export function ExpensesPage() {
           <div className="flex flex-wrap gap-3 pt-1">
             <DateInput
               value={customStart}
-              onChange={setCustomStart}
+              onChange={(v) => {
+                setCustomStart(v);
+                setPage(1);
+              }}
               ariaLabel="From date"
               className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-xs"
             />
             <DateInput
               value={customEnd}
-              onChange={setCustomEnd}
+              onChange={(v) => {
+                setCustomEnd(v);
+                setPage(1);
+              }}
               ariaLabel="To date"
               className="px-2.5 py-1 rounded-lg bg-input border border-input-border text-xs"
             />
@@ -435,7 +473,7 @@ export function ExpensesPage() {
                         )}
                         <button
                           type="button"
-                          onClick={() => reverseMutation.mutate(e.id)}
+                          onClick={() => setConfirmReverseId(e.id)}
                           title="Reverse expense"
                           className="p-1.5 rounded-lg text-muted hover:text-rose-500 hover:bg-rose-500/10"
                         >
@@ -638,6 +676,42 @@ export function ExpensesPage() {
             </button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={!!confirmReverseId}
+        onClose={() => setConfirmReverseId(null)}
+        title="Confirm Reverse Expense"
+        maxWidthClass="max-w-sm"
+        skipDirtyCheck
+      >
+        <div className="space-y-4 text-sm">
+          <p className="text-muted">
+            Reverse this expense entry? A balancing reversal will be posted to the ledger and cannot be undone.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmReverseId(null)}
+              className="px-3.5 py-1.5 rounded-xl border border-border text-xs"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={reverseMutation.isPending}
+              onClick={() => {
+                if (!confirmReverseId) return;
+                const targetId = confirmReverseId;
+                setConfirmReverseId(null);
+                reverseMutation.mutate(targetId);
+              }}
+              className="px-3.5 py-1.5 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700 disabled:opacity-50"
+            >
+              Confirm Reverse
+            </button>
+          </div>
+        </div>
       </Modal>
 
       {viewerAttachmentId && (

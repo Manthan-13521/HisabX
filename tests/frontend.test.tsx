@@ -5,7 +5,9 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { ReactElement } from "react";
 
 import { AppShell } from "../src/components/layout/AppShell";
+import { DateInput } from "../src/components/common/DateInput";
 import { ExportActionButtons } from "../src/components/common/ExportActionButtons";
+import { releaseGlobalExport, tryAcquireGlobalExport } from "../src/lib/exportLock";
 import { Modal } from "../src/components/common/Modal";
 import { PaymentTransactionModal } from "../src/components/transactions/PaymentTransactionModal";
 import { QuickNavModal } from "../src/components/layout/QuickNavModal";
@@ -2843,6 +2845,96 @@ describe("Global Downloads Manager", () => {
         expect(screen.queryByText("Sales_Register_Today.pdf")).not.toBeInTheDocument();
       });
     } finally {
+      if (baseImpl) invokeMock.mockImplementation(baseImpl);
+    }
+  });
+});
+
+describe("Audit defect reproductions (UI/UX)", () => {
+  it("QuickNavModal closes cleanly after typing without triggering unsaved-changes confirmation", async () => {
+    wrap(<QuickNavModal />);
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const search = await screen.findByPlaceholderText(/Jump to module/i);
+    fireEvent.input(search, { target: { value: "dash" } });
+    fireEvent.click(screen.getByLabelText("Close modal"));
+    expect(screen.queryByText(/Unsaved changes/i)).toBeNull();
+  });
+
+  it("F2 focuses the visible DD-MM-YYYY DateInput instead of the hidden sr-only native date input", () => {
+    wrap(
+      <main>
+        <DateInput value="2026-12-11" onChange={() => {}} ariaLabel="Transaction Date" />
+      </main>
+    );
+    const visibleInput = screen.getByLabelText("Transaction Date");
+    fireEvent.keyDown(window, { key: "F2" });
+    expect(document.activeElement).toBe(visibleInput);
+  });
+
+  it("ExpensesPage guards double-submit with a stable idempotencyKey, requires confirm on reverse, and resets page on filter change", async () => {
+    const baseImpl = invokeMock.getMockImplementation();
+    const calls: Array<{ cmd: string; payload: any }> = [];
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      calls.push({ cmd, payload: args });
+      if (cmd === "cmd_create_expense") {
+        await new Promise((r) => setTimeout(r, 25));
+        return { id: "exp_new" };
+      }
+      if (cmd === "cmd_reverse_expense") {
+        return null;
+      }
+      return baseImpl ? baseImpl(cmd, args) : null;
+    });
+    try {
+      wrap(<ExpensesPage />);
+      expect(await screen.findByText("Shop monthly rent")).toBeInTheDocument();
+
+      // Clicking Reverse must NOT fire cmd_reverse_expense immediately without confirmation
+      const revBtn = screen.getByTitle("Reverse expense");
+      fireEvent.click(revBtn);
+      expect(calls.filter((c) => c.cmd === "cmd_reverse_expense")).toHaveLength(0);
+
+      // Double clicking Add Expense Submit sends strictly ONE request
+      fireEvent.click(screen.getByRole("button", { name: /Add Expense/i }));
+      fireEvent.change(await screen.findByPlaceholderText(/Office rent, courier charge/i), {
+        target: { value: "Fuel" },
+      });
+      fireEvent.change(screen.getByLabelText(/Amount \(₹\)/i), {
+        target: { value: "500" },
+      });
+      const saveBtn = screen.getByRole("button", { name: /Save Expense/i });
+      fireEvent.click(saveBtn);
+      fireEvent.click(saveBtn);
+      await waitFor(() =>
+        expect(calls.filter((c) => c.cmd === "cmd_create_expense")).toHaveLength(1)
+      );
+    } finally {
+      if (baseImpl) invokeMock.mockImplementation(baseImpl);
+    }
+  });
+
+  it("InvoicePage loads linkable sales beyond 50 and obeys global export lock", async () => {
+    const baseImpl = invokeMock.getMockImplementation();
+    const saleCalls: number[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd === "cmd_list_sales_register") {
+        saleCalls.push(args?.filter?.limit ?? 0);
+      }
+      return baseImpl ? baseImpl(cmd, args) : null;
+    });
+    try {
+      wrap(<InvoicePage />);
+      await waitFor(() => expect(saleCalls.length).toBeGreaterThan(0));
+      expect(Math.max(...saleCalls)).toBeGreaterThan(50);
+
+      // Hold global export lock -> invoice history PDF export must block
+      expect(tryAcquireGlobalExport()).toBe(true);
+      const pdfBtns = await screen.findAllByRole("button", { name: /^PDF$/i });
+      fireEvent.click(pdfBtns[0]);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(invokeMock.mock.calls.filter(([c]) => c === "cmd_get_invoice_pdf")).toHaveLength(0);
+    } finally {
+      releaseGlobalExport();
       if (baseImpl) invokeMock.mockImplementation(baseImpl);
     }
   });

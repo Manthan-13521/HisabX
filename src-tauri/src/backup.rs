@@ -323,7 +323,11 @@ fn parse_pre_restore_order_key(
     let parsed_ts = name
         .strip_prefix("pre_restore_")
         .and_then(|rest| rest.split('_').next())
-        .and_then(|ts_part| NaiveDateTime::parse_from_str(ts_part, "%Y%m%dT%H%M%SZ").ok())
+        .and_then(|ts_part| {
+            NaiveDateTime::parse_from_str(ts_part, "%Y%m%dT%H%M%S%.fZ")
+                .or_else(|_| NaiveDateTime::parse_from_str(ts_part, "%Y%m%dT%H%M%SZ"))
+                .ok()
+        })
         .map(|ndt| ndt.and_utc())
         .or_else(|| meta.modified().ok().map(DateTime::<Utc>::from))
         .unwrap_or_else(|| DateTime::<Utc>::UNIX_EPOCH);
@@ -1025,7 +1029,11 @@ fn preserve_original(paths: &DbPaths) -> AppResult<PathBuf> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
         Err(err) => return Err(err.into()),
     }
-    let pre = paths.backups_dir.join(format!("pre_restore_{}_{}", Utc::now().format("%Y%m%dT%H%M%SZ"), uuid::Uuid::new_v4()));
+    let pre = paths.backups_dir.join(format!(
+        "pre_restore_{}_{}",
+        Utc::now().format("%Y%m%dT%H%M%S%.fZ"),
+        uuid::Uuid::new_v4(),
+    ));
     fs::create_dir(&pre)?;
     for name in ["hisab.db", "hisab.db-wal", "hisab.db-shm", "hisab.db-journal"] {
         let file = paths.db_dir.join(name);

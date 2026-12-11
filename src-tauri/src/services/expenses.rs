@@ -315,6 +315,9 @@ pub fn reverse_expense(conn: &mut Connection, expense_id: &str, reason: &str) ->
     let (rev_date, rev_epoch) = parse_tx_date(None)?;
     crate::services::ensure_date_not_in_closed_period(&tx, &rev_date)?;
     crate::services::ensure_date_not_in_closed_period(&tx, &rec.expense_date)?;
+    if let Some(pd) = rec.paid_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        crate::services::ensure_date_not_in_closed_period(&tx, pd)?;
+    }
     let now = Utc::now().to_rfc3339();
     tx.execute(
         "UPDATE expenses SET is_reversed = 1, updated_at = ?1 WHERE id = ?2",
@@ -411,17 +414,68 @@ fn query_expenses(
     }
 
     let where_sql = format!("WHERE {}", clauses.join(" AND "));
-    let (total_count, total_amount_paise, paid_amount_paise, unpaid_amount_paise): (i64, i64, i64, i64) =
+    let (total_count, total_amount_paise, unpaid_amount_paise): (i64, i64, i64) =
         conn.query_row(
             &format!(
                 "SELECT COUNT(*), COALESCE(SUM(amount_paise), 0),
-                        COALESCE(SUM(CASE WHEN is_paid = 1 THEN amount_paise ELSE 0 END), 0),
                         COALESCE(SUM(CASE WHEN is_paid = 0 THEN amount_paise ELSE 0 END), 0)
                  FROM expenses {where_sql}"
             ),
             rusqlite::params_from_iter(bind_vals.iter()),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+
+    // Paid Out uses the settlement date (`COALESCE(NULLIF(TRIM(paid_date), ''), expense_date)`)
+    // so active expenses and `historical_expense_daily_summaries` remain consistent with Cash Flow.
+    let paid_amount_paise: i64 = if filter.is_paid == Some(false) {
+        0
+    } else {
+        let mut paid_clauses = vec!["is_reversed = 0".to_string(), "is_paid = 1".to_string()];
+        let mut paid_binds: Vec<SqlValue> = Vec::new();
+        if let Some(ref s) = filter.start_date.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            let _ = ist_start_of_day_epoch_ms(s)?;
+            paid_clauses.push(format!(
+                "COALESCE(NULLIF(TRIM(paid_date), ''), expense_date) >= ?{}",
+                paid_binds.len() + 1
+            ));
+            paid_binds.push(SqlValue::Text(s.to_string()));
+        }
+        if let Some(ref e) = filter.end_date.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            let _ = ist_end_exclusive_epoch_ms(e)?;
+            paid_clauses.push(format!(
+                "COALESCE(NULLIF(TRIM(paid_date), ''), expense_date) <= ?{}",
+                paid_binds.len() + 1
+            ));
+            paid_binds.push(SqlValue::Text(e.to_string()));
+        }
+        if let Some(ref cat) = filter.category.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            if !cat.eq_ignore_ascii_case("ALL") {
+                paid_clauses.push(format!("LOWER(category) = LOWER(?{})", paid_binds.len() + 1));
+                paid_binds.push(SqlValue::Text(cat.to_string()));
+            }
+        }
+        if let Some(ref pm) = filter.payment_method.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            if !pm.eq_ignore_ascii_case("ALL") {
+                paid_clauses.push(format!("LOWER(payment_method) = LOWER(?{})", paid_binds.len() + 1));
+                paid_binds.push(SqlValue::Text(pm.to_string()));
+            }
+        }
+        if let Some(ref q) = filter.search.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            let idx = paid_binds.len() + 1;
+            paid_clauses.push(format!(
+                "(LOWER(description) LIKE ?{idx} OR LOWER(vendor_name) LIKE ?{idx} OR LOWER(category) LIKE ?{idx} OR LOWER(notes) LIKE ?{idx})"
+            ));
+            paid_binds.push(SqlValue::Text(format!("%{}%", q.to_lowercase())));
+        }
+        conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(amount_paise), 0) FROM expenses WHERE {}",
+                paid_clauses.join(" AND ")
+            ),
+            rusqlite::params_from_iter(paid_binds.iter()),
+            |r| r.get(0),
+        )?
+    };
 
     let (limit, offset) = if all_matches {
         (-1, 0)

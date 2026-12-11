@@ -181,9 +181,11 @@ export function ShortcutsProvider({
           break;
         case "focus_date": {
           const dialogDate = document.querySelector<HTMLInputElement>(
-            "dialog[open] input[type='date'], [role='dialog'] input[type='date']"
+            "dialog[open] input[data-hisab-date-input='true'], [role='dialog'] input[data-hisab-date-input='true'], dialog[open] input[type='date']:not([aria-hidden='true']), [role='dialog'] input[type='date']:not([aria-hidden='true'])"
           );
-          const pageDate = document.querySelector<HTMLInputElement>("main input[type='date']");
+          const pageDate = document.querySelector<HTMLInputElement>(
+            "main input[data-hisab-date-input='true'], main input[type='date']:not([aria-hidden='true'])"
+          );
           (dialogDate || pageDate)?.focus();
           dispatchPageEvent("focus_date");
           break;

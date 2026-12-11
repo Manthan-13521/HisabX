@@ -284,7 +284,8 @@ fn map_r2_error(status: StatusCode, body: &str) -> AppError {
     AppError::Storage(format!("Cloudflare R2 API error {status}: {body}"))
 }
 
-/// Tests Cloudflare R2 connectivity & bucket permissions safely via a zero-object `ListObjectsV2`.
+/// Tests Cloudflare R2 connectivity & read/write/delete bucket permissions safely
+/// via a zero-object `ListObjectsV2` followed by a temporary healthcheck probe object.
 pub fn test_connection(cfg: &R2Config) -> AppResult<()> {
     let client = http_client()?;
     let path = format!("/{}", cfg.bucket_name.trim());
@@ -298,6 +299,44 @@ pub fn test_connection(cfg: &R2Config) -> AppResult<()> {
     if !resp.status().is_success() {
         let s = resp.status();
         let b = resp.text().unwrap_or_default();
+        return Err(map_r2_error(s, &b));
+    }
+
+    let probe_key = format!("hisab/.hisab-write-probe-{}", uuid::Uuid::new_v4());
+    let probe_path = format!("/{}/{}", cfg.bucket_name.trim(), probe_key);
+    let mut put_headers = BTreeMap::new();
+    put_headers.insert("content-type".into(), "application/octet-stream".into());
+    let put_resp = signed_r2_request(
+        &client,
+        cfg,
+        "PUT",
+        &probe_path,
+        &BTreeMap::new(),
+        &put_headers,
+        b"hisab-probe",
+    )?
+    .send()
+    .map_err(|e| AppError::Storage(format!("Could not verify Cloudflare R2 write access: {e}")))?;
+    if !put_resp.status().is_success() {
+        let s = put_resp.status();
+        let b = put_resp.text().unwrap_or_default();
+        return Err(map_r2_error(s, &b));
+    }
+
+    let del_resp = signed_r2_request(
+        &client,
+        cfg,
+        "DELETE",
+        &probe_path,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[],
+    )?
+    .send()
+    .map_err(|e| AppError::Storage(format!("Could not verify Cloudflare R2 delete access: {e}")))?;
+    if !del_resp.status().is_success() && del_resp.status() != StatusCode::NOT_FOUND {
+        let s = del_resp.status();
+        let b = del_resp.text().unwrap_or_default();
         return Err(map_r2_error(s, &b));
     }
     Ok(())

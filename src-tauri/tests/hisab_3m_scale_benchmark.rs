@@ -1,17 +1,22 @@
-//! Multi-scale benchmark harness (10K -> 100K -> 1M -> 3M transactions)
+//! Multi-scale benchmark harness (10K -> 50K -> 100K -> 1M -> 3M transactions)
 //! Measures startup, page loading, deep pagination, search, diagnostics, exports, query plans,
 //! storage size, CPU/wall time, and RSS cleanly against an isolated synthetic DB.
 
-use chrono::{Duration, NaiveDate};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chrono::{Duration, NaiveDate, Utc};
+use chrono_tz::Asia::Kolkata;
 use hisab_desktop_lib::{
     cloud::secrets::{MemorySecretStore, SecretStore},
-    models::{CustomerHistoryExportFilter, CustomerListFilter, DateRangeFilter, TransactionFilter},
-    services::{analytics, customer_export, customers, ledger, system_health},
+    models::{
+        CustomerHistoryExportFilter, CustomerListFilter, DateRangeFilter, EntryActivityFilter,
+        TransactionFilter,
+    },
+    services::{analytics, customer_export, customers, ledger, report_exports, system_health},
     state::AppState,
 };
 use rusqlite::params;
-use std::sync::Arc;
 use std::time::Instant;
+use std::{fs, path::Path, sync::Arc};
 use tempfile::TempDir;
 
 fn read_process_rss_kb() -> u64 {
@@ -35,6 +40,8 @@ fn seed_up_to(
     cust_ids: &[String],
     from_idx: i64,
     to_idx: i64,
+    sales_only: bool,
+    entry_day: NaiveDate,
 ) {
     let base_date = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
     conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0;")
@@ -73,14 +80,32 @@ fn seed_up_to(
             )
             .unwrap();
 
+        let mut journal = tx.prepare_cached(
+            "INSERT INTO journal_entries
+             (id, entry_no, entry_date, entry_date_epoch_ms, source_type, source_id, narration, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?1, 'Synthetic scale entry', ?6)"
+        ).unwrap();
+        let mut lines = tx.prepare_cached(
+            "INSERT INTO journal_lines (id, entry_id, account_id, party_id, debit_paise, credit_paise)
+             VALUES (?1 || '-d', ?1, ?2, ?4, ?5, 0), (?1 || '-c', ?1, ?3, ?4, 0, ?5)"
+        ).unwrap();
+        let mut entry = tx.prepare_cached(
+            "INSERT INTO entry_activity_log (tx_id, entry_date_ist, entered_at) VALUES (?1, ?2, ?3)"
+        ).unwrap();
         let num_cust = cust_ids.len() as i64;
         for idx in from_idx..to_idx {
             let cid = &cust_ids[(idx % num_cust) as usize];
             let day_off = idx % 3650; // spread across 10 years
             let d = base_date - Duration::days(day_off);
             let date_str = d.format("%Y-%m-%d").to_string();
-            let epoch_ms = 1765305000000i64 - day_off * 86_400_000i64 + (idx % 1000);
-            let is_sale = (idx % 3) != 0;
+            let epoch_ms = d
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_local_timezone(Kolkata)
+                .unwrap()
+                .timestamp_millis()
+                + idx % 1000;
+            let is_sale = sales_only || (idx % 3) != 0;
             let tid = format!("sc-{idx:08}");
             let ts = format!("{date_str}T12:00:00+05:30");
 
@@ -97,7 +122,11 @@ fn seed_up_to(
                         50_000i64,
                         Option::<String>::None,
                         "",
-                        if idx % 50 == 0 { "Special Ceiling Fan Batch" } else { "Standard dispatch" },
+                        if idx % 50 == 0 {
+                            "Special Ceiling Fan Batch"
+                        } else {
+                            "Standard dispatch"
+                        },
                         format!("ik-{idx:08}"),
                         "SALE",
                         30_000i64,
@@ -139,11 +168,69 @@ fn seed_up_to(
                     ])
                     .unwrap();
             }
+            let (source, debit, credit, amount) = if is_sale {
+                ("SALE", "acc_ar", "acc_sales", 50_000)
+            } else {
+                ("PAYMENT", "acc_bank", "acc_ar", 25_000)
+            };
+            journal
+                .execute(params![tid, idx + 1, date_str, epoch_ms, source, ts])
+                .unwrap();
+            lines
+                .execute(params![tid, debit, credit, cid, amount])
+                .unwrap();
+            if !sales_only && idx < 70_000 {
+                let day = entry_day - Duration::days(idx % 7);
+                entry
+                    .execute(params![
+                        tid,
+                        day.to_string(),
+                        format!("{day}T12:00:00+05:30")
+                    ])
+                    .unwrap();
+            }
         }
     }
     tx.commit().unwrap();
     conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA wal_autocheckpoint = 1000; PRAGMA wal_checkpoint(TRUNCATE);")
         .unwrap();
+}
+
+fn refresh_scale_aggregates(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DELETE FROM sales_daily_summaries;
+         INSERT INTO sales_daily_summaries
+           (summary_date, gross_sales_paise, sales_returns_paise, net_sales_paise, sales_count, returns_count, updated_at)
+         SELECT tx_date, SUM(subtotal_paise), 0, SUM(subtotal_paise), COUNT(*), 0, MAX(updated_at)
+           FROM transactions WHERE category='SALE' GROUP BY tx_date;
+         UPDATE customers
+         SET (total_purchase_paise, total_paid_paise, current_due_paise) = (
+           SELECT COALESCE(SUM(CASE WHEN category='SALE' THEN amount_paise ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN category='PAYMENT' THEN amount_paise ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN category='SALE' THEN amount_paise ELSE -amount_paise END), 0)
+             FROM transactions WHERE customer_id=customers.id
+         );"
+    )
+}
+
+fn measure<T, E>(
+    target: i64,
+    operation: &str,
+    samples: usize,
+    mut run: impl FnMut() -> Result<T, E>,
+) -> Result<(), E> {
+    let mut times = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let start = Instant::now();
+        let value = run()?;
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        drop(value);
+    }
+    times.sort_unstable_by(f64::total_cmp);
+    let percentile = |p: usize| times[(p * times.len()).div_ceil(100) - 1];
+    eprintln!("MEASUREMENT tier={target} op={operation} n={samples} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+        percentile(50), percentile(95), times[samples - 1]);
+    Ok(())
 }
 
 #[test]
@@ -167,7 +254,7 @@ fn benchmark_scale_10k_100k_1m_3m() {
         .as_ref()
         .unwrap()
         .with_conn(|conn| {
-            let mut ids = Vec::with_capacity(1000);
+            let mut ids = Vec::with_capacity(1250);
             let tx = conn.unchecked_transaction()?;
             {
                 let mut st = tx.prepare_cached(
@@ -178,7 +265,7 @@ fn benchmark_scale_10k_100k_1m_3m() {
                         created_at, created_at_epoch_ms, updated_at
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 'India', '', 0, 100000, 25000, 75000, '2026-01-01T00:00:00Z', 1767225600000, '2026-01-01T00:00:00Z')",
                 )?;
-                for c in 0..1000usize {
+                for c in 0..1250usize {
                     let cid = format!("cust-{c:04}");
                     let name = if c == 0 {
                         "Alpha Fan Distributors".to_string()
@@ -202,17 +289,34 @@ fn benchmark_scale_10k_100k_1m_3m() {
         })
         .unwrap();
 
+    let entry_day = Utc::now().with_timezone(&Kolkata).date_naive();
     let mut current_rows = 0i64;
-    let target_tiers = [10_000i64, 100_000, 1_000_000, 3_000_000];
+    let target_tiers = [10_000i64, 50_000, 100_000, 1_000_000, 3_000_000];
     let focus_cust = cust_ids[0].clone();
+    let max_tier = std::env::var("HISAB_SCALE_MAX_TIER")
+        .ok()
+        .map(|raw| raw.parse::<i64>().expect("benchmark tier must be an integer"))
+        .unwrap_or(3_000_000);
+    assert!(target_tiers.contains(&max_tier));
 
-    for &target in &target_tiers {
+    for &target in target_tiers.iter().take_while(|&&tier| tier <= max_tier) {
         let t_seed = Instant::now();
         state_opt
             .as_ref()
             .unwrap()
             .with_conn(|conn| {
-                seed_up_to(conn, &cust_ids, current_rows, target);
+                for start in (current_rows..target).step_by(50_000) {
+                    seed_up_to(
+                        conn,
+                        &cust_ids,
+                        start,
+                        (start + 50_000).min(target),
+                        false,
+                        entry_day,
+                    );
+                }
+                refresh_scale_aggregates(conn)?;
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
                 Ok(())
             })
             .unwrap();
@@ -231,6 +335,57 @@ fn benchmark_scale_10k_100k_1m_3m() {
             .as_ref()
             .unwrap()
             .with_conn(|conn| {
+                let day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+                let month = DateRangeFilter {
+                    start_date: Some("2026-11-11".into()),
+                    end_date: Some("2026-12-10".into()),
+                };
+                let fy = DateRangeFilter {
+                    start_date: Some("2026-04-01".into()),
+                    end_date: Some("2027-03-31".into()),
+                };
+                let page1 = TransactionFilter { include_reversed: Some(false), page: Some(1), limit: Some(50), ..Default::default() };
+                let customer = TransactionFilter { customer_id: Some(focus_cust.clone()), ..page1.clone() };
+                let search = TransactionFilter { search: Some("Ceiling Fan".into()), ..page1.clone() };
+                let paths = &state_opt.as_ref().unwrap().paths;
+                for (label, filter) in [("dashboard30d", &month), ("dashboard-fy", &fy)] {
+                    measure(target, label, 11, || analytics::get_dashboard_stats(conn, filter))?;
+                }
+                measure(target, "sales-page", 11, || ledger::list_sales_register(conn, &page1))?;
+                measure(target, "payments-page", 11, || ledger::list_payments_with_summary(conn, &page1))?;
+                measure(target, "customer-ledger", 11, || ledger::list_transactions(conn, &customer))?;
+                measure(target, "sales-search", 11, || ledger::list_sales_register(conn, &search))?;
+                measure(target, "health", 11, || system_health::get_system_health_summary(conn, paths))?;
+                for granularity in ["daily", "weekly", "monthly", "yearly"] {
+                    measure(target, granularity, 11, || analytics::get_sales_trends_as_of(conn, granularity, day))?;
+                }
+                for mode in ["day", "week"] {
+                    let filter = EntryActivityFilter { mode: Some(mode.into()), limit: Some(50), ..Default::default() };
+                    measure(target, mode, 11, || ledger::get_entry_activity_as_of(conn, &filter, entry_day))?;
+                    if mode == "week" {
+                        assert_eq!(ledger::get_entry_activity_as_of(conn, &filter, entry_day)?.total, target.min(70_000));
+                    }
+                }
+                let sale_count = target - (target + 2) / 3;
+                let counts = conn.query_row(
+                    "SELECT (SELECT COUNT(*) FROM transactions),
+                            (SELECT COUNT(*) FROM transaction_items),
+                            (SELECT COUNT(*) FROM journal_entries),
+                            (SELECT COUNT(*) FROM journal_lines),
+                            (SELECT COUNT(*) FROM entry_activity_log),
+                            (SELECT COALESCE(SUM(current_due_paise), 0) FROM customers)",
+                    [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+                                   row.get::<_, i64>(3)?, row.get::<_, i64>(4)?, row.get::<_, i64>(5)?)),
+                )?;
+                assert_eq!(counts, (target, sale_count, target, 2 * target, target.min(70_000),
+                    sale_count * 50_000 - (target - sale_count) * 25_000));
+                let index_bytes: i64 = conn.query_row(
+                    "SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name IN (SELECT name FROM sqlite_schema WHERE type='index')",
+                    [], |row| row.get(0),
+                )?;
+                let wal_bytes = fs::metadata(paths.db_path.with_extension("db-wal")).map_or(0, |file| file.len());
+                eprintln!("STORAGE tier={target} indexes_bytes={index_bytes} wal_bytes={wal_bytes} fixture_counts={counts:?}");
+
                 // 1. Sales Register Page 1 (limit 50 & limit 200)
                 let t_sales50 = Instant::now();
                 let s50 = ledger::list_sales_register(
@@ -284,7 +439,19 @@ fn benchmark_scale_10k_100k_1m_3m() {
                 )?;
                 let deep_page_ms = t_deep.elapsed().as_secs_f64() * 1000.0;
 
+                measure(target, "sales-deep-offset", 11, || ledger::list_sales_register(
+                    conn, &TransactionFilter { page: Some(mid_page), ..page1.clone() },
+                ))?;
                 let cur_ms = if let Some(ref next_c) = mid_res.next_cursor {
+                    let cursor = TransactionFilter {
+                        page: Some(mid_page + 1),
+                        cursor_epoch_ms: Some(next_c.epoch_ms),
+                        cursor_created_at: Some(next_c.created_at.clone()),
+                        cursor_id: Some(next_c.id.clone()),
+                        cursor_dir: Some("next".into()),
+                        ..page1.clone()
+                    };
+                    measure(target, "sales-deep-keyset", 11, || ledger::list_sales_register(conn, &cursor))?;
                     let t_cur = Instant::now();
                     let _cur_page = ledger::list_sales_register(
                         conn,
@@ -383,6 +550,34 @@ fn benchmark_scale_10k_100k_1m_3m() {
                     |r| r.get(3),
                 )?;
 
+                if target == 3_000_000 {
+                    let started = Instant::now();
+                    let backup = hisab_desktop_lib::backup::create_backup(conn, paths, None, "scale")?;
+                    let backup_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let archive = dir.path().join("scale.hisab.enc");
+                    let started = Instant::now();
+                    let encrypted = hisab_desktop_lib::cloud::crypto::encrypt_backup_folder_to_file_with_options(
+                        Path::new(&backup.path), &archive, "ScaleFixtureRecovery#15",
+                        "scale-fixture", "Scale Fixture", &backup.backup_id, &backup.created_at, "scale-fingerprint",
+                        false,
+                    );
+                    let encrypt_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    match encrypted {
+                        Ok(result) => {
+                            assert_eq!(fs::metadata(&archive).unwrap().len(), result.ciphertext_size_bytes);
+                            eprintln!("SCALE_ARCHIVE status=verified local_db_bytes={} backup_ms={backup_ms:.1} encrypt_ms={encrypt_ms:.1} compressed_bytes={} ciphertext_bytes={}",
+                                backup.db_size_bytes, result.header.plaintext_size_bytes, result.ciphertext_size_bytes);
+                        }
+                        Err(error) if error.to_string().contains("1 GiB cloud archive limit") => {
+                            assert!(!archive.exists());
+                            assert!(hisab_desktop_lib::backup::list_backups(paths, None)?.iter()
+                                .any(|candidate| candidate.backup_id == backup.backup_id && candidate.manifest_valid));
+                            eprintln!("SCALE_ARCHIVE status=over_ceiling local_db_bytes={} backup_ms={backup_ms:.1} encrypt_ms={encrypt_ms:.1}", backup.db_size_bytes);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+
                 eprintln!(
                     "AFTER TIER={target} (cust_tx={}, pdf_bytes={}, db_mb={:.1}, rss_mb={:.1}, seed_s={seed_s:.2}): \
                      startup_ms={startup_ms:.1}, sales50_ms={sales50_ms:.2}, \
@@ -399,4 +594,66 @@ fn benchmark_scale_10k_100k_1m_3m() {
             })
             .unwrap();
     }
+}
+
+#[test]
+#[ignore = "standalone export scale benchmark"]
+fn sales_register_exports_1k_10k_50k() {
+    let output = std::env::var_os("HISAB_SCALE_EVIDENCE").map(std::path::PathBuf::from);
+    let dir = TempDir::new().unwrap();
+    let state = AppState::initialize_with_secrets(
+        dir.path().to_path_buf(),
+        Arc::new(MemorySecretStore::new()),
+    )
+    .unwrap();
+    state.with_conn(|conn| {
+        let customer = vec![customers::create_customer(
+            conn,
+            hisab_desktop_lib::models::CreateCustomerInput {
+                name: "Export Scale Fixture".into(),
+                phone: None,
+                business_name: None,
+                gst_number: None,
+                address: None,
+                notes: None,
+                opening_balance_paise: None,
+                opening_date: None,
+            },
+        )?.id];
+        let format = std::env::var("HISAB_SCALE_EXPORT_FORMAT").unwrap_or_else(|_| "both".into());
+        assert!(["xlsx", "pdf", "both"].contains(&format.as_str()));
+        let chosen = std::env::var("HISAB_SCALE_EXPORT_ROWS").ok().map(|raw| raw.parse::<i64>().unwrap());
+        assert!(chosen.is_none_or(|rows| [1_000, 10_000, 50_000].contains(&rows)));
+        let mut previous = 0;
+        for rows in [1_000, 10_000, 50_000] {
+            if chosen.is_some_and(|wanted| wanted != rows) {
+                continue;
+            }
+            seed_up_to(conn, &customer, previous, rows, true, Utc::now().with_timezone(&Kolkata).date_naive());
+            previous = rows;
+            let filter = TransactionFilter { include_reversed: Some(false), ..Default::default() };
+            for extension in ["xlsx", "pdf"] {
+                if format != "both" && format != extension {
+                    continue;
+                }
+                let start = Instant::now();
+                let result = if extension == "xlsx" {
+                    report_exports::export_sales_register_xlsx(conn, &filter)?
+                } else {
+                    report_exports::export_sales_register_pdf(conn, &filter)?
+                };
+                let elapsed = start.elapsed();
+                let payload = BASE64.decode(result.data_b64).unwrap();
+                let signature: &[u8] = if extension == "pdf" { b"%PDF-" } else { b"PK" };
+                assert!(payload.starts_with(signature));
+                assert_eq!(payload.len(), result.size_bytes);
+                if let Some(path) = output.as_deref() {
+                    fs::write(Path::new(path).join(format!("sales-{rows}.{extension}")), &payload).unwrap();
+                }
+                eprintln!("EXPORT rows={rows} type={extension} elapsed_s={:.3} bytes={} rss_end_kib={}",
+                    elapsed.as_secs_f64(), payload.len(), read_process_rss_kb());
+            }
+        }
+        Ok(())
+    }).unwrap();
 }

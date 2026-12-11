@@ -374,6 +374,7 @@ pub fn create_customer_in_tx(conn: &Connection, input: CreateCustomerInput) -> A
 
     if opening_balance_paise != 0 {
         let (op_date, op_epoch) = parse_tx_date(input.opening_date.as_deref())?;
+        crate::services::ensure_date_not_in_closed_period(conn, &op_date)?;
         let tx_id = Uuid::new_v4().to_string();
         let abs_amt = opening_balance_paise.abs();
         let doc_kind = if opening_balance_paise > 0 {

@@ -892,7 +892,7 @@ fn cmd_create_backup(
                 })
                 .unwrap_or(true);
             if is_managed_dir {
-                let _ = backup::apply_backup_retention(&state.paths);
+                let _ = backup::enforce_managed_retention(&state.paths);
             }
             Ok(entry)
         })
@@ -1135,6 +1135,9 @@ fn cmd_generate_invoice_pdf(
     input: GenerateInvoiceInput,
     state: tauri::State<AppState>,
 ) -> Result<(ExportResult, InvoiceRecord), String> {
+    let Ok(_export_guard) = state.export_lock.try_lock() else {
+        return Err(AppError::RateLimited.to_ipc_string());
+    };
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
@@ -1149,6 +1152,9 @@ fn cmd_generate_linked_invoice_pdf(
     input: GenerateLinkedInvoiceInput,
     state: tauri::State<AppState>,
 ) -> Result<(ExportResult, InvoiceRecord), String> {
+    let Ok(_export_guard) = state.export_lock.try_lock() else {
+        return Err(AppError::RateLimited.to_ipc_string());
+    };
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
@@ -1192,6 +1198,9 @@ fn cmd_get_invoice_pdf(
     invoice_id: String,
     state: tauri::State<AppState>,
 ) -> Result<ExportResult, String> {
+    let Ok(_export_guard) = state.export_lock.try_lock() else {
+        return Err(AppError::RateLimited.to_ipc_string());
+    };
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;

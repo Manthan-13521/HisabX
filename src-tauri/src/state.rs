@@ -5,7 +5,8 @@ use crate::dataset_lock::DatasetLock;
 use crate::db::{open_connection, open_existing_connection, run_migrations, seed_defaults, DbPaths};
 use crate::error::{AppError, AppResult};
 use crate::storage::reconcile_attachments;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
+use chrono_tz::Asia::Kolkata;
 use rusqlite::Connection;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -331,6 +332,10 @@ impl AppState {
 
     /// Runs automatic daily backup off the UI startup path so multi-GB databases launch instantaneously.
     pub fn run_auto_backup_if_due(&self) {
+        self.run_auto_backup_if_due_with_clock(Utc::now);
+    }
+
+    fn run_auto_backup_if_due_with_clock(&self, clock: impl Fn() -> DateTime<Utc>) {
         let Ok(_maint_guard) = self.maintenance_lock.try_lock() else {
             return;
         };
@@ -349,9 +354,17 @@ impl AppState {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .ok();
-            Ok(row)
+            let last_fp: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM app_metadata WHERE key = 'last_local_auto_backup_fingerprint'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            let cur_fp = crate::cloud::compute_dataset_fingerprint(conn).ok();
+            Ok((row, last_fp, cur_fp))
         });
-        let Ok(Some((enabled, dir_str, last_at))) = cfg else {
+        let Ok((Some((enabled, dir_str, last_at)), last_fp, cur_fp)) = cfg else {
             return;
         };
         if enabled == 0 {
@@ -361,10 +374,7 @@ impl AppState {
             None => true,
             Some(ref s) => DateTime::parse_from_rfc3339(s)
                 .map(|dt| {
-                    let utc_dt = dt.with_timezone(&Utc);
-                    let last_local_day = utc_dt.with_timezone(&chrono::Local).date_naive();
-                    let today_local_day = chrono::Local::now().date_naive();
-                    last_local_day < today_local_day || (Utc::now() - utc_dt) >= Duration::hours(24)
+                    dt.with_timezone(&Kolkata).date_naive() < clock().with_timezone(&Kolkata).date_naive()
                 })
                 .unwrap_or(true),
         };
@@ -376,6 +386,16 @@ impl AppState {
         } else {
             Some(PathBuf::from(dir_str.trim()))
         };
+        if let (Some(ref prev), Some(ref cur)) = (&last_fp, &cur_fp) {
+            if prev == cur {
+                let has_valid_backup = backup::list_backups(&self.paths, custom.as_deref())
+                    .map(|list| list.iter().any(|b| b.manifest_valid))
+                    .unwrap_or(false);
+                if has_valid_backup {
+                    return;
+                }
+            }
+        }
         let src_conn = match rusqlite::Connection::open_with_flags(
             &self.paths.db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -393,8 +413,15 @@ impl AppState {
                 let _ = self.with_conn(|conn| {
                     conn.execute(
                         "UPDATE business_profile SET last_auto_backup_at = ?1 WHERE id = 1",
-                        [Utc::now().to_rfc3339()],
+                        [clock().to_rfc3339()],
                     )?;
+                    if let Some(ref cur) = cur_fp {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO app_metadata (key, value)
+                             VALUES ('last_local_auto_backup_fingerprint', ?1)",
+                            [cur],
+                        )?;
+                    }
                     Ok(())
                 });
                 let is_managed_dir = custom
@@ -405,7 +432,7 @@ impl AppState {
                     })
                     .unwrap_or(true);
                 if is_managed_dir {
-                    let _ = backup::apply_backup_retention(&self.paths);
+                    let _ = backup::enforce_managed_retention(&self.paths);
                 }
             }
             Err(e) => {
@@ -564,4 +591,89 @@ impl Drop for AppState {
     fn drop(&mut self) {
         self.checkpoint_wal_truncate();
     }
+}
+
+#[cfg(test)]
+mod daily_backup_tests {
+    use super::*;
+    use crate::models::CreateCustomerInput;
+    use crate::services::customers::create_customer;
+
+    #[test]
+    fn scheduled_local_backup_follows_ist_midnight_and_skips_idle_days() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = AppState::initialize_with_secrets(
+            workspace.path().to_path_buf(),
+            Arc::new(MemorySecretStore::new()),
+        ).unwrap();
+        state.with_conn(|conn| {
+            conn.execute("UPDATE business_profile SET auto_backup_enabled = 1 WHERE id = 1", [])?;
+            Ok(())
+        }).unwrap();
+        let run = |timestamp: &str| state.run_auto_backup_if_due_with_clock(|| {
+            timestamp.parse::<DateTime<Utc>>().unwrap()
+        });
+        let successful_at = || state.with_conn(|conn| {
+            Ok(conn.query_row("SELECT last_auto_backup_at FROM business_profile WHERE id=1", [], |row| row.get::<_, String>(0))?)
+        }).unwrap();
+        let backups = || backup::list_backups(&state.paths, None).unwrap().len();
+
+        run("2026-12-11T18:20:00Z");
+        let first = successful_at();
+        assert_eq!(first, "2026-12-11T18:20:00+00:00");
+        state.with_conn(|conn| {
+            create_customer(conn, CreateCustomerInput {
+                name: "IST Backup QA Party".into(),
+                phone: None,
+                business_name: None,
+                gst_number: None,
+                address: None,
+                notes: None,
+                opening_balance_paise: None,
+                opening_date: None,
+            })?;
+            Ok(())
+        }).unwrap();
+        run("2026-12-11T18:29:59Z");
+        assert_eq!(successful_at(), first);
+        assert_eq!(backups(), 1);
+        run("2026-12-11T18:30:00Z");
+        let second = successful_at();
+        assert_eq!(second, "2026-12-11T18:30:00+00:00");
+        assert_eq!(backups(), 2);
+
+        run("2026-12-11T18:15:00Z");
+        for day in 12..=21 {
+            run(&format!("2026-12-{day}T18:30:01Z"));
+        }
+        assert_eq!(successful_at(), second);
+        assert_eq!(backups(), 2);
+    }
+
+    #[test]
+    fn scheduled_local_backup_caps_regular_and_pre_restore_recovery_points() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = AppState::initialize_with_secrets(
+            workspace.path().to_path_buf(),
+            Arc::new(MemorySecretStore::new()),
+        ).unwrap();
+        let latest = state.with_conn(|conn| {
+            conn.execute("UPDATE business_profile SET auto_backup_enabled = 1 WHERE id = 1", [])?;
+            backup::create_backup(conn, &state.paths, None, "first")?;
+            backup::create_backup(conn, &state.paths, None, "second")
+        }).unwrap();
+        let pre_restore = state.restore_from_backup_folder(Path::new(&latest.path)).unwrap();
+        assert!(pre_restore.is_dir());
+        let managed_count = || fs::read_dir(&state.paths.backups_dir).unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("hisab_backup_") || name.starts_with("pre_restore_"))
+            .count();
+        assert_eq!(managed_count(), 3);
+
+        state.run_auto_backup_if_due_with_clock(|| "2026-12-12T18:35:00Z".parse().unwrap());
+        assert_eq!(backup::list_backups(&state.paths, None).unwrap().iter().filter(|backup| backup.manifest_valid).count(), 2);
+        assert!(pre_restore.is_dir());
+        assert_eq!(managed_count(), 3, "A scheduled backup must cap managed recovery points after a restore");
+    }
+
 }

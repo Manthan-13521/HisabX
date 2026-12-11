@@ -441,10 +441,14 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
         e.1 += c;
     }
 
-    let trend_data: Vec<TrendPoint> = sales_by_day
+    let mut all_days: std::collections::BTreeSet<String> = sales_by_day.keys().cloned().collect();
+    all_days.extend(exp_by_day.keys().cloned());
+    let skip_n = all_days.len().saturating_sub(60);
+    let trend_data: Vec<TrendPoint> = all_days
         .into_iter()
-        .take(60)
-        .map(|(date, (sales_paise, cogs_paise))| {
+        .skip(skip_n)
+        .map(|date| {
+            let (sales_paise, cogs_paise) = sales_by_day.get(&date).copied().unwrap_or((0, 0));
             let expenses_paise = exp_by_day.get(&date).copied().unwrap_or(0);
             TrendPoint {
                 date,

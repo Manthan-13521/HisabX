@@ -520,7 +520,7 @@ pub fn ensure_hisab_folder(
     endpoint_override: &str,
     existing_folder_id: Option<&str>,
 ) -> AppResult<String> {
-    let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
+    let mut token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
     let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = http_client()?;
 
@@ -529,7 +529,15 @@ pub fn ensure_hisab_folder(
             "{}/drive/v3/files/{}?fields=id,mimeType,trashed,appProperties",
             endpoints.api_base, fid
         );
-        if let Ok(r) = client.get(&check_url).bearer_auth(&token).send() {
+        if let Ok(mut r) = client.get(&check_url).bearer_auth(&token).send() {
+            if r.status() == StatusCode::UNAUTHORIZED {
+                if let Ok(refreshed) = ensure_valid_access_token(secrets, client_id, endpoint_override, true) {
+                    token = refreshed;
+                    if let Ok(r2) = client.get(&check_url).bearer_auth(&token).send() {
+                        r = r2;
+                    }
+                }
+            }
             if r.status().is_success() {
                 if let Ok(item) = r.json::<DriveFileItem>() {
                     if !item.trashed.unwrap_or(false)
@@ -558,11 +566,19 @@ pub fn ensure_hisab_folder(
         .append_pair("fields", "files(id,name,appProperties)")
         .append_pair("pageSize", "10");
 
-    let list_resp = client
-        .get(search_url)
+    let mut list_resp = client
+        .get(search_url.clone())
         .bearer_auth(&token)
         .send()
         .map_err(|e| AppError::Storage(format!("Failed querying Drive backup folder: {e}")))?;
+    if list_resp.status() == StatusCode::UNAUTHORIZED {
+        token = ensure_valid_access_token(secrets, client_id, endpoint_override, true)?;
+        list_resp = client
+            .get(search_url)
+            .bearer_auth(&token)
+            .send()
+            .map_err(|e| AppError::Storage(format!("Failed querying Drive backup folder: {e}")))?;
+    }
     if !list_resp.status().is_success() {
         let s = list_resp.status();
         let b = list_resp.text().unwrap_or_default();
@@ -591,12 +607,21 @@ pub fn ensure_hisab_folder(
         app_properties: props,
     };
     let create_url = format!("{}/drive/v3/files?fields=id", endpoints.api_base);
-    let cr = client
+    let mut cr = client
         .post(&create_url)
         .bearer_auth(&token)
         .json(&body)
         .send()
         .map_err(|e| AppError::Storage(format!("Failed creating Drive backup folder: {e}")))?;
+    if cr.status() == StatusCode::UNAUTHORIZED {
+        let refreshed = ensure_valid_access_token(secrets, client_id, endpoint_override, true)?;
+        cr = client
+            .post(&create_url)
+            .bearer_auth(&refreshed)
+            .json(&body)
+            .send()
+            .map_err(|e| AppError::Storage(format!("Failed creating Drive backup folder: {e}")))?;
+    }
     if !cr.status().is_success() {
         let s = cr.status();
         let b = cr.text().unwrap_or_default();
@@ -666,7 +691,7 @@ pub fn upload_and_verify_backup_with_mode(
     dataset_fingerprint: &str,
     attachments_included: bool,
 ) -> AppResult<CloudRemoteBackup> {
-    let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
+    let mut token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
     let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = http_client()?;
     let transfer_client = transfer_http_client()?;
@@ -706,7 +731,7 @@ pub fn upload_and_verify_backup_with_mode(
         "{}/upload/drive/v3/files?uploadType=resumable&fields=id,name,size,sha256Checksum,trashed,appProperties",
         endpoints.api_base
     );
-    let init_resp = client
+    let mut init_resp = client
         .post(&init_url)
         .bearer_auth(&token)
         .header("X-Upload-Content-Type", "application/octet-stream")
@@ -714,6 +739,17 @@ pub fn upload_and_verify_backup_with_mode(
         .json(&meta)
         .send()
         .map_err(|e| AppError::Storage(format!("Drive upload session start failed: {e}")))?;
+    if init_resp.status() == StatusCode::UNAUTHORIZED {
+        token = ensure_valid_access_token(secrets, client_id, endpoint_override, true)?;
+        init_resp = client
+            .post(&init_url)
+            .bearer_auth(&token)
+            .header("X-Upload-Content-Type", "application/octet-stream")
+            .header("X-Upload-Content-Length", expected_size.to_string())
+            .json(&meta)
+            .send()
+            .map_err(|e| AppError::Storage(format!("Drive upload session start failed: {e}")))?;
+    }
 
     if !init_resp.status().is_success() {
         let s = init_resp.status();
@@ -830,11 +866,19 @@ pub fn upload_and_verify_backup_with_mode(
         "{}/drive/v3/files/{}?fields=id,name,size,sha256Checksum,trashed,appProperties",
         endpoints.api_base, uploaded.id
     );
-    let v_resp = client
+    let mut v_resp = client
         .get(&verify_url)
         .bearer_auth(&token)
         .send()
         .map_err(|e| AppError::Storage(format!("Drive upload verification request failed: {e}")))?;
+    if v_resp.status() == StatusCode::UNAUTHORIZED {
+        token = ensure_valid_access_token(secrets, client_id, endpoint_override, true)?;
+        v_resp = client
+            .get(&verify_url)
+            .bearer_auth(&token)
+            .send()
+            .map_err(|e| AppError::Storage(format!("Drive upload verification request failed: {e}")))?;
+    }
     if !v_resp.status().is_success() {
         let s = v_resp.status();
         let b = v_resp.text().unwrap_or_default();
@@ -1045,7 +1089,7 @@ pub fn download_verified_backup(
     backup: &CloudRemoteBackup,
     dest_enc_path: &Path,
 ) -> AppResult<()> {
-    let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
+    let mut token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
     let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = transfer_http_client()?;
     let dl_url = format!(
@@ -1057,6 +1101,14 @@ pub fn download_verified_backup(
         .bearer_auth(&token)
         .send()
         .map_err(|e| AppError::Storage(format!("Drive backup download failed: {e}")))?;
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        token = ensure_valid_access_token(secrets, client_id, endpoint_override, true)?;
+        resp = client
+            .get(&dl_url)
+            .bearer_auth(&token)
+            .send()
+            .map_err(|e| AppError::Storage(format!("Drive backup download failed: {e}")))?;
+    }
     if !resp.status().is_success() {
         let s = resp.status();
         let b = resp.text().unwrap_or_default();
@@ -1126,7 +1178,7 @@ pub fn delete_managed_backup_permanently(
     file_id: &str,
     expected_business_id: &str,
 ) -> AppResult<()> {
-    let token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
+    let mut token = ensure_valid_access_token(secrets, client_id, endpoint_override, false)?;
     let endpoints = GoogleDriveEndpoints::resolve_checked(endpoint_override)?;
     let client = http_client()?;
 
@@ -1135,11 +1187,19 @@ pub fn delete_managed_backup_permanently(
         "{}/drive/v3/files/{}?fields=id,appProperties",
         endpoints.api_base, file_id
     );
-    let vr = client
+    let mut vr = client
         .get(&verify_url)
         .bearer_auth(&token)
         .send()
         .map_err(|e| AppError::Storage(format!("Drive ownership verify before delete failed: {e}")))?;
+    if vr.status() == StatusCode::UNAUTHORIZED {
+        token = ensure_valid_access_token(secrets, client_id, endpoint_override, true)?;
+        vr = client
+            .get(&verify_url)
+            .bearer_auth(&token)
+            .send()
+            .map_err(|e| AppError::Storage(format!("Drive ownership verify before delete failed: {e}")))?;
+    }
     if vr.status() == StatusCode::NOT_FOUND {
         return Ok(());
     }
@@ -1161,11 +1221,19 @@ pub fn delete_managed_backup_permanently(
     }
 
     let del_url = format!("{}/drive/v3/files/{}", endpoints.api_base, file_id);
-    let dr = client
+    let mut dr = client
         .delete(&del_url)
         .bearer_auth(&token)
         .send()
         .map_err(|e| AppError::Storage(format!("Drive permanent delete failed: {e}")))?;
+    if dr.status() == StatusCode::UNAUTHORIZED {
+        token = ensure_valid_access_token(secrets, client_id, endpoint_override, true)?;
+        dr = client
+            .delete(&del_url)
+            .bearer_auth(&token)
+            .send()
+            .map_err(|e| AppError::Storage(format!("Drive permanent delete failed: {e}")))?;
+    }
     if dr.status() == StatusCode::NOT_FOUND || dr.status().is_success() {
         return Ok(());
     }

@@ -159,6 +159,36 @@ pub fn run_automatic_housekeeping(
         [&tech_cutoff],
     );
 
+    // Scrub orphaned TX_EDITED snapshots after transactions and statutory archives are gone,
+    // and keep auth/operational audit logs bounded without losing active edit history.
+    let _ = conn.execute(
+        "DELETE FROM audit_log
+         WHERE entity_type = 'transaction'
+           AND log_category = 'OPERATIONAL'
+           AND action = 'TX_EDITED'
+           AND entity_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.id = audit_log.entity_id)
+           AND NOT EXISTS (SELECT 1 FROM statutory_archived_transactions s WHERE s.id = audit_log.entity_id)",
+        [],
+    );
+    let auth_cutoff = (now - Duration::days(90)).to_rfc3339();
+    let _ = conn.execute(
+        "DELETE FROM audit_log
+         WHERE log_category = 'OPERATIONAL'
+           AND action IN ('LOGIN_SUCCESS', 'LOGIN_FAILED')
+           AND created_at < ?1
+           AND id NOT IN (
+               SELECT id FROM audit_log
+               WHERE log_category = 'OPERATIONAL' AND action IN ('LOGIN_SUCCESS', 'LOGIN_FAILED')
+               ORDER BY created_at DESC, id DESC
+               LIMIT 200
+           )",
+        [&auth_cutoff],
+    );
+
+    // Statutory archive dates are estimates. Automatic housekeeping cannot
+    // establish actual filing deadlines, extensions or case-specific holds.
+
     // Queue stale STAGING attachments older than 24h for deletion and delete DB rows
     let mut stale_paths: Vec<(String, String, Option<String>)> = Vec::new();
     {
@@ -576,10 +606,27 @@ pub fn run_due_maintenance_tasks(
 
     let mut eligible_rec = None;
     if is_due("semiannual_cleanup_review") {
+        let one_year_ago_ist = (Utc::now().with_timezone(&chrono_tz::Asia::Kolkata).date_naive()
+            - Duration::days(365))
+        .format("%Y-%m-%d")
+        .to_string();
+        let review_cutoff = match crate::services::retention_policy::get_retention_policy_snapshot(conn)
+            .ok()
+            .and_then(|p| p.effective_statutory_cutoff_date)
+        {
+            Some(stat_cutoff) if stat_cutoff < one_year_ago_ist => stat_cutoff,
+            _ => one_year_ago_ist,
+        };
         let old_tx: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM transactions WHERE tx_date < date('now', '-365 days') AND category != 'OPENING'",
-                [],
+                "SELECT COUNT(*)
+                 FROM transactions t
+                 JOIN customers c ON c.id = t.customer_id
+                 WHERE t.tx_date < ?1
+                   AND t.category != 'OPENING'
+                   AND c.legal_hold = 0
+                   AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.linked_sale_tx_id = t.id)",
+                [&review_cutoff],
                 |r| r.get(0),
             )
             .unwrap_or(0);

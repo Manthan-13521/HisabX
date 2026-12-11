@@ -48,7 +48,13 @@ export function QuickNavModal() {
   };
 
   return (
-    <Modal open={quickNavOpen} onClose={() => setQuickNavOpen(false)} title="Quick Navigation (Ctrl+K)" maxWidthClass="max-w-md">
+    <Modal
+      open={quickNavOpen}
+      onClose={() => setQuickNavOpen(false)}
+      title="Quick Navigation (Ctrl+K)"
+      maxWidthClass="max-w-md"
+      skipDirtyCheck
+    >
       <div className="space-y-3">
         <div className="relative">
           <Search className="w-4 h-4 text-muted absolute left-3 top-2.5" />

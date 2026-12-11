@@ -276,7 +276,7 @@ describe("AuthProvider session sync & backup restore", () => {
       screen.getByText("C:\\Users\\manth\\AppData\\Local\\com.hisab.business\\backups"),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/it keeps the latest 3 managed recovery points in total, including pre-restore snapshots/i),
+      screen.getByText(/Hisab keeps the latest 3 verified managed recovery points in total, including pre-restore snapshots/i),
     ).toBeInTheDocument();
     expect(getAuthToken()).toBe("tok_live_1");
 

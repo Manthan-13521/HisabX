@@ -26,6 +26,7 @@ import {
   rupeesToPaise,
 } from "../lib/ipc";
 import { runTrackedExport } from "../lib/downloads";
+import { releaseGlobalExport, tryAcquireGlobalExport } from "../lib/exportLock";
 import { useAuth } from "../lib/auth";
 import { useShortcuts } from "../lib/shortcuts";
 
@@ -541,8 +542,7 @@ export function SettingsPage() {
               {healthSummary?.backupsDir || "Loading folder path..."}
             </div>
             <div className="text-[11px] text-muted">
-              Hisab keeps up to 3 verified regular backups after a backup. On startup and after
-              a restore, it keeps the latest 3 managed recovery points in total, including
+              Hisab keeps the latest 3 verified managed recovery points in total, including
               pre-restore snapshots.
             </div>
             <div className="text-[11px] text-muted">
@@ -564,6 +564,10 @@ export function SettingsPage() {
             <button
               type="button"
               onClick={async () => {
+                if (!tryAcquireGlobalExport()) {
+                  toast.error("Another export is already in progress. Please wait.");
+                  return;
+                }
                 try {
                   await runTrackedExport(
                     "Full JSON snapshot",
@@ -573,6 +577,8 @@ export function SettingsPage() {
                   toast.success("JSON snapshot exported");
                 } catch (e) {
                   toast.error(parseIpcError(e));
+                } finally {
+                  releaseGlobalExport();
                 }
               }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-surface-hover text-xs font-medium"

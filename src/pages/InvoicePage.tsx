@@ -19,6 +19,11 @@ import {
 } from "../lib/ipc";
 import { useAuth } from "../lib/auth";
 import { runTrackedExport } from "../lib/downloads";
+import {
+  releaseGlobalExport,
+  tryAcquireGlobalExport,
+  useGlobalExportActive,
+} from "../lib/exportLock";
 import { CustomerSearchSelect } from "../components/common/CustomerSearchSelect";
 import { ProductSearchSelect } from "../components/common/ProductSearchSelect";
 import { DateInput } from "../components/common/DateInput";
@@ -50,6 +55,7 @@ export function InvoicePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
   const { profile } = useAuth();
+  const globalExporting = useGlobalExportActive();
 
   const [linkedSaleId, setLinkedSaleId] = useState<string | null>(null);
   const [invoiceNumber, setInvoiceNumber] = useState("");
@@ -90,7 +96,28 @@ export function InvoicePage() {
 
   const { data: salesData } = useQuery({
     queryKey: ["linkable-sales"],
-    queryFn: () => ipc.listSalesRegister({ transactionType: "sent", includeReversed: false, page: 1, limit: 50 }),
+    queryFn: async () => {
+      const first = await ipc.listSalesRegister({
+        transactionType: "sent",
+        includeReversed: false,
+        page: 1,
+        limit: 200,
+      });
+      if ((first.totalPages ?? 1) <= 1) return first;
+      const allData = [...(first.data ?? [])];
+      const maxPages = Math.min(first.totalPages ?? 1, 10);
+      for (let p = 2; p <= maxPages; p++) {
+        const nextPage = await ipc.listSalesRegister({
+          transactionType: "sent",
+          includeReversed: false,
+          page: p,
+          limit: 200,
+        });
+        if (!nextPage.data?.length) break;
+        allData.push(...nextPage.data);
+      }
+      return { ...first, data: allData };
+    },
   });
 
   useEffect(() => {
@@ -195,56 +222,63 @@ export function InvoicePage() {
 
   const genMut = useMutation({
     mutationFn: async () => {
-      const numLabel = invoiceNumber.trim() || "Invoice";
-      return runTrackedExport(
-        `Invoice PDF (${numLabel})`,
-        async () => {
-          if (linkedSaleId) {
-            return ipc.generateLinkedInvoicePdf({
-              invoiceNumber: invoiceNumber.trim() || undefined,
-              saleTransactionId: linkedSaleId,
+      if (!tryAcquireGlobalExport()) {
+        throw new Error("Another export is already in progress. Please wait.");
+      }
+      try {
+        const numLabel = invoiceNumber.trim() || "Invoice";
+        return await runTrackedExport(
+          `Invoice PDF (${numLabel})`,
+          async () => {
+            if (linkedSaleId) {
+              return ipc.generateLinkedInvoicePdf({
+                invoiceNumber: invoiceNumber.trim() || undefined,
+                saleTransactionId: linkedSaleId,
+                isGstInvoice,
+                cgstBps: totals.cgstBps,
+                sgstBps: totals.sgstBps,
+                igstBps: totals.igstBps,
+                notes: notes.trim() || undefined,
+                terms: terms.trim() || undefined,
+              });
+            }
+            return ipc.generateInvoicePdf({
+              invoiceNumber: invoiceNumber.trim(),
+              invoiceDate,
               isGstInvoice,
+              customerId: customerId || null,
+              customerName: custName.trim(),
+              customerBusinessName: custBiz.trim(),
+              customerAddr1: custAddr1.trim(),
+              customerAddr2: custAddr2.trim(),
+              customerGst: custGst.trim(),
+              bdesc: profile?.invoiceDescription || "",
               cgstBps: totals.cgstBps,
               sgstBps: totals.sgstBps,
               igstBps: totals.igstBps,
+              discountPaise: totals.discP,
+              transportationCostPaise: totals.transP,
               notes: notes.trim() || undefined,
               terms: terms.trim() || undefined,
+              bankName: profile?.bankName || "",
+              bankBranch: profile?.bankBranch || "",
+              bankAccount: profile?.bankAccount || "",
+              bankIfsc: profile?.bankIfsc || "",
+              products: lines.map((l) => ({
+                productId: l.productId,
+                desc: l.desc.trim(),
+                unit: l.unit.trim() || "Pcs",
+                hsn: l.hsn.trim(),
+                qtyMilli: parseQtyMilli(l.qty),
+                ratePaise: rupeesToPaise(l.rate),
+              })),
             });
-          }
-          return ipc.generateInvoicePdf({
-            invoiceNumber: invoiceNumber.trim(),
-            invoiceDate,
-            isGstInvoice,
-            customerId: customerId || null,
-            customerName: custName.trim(),
-            customerBusinessName: custBiz.trim(),
-            customerAddr1: custAddr1.trim(),
-            customerAddr2: custAddr2.trim(),
-            customerGst: custGst.trim(),
-            bdesc: profile?.invoiceDescription || "",
-            cgstBps: totals.cgstBps,
-            sgstBps: totals.sgstBps,
-            igstBps: totals.igstBps,
-            discountPaise: totals.discP,
-            transportationCostPaise: totals.transP,
-            notes: notes.trim() || undefined,
-            terms: terms.trim() || undefined,
-            bankName: profile?.bankName || "",
-            bankBranch: profile?.bankBranch || "",
-            bankAccount: profile?.bankAccount || "",
-            bankIfsc: profile?.bankIfsc || "",
-            products: lines.map((l) => ({
-              productId: l.productId,
-              desc: l.desc.trim(),
-              unit: l.unit.trim() || "Pcs",
-              hsn: l.hsn.trim(),
-              qtyMilli: parseQtyMilli(l.qty),
-              ratePaise: rupeesToPaise(l.rate),
-            })),
-          });
-        },
-        ([exportRes]) => exportRes
-      );
+          },
+          ([exportRes]) => exportRes
+        );
+      } finally {
+        releaseGlobalExport();
+      }
     },
     onSuccess: ([, inv]) => {
       toast.success(`Generated Invoice ${inv.invoiceNumber}`);
@@ -580,7 +614,7 @@ export function InvoicePage() {
 
             <button
               type="submit"
-              disabled={genMut.isPending}
+              disabled={genMut.isPending || globalExporting}
               className="w-full py-2.5 rounded-xl bg-brand text-white text-sm font-semibold hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2"
             >
               <FileText className="w-4 h-4" />
@@ -689,7 +723,12 @@ export function InvoicePage() {
                     </span>
                     <button
                       type="button"
+                      disabled={globalExporting}
                       onClick={async () => {
+                        if (!tryAcquireGlobalExport()) {
+                          toast.error("Another export is already in progress. Please wait.");
+                          return;
+                        }
                         try {
                           const res = await runTrackedExport(
                             `Invoice ${inv.invoiceNumber}.pdf`,
@@ -699,9 +738,11 @@ export function InvoicePage() {
                           toast.success(`Exported ${res.filename}`);
                         } catch (e) {
                           toast.error(parseIpcError(e));
+                        } finally {
+                          releaseGlobalExport();
                         }
                       }}
-                      className="inline-flex items-center gap-1 text-brand hover:underline"
+                      className="inline-flex items-center gap-1 text-brand hover:underline disabled:opacity-50"
                     >
                       <Download className="w-3.5 h-3.5" /> PDF
                     </button>

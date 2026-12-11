@@ -244,9 +244,9 @@ export function CloudBackupSection() {
           </div>
           <p className="text-xs text-muted">
             Keep your business safe beyond your computer. Encrypted copies are retained independently:
-            Google Drive keeps <strong>2</strong> and Cloudflare R2 keeps <strong>2</strong>. On
-            startup and after a restore, Hisab keeps the latest <strong>3</strong> managed local
-            recovery points, including pre-restore snapshots.
+            Google Drive keeps <strong>2</strong> and Cloudflare R2 keeps <strong>2</strong>.
+            Hisab keeps the latest <strong>3</strong> verified managed local recovery points,
+            including pre-restore snapshots.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">

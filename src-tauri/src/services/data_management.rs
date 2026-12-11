@@ -370,7 +370,7 @@ pub fn get_data_management_overview(
     let counts = ModuleRecordCounts {
         customers: scalar("SELECT COUNT(*) FROM customers"),
         zero_balance_parties: scalar("SELECT COUNT(*) FROM customers WHERE current_due_paise = 0"),
-        products: scalar("SELECT COUNT(*) FROM products"),
+        products: scalar("SELECT COUNT(*) FROM product_catalog"),
         transactions: scalar("SELECT COUNT(*) FROM transactions"),
         transaction_items: scalar("SELECT COUNT(*) FROM transaction_items"),
         expenses: scalar("SELECT COUNT(*) FROM expenses"),
@@ -1899,6 +1899,7 @@ fn summarize_and_delete_transactions(
          WHERE linked_sale_tx_id IS NOT NULL
            AND linked_sale_tx_id IN (SELECT id FROM _cleanup_tx_ids);
          DELETE FROM transactions WHERE id IN (SELECT id FROM _cleanup_tx_ids);
+         DELETE FROM audit_log WHERE entity_type = 'transaction' AND entity_id IN (SELECT id FROM _cleanup_tx_ids);
          DELETE FROM _cleanup_tx_ids;",
     )?;
 
@@ -2166,20 +2167,10 @@ fn archive_statutory_transactions(
         reasons.push("Statutory invoice retention");
     }
     let default_reason = reasons.join(" + ");
-    let retention_until = policy.effective_statutory_cutoff_date;
 
-    tx.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS _archive_tx_ids (id TEXT PRIMARY KEY);
-         DELETE FROM _archive_tx_ids;",
-    )?;
-    {
-        let mut ins = tx.prepare("INSERT OR IGNORE INTO _archive_tx_ids (id) VALUES (?1)")?;
-        for tid in tx_ids {
-            ins.execute([tid])?;
-        }
-    }
-
-    let archived_cnt = tx.execute(
+    let mut archived_cnt = 0i64;
+    let mut fetch_tx_date = tx.prepare_cached("SELECT tx_date FROM transactions WHERE id = ?1")?;
+    let mut ins_tx = tx.prepare_cached(
         "INSERT OR REPLACE INTO statutory_archived_transactions (
             id, customer_id, tx_date, tx_date_epoch_ms,
             category, transaction_type, doc_kind, received_kind,
@@ -2207,15 +2198,38 @@ fn archive_statutory_transactions(
             (SELECT i.invoice_number FROM invoices i WHERE i.linked_sale_tx_id = t.id ORDER BY i.created_at DESC LIMIT 1),
             ?1, ?2, ?3, ?4, t.created_at, ?5
          FROM transactions t
-         WHERE t.id IN (SELECT id FROM _archive_tx_ids)",
-        params![
+         WHERE t.id = ?6",
+    )?;
+    for tid in tx_ids {
+        let tx_date: Option<String> = fetch_tx_date.query_row([tid], |r| r.get(0)).optional()?;
+        let Some(tdate) = tx_date else {
+            continue;
+        };
+        let retention_until = crate::services::retention_policy::statutory_retention_until_for_tx_date(
+            &tdate,
+            &policy.entity_type,
+            &policy.gst_registration_type,
+        );
+        archived_cnt += ins_tx.execute(params![
             default_reason,
             retention_until,
             audit_id,
             cleanup_generation,
-            archived_at
-        ],
+            archived_at,
+            tid
+        ])? as i64;
+    }
+
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _archive_tx_ids (id TEXT PRIMARY KEY);
+         DELETE FROM _archive_tx_ids;",
     )?;
+    {
+        let mut ins = tx.prepare("INSERT OR IGNORE INTO _archive_tx_ids (id) VALUES (?1)")?;
+        for tid in tx_ids {
+            ins.execute([tid])?;
+        }
+    }
 
     tx.execute(
         "INSERT OR REPLACE INTO statutory_archived_transaction_items (
@@ -2415,12 +2429,46 @@ pub fn execute_cleanup(
                     summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
                 sum_amt = sa;
                 all_att_ids.extend(atts);
+                let mut opening_ids = Vec::new();
+                {
+                    let mut st_op = tx.prepare_cached(
+                        "SELECT id FROM transactions WHERE customer_id = ?1 AND category = 'OPENING'",
+                    )?;
+                    for oid in st_op.query_map([cid], |r| r.get::<_, String>(0))?.flatten() {
+                        opening_ids.push(oid);
+                    }
+                }
+                if !opening_ids.is_empty() {
+                    let _ = consolidate_journals_for_sources_in_tx(&tx, &opening_ids, &now_str)?;
+                }
                 tx.execute(
                     "DELETE FROM transactions WHERE customer_id = ?1 AND category = 'OPENING'",
                     [cid],
                 )?;
+                tx.execute(
+                    "DELETE FROM historical_party_daily_summaries WHERE customer_id = ?1",
+                    [cid],
+                )?;
                 tx.execute("DELETE FROM invoices WHERE customer_id = ?1", [cid])?;
                 tx.execute("DELETE FROM customers WHERE id = ?1", [cid])?;
+                tx.execute(
+                    "UPDATE data_cleanup_audit
+                     SET scope_label = operation || ' — Deleted Party',
+                         target_party_id = NULL,
+                         notes = ''
+                     WHERE target_party_id = ?1",
+                    [cid],
+                )?;
+                tx.execute(
+                    "DELETE FROM audit_log
+                     WHERE entity_type = 'transaction'
+                       AND log_category = 'OPERATIONAL'
+                       AND action = 'TX_EDITED'
+                       AND entity_id IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.id = audit_log.entity_id)
+                       AND NOT EXISTS (SELECT 1 FROM statutory_archived_transactions s WHERE s.id = audit_log.entity_id)",
+                    [],
+                )?;
                 del_party_count = 1;
             }
             "CLEAN_SETTLED_PARTIES" => {
@@ -2440,14 +2488,48 @@ pub fn execute_cleanup(
                         summarize_and_delete_transactions(&tx, &eval.eligible_tx_ids, &now_str)?;
                     sum_amt = sum_amt.saturating_add(sa);
                     all_att_ids.extend(atts);
+                    let mut opening_ids = Vec::new();
+                    {
+                        let mut st_op = tx.prepare_cached(
+                            "SELECT id FROM transactions WHERE customer_id = ?1 AND category = 'OPENING'",
+                        )?;
+                        for oid in st_op.query_map([&cid], |r| r.get::<_, String>(0))?.flatten() {
+                            opening_ids.push(oid);
+                        }
+                    }
+                    if !opening_ids.is_empty() {
+                        let _ = consolidate_journals_for_sources_in_tx(&tx, &opening_ids, &now_str)?;
+                    }
                     tx.execute(
                         "DELETE FROM transactions WHERE customer_id = ?1 AND category = 'OPENING'",
                         [&cid],
                     )?;
+                    tx.execute(
+                        "DELETE FROM historical_party_daily_summaries WHERE customer_id = ?1",
+                        [&cid],
+                    )?;
                     tx.execute("DELETE FROM invoices WHERE customer_id = ?1", [&cid])?;
                     tx.execute("DELETE FROM customers WHERE id = ?1", [&cid])?;
+                    tx.execute(
+                        "UPDATE data_cleanup_audit
+                         SET scope_label = operation || ' — Deleted Party',
+                             target_party_id = NULL,
+                             notes = ''
+                         WHERE target_party_id = ?1",
+                        [&cid],
+                    )?;
                     del_party_count += 1;
                 }
+                tx.execute(
+                    "DELETE FROM audit_log
+                     WHERE entity_type = 'transaction'
+                       AND log_category = 'OPERATIONAL'
+                       AND action = 'TX_EDITED'
+                       AND entity_id IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.id = audit_log.entity_id)
+                       AND NOT EXISTS (SELECT 1 FROM statutory_archived_transactions s WHERE s.id = audit_log.entity_id)",
+                    [],
+                )?;
             }
             "DELETE_RECORDS_BEFORE_DATE" => {
                 let cutoff = parsed_req.cutoff_date.as_deref().unwrap();
@@ -2824,6 +2906,16 @@ pub fn execute_cleanup(
             )));
         }
 
+        let audit_scope_label = if op == "PERMANENT_DELETE_CUSTOMER" {
+            "Permanently Delete Party — Deleted Party".to_string()
+        } else {
+            preview_check.scope_label.clone()
+        };
+        let audit_target_party_id = if op == "PERMANENT_DELETE_CUSTOMER" {
+            None
+        } else {
+            parsed_req.customer_id.clone()
+        };
         tx.execute(
             "INSERT INTO data_cleanup_audit (
                 id, operation, scope_label, target_party_id, cutoff_date, period_key,
@@ -2834,8 +2926,8 @@ pub fn execute_cleanup(
             params![
                 audit_id,
                 op,
-                preview_check.scope_label,
-                parsed_req.customer_id,
+                audit_scope_label,
+                audit_target_party_id,
                 parsed_req.cutoff_date,
                 parsed_req.period_key,
                 del_tx_count + del_exp_count + del_party_count,

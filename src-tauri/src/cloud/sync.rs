@@ -1169,7 +1169,7 @@ fn run_cloud_sync_locked(
             }
         };
         if settings.include_attachments {
-            let _ = backup::apply_backup_retention(&state.paths);
+            let _ = backup::enforce_managed_retention(&state.paths);
         }
         (local_entry, remote_name, enc_path, enc_summary)
     };

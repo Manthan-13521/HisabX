@@ -87,6 +87,7 @@ export function DateInput({
         id={id}
         type="text"
         inputMode="numeric"
+        data-hisab-date-input="true"
         required={required}
         disabled={disabled}
         aria-label={ariaLabel}

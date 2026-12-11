@@ -74,6 +74,36 @@ pub fn companies_act_eight_fy_cutoff_date(today_ist: NaiveDate) -> String {
         .to_string()
 }
 
+/// Estimates the inclusive retention date for a statutory transaction under the
+/// configured entity/GST policy. This is metadata, not authorization to purge.
+pub fn statutory_retention_until_for_tx_date(
+    tx_date: &str,
+    entity_type: &str,
+    gst_reg: &str,
+) -> Option<String> {
+    let d = NaiveDate::parse_from_str(tx_date.trim(), "%Y-%m-%d").ok()?;
+    let fy_end_year = indian_fy_end_for_date(d).year();
+    let gst_until = if !gst_reg.eq_ignore_ascii_case("UNREGISTERED") {
+        NaiveDate::from_ymd_opt(fy_end_year + 6, 12, 31).map(|dt| dt.format("%Y-%m-%d").to_string())
+    } else {
+        None
+    };
+    let comp_until = if matches!(entity_type, "PRIVATE_LIMITED" | "COMPANY" | "LLP") {
+        NaiveDate::from_ymd_opt(fy_end_year + 8, 3, 31).map(|dt| dt.format("%Y-%m-%d").to_string())
+    } else {
+        None
+    };
+    let combined = match (gst_until, comp_until) {
+        (Some(g), Some(c)) => Some(if g > c { g } else { c }),
+        (Some(g), None) => Some(g),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    };
+    combined.or_else(|| {
+        NaiveDate::from_ymd_opt(fy_end_year + 6, 12, 31).map(|dt| dt.format("%Y-%m-%d").to_string())
+    })
+}
+
 pub fn get_retention_policy_snapshot(conn: &Connection) -> AppResult<RetentionPolicySnapshot> {
     let (entity_type, gst_reg): (String, String) = conn
         .query_row(

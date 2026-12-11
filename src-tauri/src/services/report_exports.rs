@@ -867,6 +867,9 @@ pub fn export_expenses_register_pdf(
         ]);
     }
 
+    let total_all_paise = resp.total_amount_paise + resp.historical_total_amount_paise;
+    let total_paid_paise = resp.paid_amount_paise + resp.historical_paid_amount_paise;
+    let total_entries = resp.total_count + resp.historical_count;
     let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     Ok(render_pdf_report(PdfReportSpec {
         filename: format!("hisab_expenses_register_{}.pdf", Utc::now().format("%Y%m%d")),
@@ -877,13 +880,13 @@ pub fn export_expenses_register_pdf(
         generated_at: Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
         summary_lines: vec![format!(
             "Entries: {} | Total Expenses: {} | Paid: {} | Unpaid: {}",
-            resp.total_count,
-            format_inr_plain(resp.total_amount_paise),
-            format_inr_plain(resp.paid_amount_paise),
+            total_entries,
+            format_inr_plain(total_all_paise),
+            format_inr_plain(total_paid_paise),
             format_inr_plain(resp.unpaid_amount_paise),
         )],
         sections: vec![PdfSection {
-            heading: format!("Expenses ({} records)", resp.expenses.len()),
+            heading: format!("Expenses ({} active, {} total)", resp.expenses.len(), total_entries),
             cols: vec![
                 PdfCol { header: "Date", x_mm: 12.0, max_chars: 11, bold: false },
                 PdfCol { header: "Category", x_mm: 30.0, max_chars: 16, bold: true },
@@ -896,12 +899,12 @@ pub fn export_expenses_register_pdf(
             rows,
             totals: Some(vec![
                 "TOTAL".into(),
-                format!("{} items", resp.total_count),
-                format!("Paid: {}", format_num_inr(resp.paid_amount_paise)),
+                format!("{} items", total_entries),
+                format!("Paid: {}", format_num_inr(total_paid_paise)),
                 format!("Unpaid: {}", format_num_inr(resp.unpaid_amount_paise)),
                 "".into(),
                 "".into(),
-                format_num_inr(resp.total_amount_paise),
+                format_num_inr(total_all_paise),
             ]),
             empty_note: "No business expenses matched the selected filters.",
         }],
@@ -928,6 +931,8 @@ pub fn export_expenses_register_xlsx(
             XlsxCell::Text(e.notes.clone()),
         ]);
     }
+    let total_all_paise = resp.total_amount_paise + resp.historical_total_amount_paise;
+    let total_paid_paise = resp.paid_amount_paise + resp.historical_paid_amount_paise;
     let period = format_period_label(filter.start_date.as_deref(), filter.end_date.as_deref());
     render_xlsx_report(
         format!("hisab_expenses_register_{}.xlsx", Utc::now().format("%Y%m%d")),
@@ -937,8 +942,8 @@ pub fn export_expenses_register_xlsx(
             subtitle: format!(
                 "Period: {} | Total: {} | Paid: {} | Unpaid: {}",
                 period,
-                format_inr_plain(resp.total_amount_paise),
-                format_inr_plain(resp.paid_amount_paise),
+                format_inr_plain(total_all_paise),
+                format_inr_plain(total_paid_paise),
                 format_inr_plain(resp.unpaid_amount_paise)
             ),
             widths: vec![13.0, 20.0, 34.0, 20.0, 12.0, 10.0, 16.0, 26.0],
@@ -956,14 +961,14 @@ pub fn export_expenses_register_xlsx(
             totals: Some(vec![
                 XlsxCell::Text("TOTAL".into()),
                 XlsxCell::Text("".into()),
-                XlsxCell::Text(format!("Paid: {}", format_inr_plain(resp.paid_amount_paise))),
+                XlsxCell::Text(format!("Paid: {}", format_inr_plain(total_paid_paise))),
                 XlsxCell::Text(format!(
                     "Unpaid: {}",
                     format_inr_plain(resp.unpaid_amount_paise)
                 )),
                 XlsxCell::Text("".into()),
                 XlsxCell::Text("".into()),
-                XlsxCell::InrPaise(resp.total_amount_paise),
+                XlsxCell::InrPaise(total_all_paise),
                 XlsxCell::Text("".into()),
             ]),
             empty_note: "No business expenses matched.",
@@ -1612,8 +1617,8 @@ pub fn export_analysis_pdf(
     if include_all || section == "expenses" {
         let expense = &data.expense_summary;
         let mut rows = vec![
-            vec!["Total Expenses".into(), format_num_inr(expense.total_amount_paise)],
-            vec!["Paid Expenses".into(), format_num_inr(expense.paid_amount_paise)],
+            vec!["Total Expenses".into(), format_num_inr(expense.total_amount_paise + expense.historical_total_amount_paise)],
+            vec!["Paid Expenses".into(), format_num_inr(expense.paid_amount_paise + expense.historical_paid_amount_paise)],
             vec!["Unpaid Expenses".into(), format_num_inr(expense.unpaid_amount_paise)],
         ];
         for (category, amount) in &pnl.expense_breakdown {
@@ -1851,8 +1856,8 @@ pub fn export_analysis_xlsx(
                 widths: vec![38.0, 18.0],
                 headers: vec!["Expense Line", "Amount (INR)"],
                 rows: vec![
-                    vec![XlsxCell::Text("Total Expenses".into()), XlsxCell::InrPaise(data.expense_summary.total_amount_paise)],
-                    vec![XlsxCell::Text("Paid Expenses".into()), XlsxCell::InrPaise(data.expense_summary.paid_amount_paise)],
+                    vec![XlsxCell::Text("Total Expenses".into()), XlsxCell::InrPaise(data.expense_summary.total_amount_paise + data.expense_summary.historical_total_amount_paise)],
+                    vec![XlsxCell::Text("Paid Expenses".into()), XlsxCell::InrPaise(data.expense_summary.paid_amount_paise + data.expense_summary.historical_paid_amount_paise)],
                     vec![XlsxCell::Text("Unpaid Expenses".into()), XlsxCell::InrPaise(data.expense_summary.unpaid_amount_paise)],
                 ],
                 totals: None, empty_note: "No expenses in period.",
