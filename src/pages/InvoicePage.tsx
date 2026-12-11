@@ -19,10 +19,10 @@ import {
 } from "../lib/ipc";
 import { useAuth } from "../lib/auth";
 import { runTrackedExport } from "../lib/downloads";
-import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
-import { ProductSearchSelect } from "../components/ProductSearchSelect";
-import { DateInput } from "../components/DateInput";
-import { PaginationBar } from "../components/PaginationBar";
+import { CustomerSearchSelect } from "../components/common/CustomerSearchSelect";
+import { ProductSearchSelect } from "../components/common/ProductSearchSelect";
+import { DateInput } from "../components/common/DateInput";
+import { PaginationBar } from "../components/common/PaginationBar";
 
 interface InvLineDraft {
   key: string;

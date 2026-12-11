@@ -1185,7 +1185,7 @@ fn cloud_restore_blocks_pre_cleanup_generation_on_origin_and_fresh_profile() {
         auth::hash_password,
         services::data_management::{
             execute_cleanup, get_cleanup_generation, preview_cleanup, CleanupExecuteRequest,
-            CleanupPreviewRequest, CONFIRMATION_PHRASE,
+            CleanupPreviewRequest,
         },
     };
     let mock = MockCloudServer::start(MockCloudServerState::default());

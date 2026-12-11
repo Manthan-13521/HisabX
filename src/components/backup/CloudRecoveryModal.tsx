@@ -1,14 +1,14 @@
 import { useState, type FormEvent } from "react";
 import { CloudDownload, KeyRound, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
 import toast from "react-hot-toast";
-import { Modal } from "./Modal";
+import { Modal } from "../common/Modal";
 import {
   formatDateTimeDDMMYYYY,
   ipc,
   parseIpcError,
   type CloudProviderKind,
   type CloudRemoteBackup,
-} from "../lib/ipc";
+} from "../../lib/ipc";
 
 interface CloudRecoveryModalProps {
   open: boolean;

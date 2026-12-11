@@ -31,14 +31,14 @@ import {
 } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
 import { runTrackedExport } from "../lib/downloads";
-import { AttachmentViewer } from "../components/AttachmentViewer";
-import { DateInput } from "../components/DateInput";
-import { Modal } from "../components/Modal";
-import { SaleTransactionModal } from "../components/SaleTransactionModal";
-import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
-import { LedgerTransactionTable } from "../components/LedgerTransactionTable";
-import { PaginationBar } from "../components/PaginationBar";
-import { useDebouncedValue } from "../lib/useDebouncedValue";
+import { AttachmentViewer } from "../components/common/AttachmentViewer";
+import { DateInput } from "../components/common/DateInput";
+import { Modal } from "../components/common/Modal";
+import { SaleTransactionModal } from "../components/transactions/SaleTransactionModal";
+import { PaymentTransactionModal } from "../components/transactions/PaymentTransactionModal";
+import { LedgerTransactionTable } from "../components/transactions/LedgerTransactionTable";
+import { PaginationBar } from "../components/common/PaginationBar";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import {
   releaseGlobalExport,
   tryAcquireGlobalExport,
@@ -48,8 +48,8 @@ import type { LedgerPageCursor } from "../lib/ipc";
 import {
   PartyLedgerCleanupModal,
   type PartyCleanupMode,
-} from "../components/PartyLedgerCleanupModal";
-import { MaintenanceStatusBanner } from "../components/MaintenanceStatusBanner";
+} from "../components/customers/PartyLedgerCleanupModal";
+import { MaintenanceStatusBanner } from "../components/layout/MaintenanceStatusBanner";
 
 export function CustomerDetailPage() {
   const { customerId = "" } = useParams();

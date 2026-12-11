@@ -15,11 +15,11 @@ import {
   todayIST,
   type ProductCatalogItem,
   type TransactionRecord,
-} from "../lib/ipc";
-import { Modal } from "./Modal";
-import { CustomerSearchSelect } from "./CustomerSearchSelect";
-import { ProductSearchSelect } from "./ProductSearchSelect";
-import { DateInput } from "./DateInput";
+} from "../../lib/ipc";
+import { Modal } from "../common/Modal";
+import { CustomerSearchSelect } from "../common/CustomerSearchSelect";
+import { ProductSearchSelect } from "../common/ProductSearchSelect";
+import { DateInput } from "../common/DateInput";
 
 export const STANDARD_UNIT_OPTIONS = [
   "Pcs",

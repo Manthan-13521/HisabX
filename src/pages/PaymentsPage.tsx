@@ -10,14 +10,14 @@ import {
 } from "../lib/ipc";
 import { resolveDatePreset, type DatePresetKey } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
-import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
-import { ExportActionButtons } from "../components/ExportActionButtons";
-import { AttachmentViewer } from "../components/AttachmentViewer";
-import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
-import { TxTypeBadge } from "../components/TxTypeBadge";
-import { DateInput } from "../components/DateInput";
-import { PaginationBar } from "../components/PaginationBar";
-import { useDebouncedValue } from "../lib/useDebouncedValue";
+import { CustomerSearchSelect } from "../components/common/CustomerSearchSelect";
+import { ExportActionButtons } from "../components/common/ExportActionButtons";
+import { AttachmentViewer } from "../components/common/AttachmentViewer";
+import { PaymentTransactionModal } from "../components/transactions/PaymentTransactionModal";
+import { TxTypeBadge } from "../components/common/TxTypeBadge";
+import { DateInput } from "../components/common/DateInput";
+import { PaginationBar } from "../components/common/PaginationBar";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import type { LedgerPageCursor } from "../lib/ipc";
 
 export function PaymentsPage() {

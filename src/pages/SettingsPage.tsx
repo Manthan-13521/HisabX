@@ -16,8 +16,8 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import toast from "react-hot-toast";
-import { CloudBackupSection } from "../components/CloudBackupSection";
-import { Modal } from "../components/Modal";
+import { CloudBackupSection } from "../components/backup/CloudBackupSection";
+import { Modal } from "../components/common/Modal";
 import {
   formatDateTimeDDMMYYYY,
   formatRupees,

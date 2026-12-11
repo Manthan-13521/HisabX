@@ -4,10 +4,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Edit2, Loader2, Lock, Plus, Search, Unlock, Users } from "lucide-react";
 import toast from "react-hot-toast";
 import { formatRupees, ipc, parseIpcError, rupeesToPaise, type CustomerRecord } from "../lib/ipc";
-import { Modal } from "../components/Modal";
-import { ExportActionButtons } from "../components/ExportActionButtons";
-import { PaginationBar } from "../components/PaginationBar";
-import { useDebouncedValue } from "../lib/useDebouncedValue";
+import { Modal } from "../components/common/Modal";
+import { ExportActionButtons } from "../components/common/ExportActionButtons";
+import { PaginationBar } from "../components/common/PaginationBar";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import { useShortcutListener } from "../lib/shortcuts";
 
 export function CustomersPage() {

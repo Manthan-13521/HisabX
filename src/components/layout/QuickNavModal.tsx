@@ -1,8 +1,8 @@
 import { useState, type KeyboardEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { Search } from "lucide-react";
-import { Modal } from "./Modal";
-import { useShortcuts } from "../lib/shortcuts";
+import { Modal } from "../common/Modal";
+import { useShortcuts } from "../../lib/shortcuts";
 
 const DESTINATIONS = [
   { label: "Dashboard", to: "/dashboard", hint: "F11" },

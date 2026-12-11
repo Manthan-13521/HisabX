@@ -21,8 +21,8 @@ import {
   BookOpenCheck,
   Keyboard,
 } from "lucide-react";
-import { useAuth } from "../lib/auth";
-import { useShortcuts } from "../lib/shortcuts";
+import { useAuth } from "../../lib/auth";
+import { useShortcuts } from "../../lib/shortcuts";
 import { CalculatorWidget } from "./CalculatorWidget";
 import { DownloadsDropdown } from "./DownloadsDropdown";
 

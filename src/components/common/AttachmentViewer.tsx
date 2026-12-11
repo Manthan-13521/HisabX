@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Download, FileWarning, FileText, Loader2 } from "lucide-react";
-import { ipc, parseIpcError, type AttachmentPreviewResponse } from "../lib/ipc";
+import { ipc, parseIpcError, type AttachmentPreviewResponse } from "../../lib/ipc";
 import { Modal } from "./Modal";
 
 interface AttachmentViewerProps {

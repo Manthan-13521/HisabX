@@ -2,15 +2,15 @@ import { useEffect, useId, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ShieldAlert } from "lucide-react";
 import toast from "react-hot-toast";
-import { Modal } from "./Modal";
-import { DateInput } from "./DateInput";
+import { Modal } from "../common/Modal";
+import { DateInput } from "../common/DateInput";
 import {
   formatRupees,
   ipc,
   parseIpcError,
   todayIST,
   type CustomerFinancials,
-} from "../lib/ipc";
+} from "../../lib/ipc";
 
 export type PartyCleanupMode = "reset" | "cutoff";
 

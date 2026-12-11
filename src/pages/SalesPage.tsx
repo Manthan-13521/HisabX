@@ -12,13 +12,13 @@ import {
 } from "../lib/ipc";
 import { useAuth } from "../lib/auth";
 import { friendlyTxTypeLabel, resolveDatePreset, txTypeVisuals, type DatePresetKey } from "../lib/ledgerDisplay";
-import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
-import { ExportActionButtons } from "../components/ExportActionButtons";
-import { SaleTransactionModal } from "../components/SaleTransactionModal";
-import { TxTypeBadge } from "../components/TxTypeBadge";
-import { DateInput } from "../components/DateInput";
-import { PaginationBar } from "../components/PaginationBar";
-import { useDebouncedValue } from "../lib/useDebouncedValue";
+import { CustomerSearchSelect } from "../components/common/CustomerSearchSelect";
+import { ExportActionButtons } from "../components/common/ExportActionButtons";
+import { SaleTransactionModal } from "../components/transactions/SaleTransactionModal";
+import { TxTypeBadge } from "../components/common/TxTypeBadge";
+import { DateInput } from "../components/common/DateInput";
+import { PaginationBar } from "../components/common/PaginationBar";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import type { LedgerPageCursor } from "../lib/ipc";
 
 export function SalesPage() {

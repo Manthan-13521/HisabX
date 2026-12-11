@@ -2,8 +2,8 @@ import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Lock, ShieldAlert, Trash2, Unlock } from "lucide-react";
 import toast from "react-hot-toast";
-import { Modal } from "./Modal";
-import { DateInput } from "./DateInput";
+import { Modal } from "../common/Modal";
+import { DateInput } from "../common/DateInput";
 import {
   formatRupees,
   ipc,
@@ -11,7 +11,7 @@ import {
   todayIST,
   type CleanupPreviewRequest,
   type CleanupPreviewResult,
-} from "../lib/ipc";
+} from "../../lib/ipc";
 
 interface Props {
   open: boolean;

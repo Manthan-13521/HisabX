@@ -8,3 +8,4 @@ src-tauri/target/
 *.log
 bench_data/
 .DS_Store
+tsconfig.tsbuildinfo

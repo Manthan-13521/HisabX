@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Calendar } from "lucide-react";
-import { formatDateDDMMYYYY, parseDateToISO } from "../lib/ipc";
+import { formatDateDDMMYYYY, parseDateToISO } from "../../lib/ipc";
 
 interface DateInputProps {
   id?: string;

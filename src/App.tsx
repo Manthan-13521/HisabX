@@ -2,11 +2,11 @@ import { Suspense, lazy, useState } from "react";
 import { HashRouter, Navigate, Route, Routes } from "react-router-dom";
 import { Loader2 } from "lucide-react";
 import { AuthProvider, useAuth } from "./lib/auth";
-import { AppShell } from "./components/AppShell";
+import { AppShell } from "./components/layout/AppShell";
 import { LoginPage, ReplaceDefaultPinPage } from "./pages/LoginPage";
 import { ShortcutsProvider } from "./lib/shortcuts";
-import { ShortcutHelpModal } from "./components/ShortcutHelpModal";
-import { QuickNavModal } from "./components/QuickNavModal";
+import { ShortcutHelpModal } from "./components/layout/ShortcutHelpModal";
+import { QuickNavModal } from "./components/layout/QuickNavModal";
 
 const DashboardPage = lazy(() =>
   import("./pages/DashboardPage").then((m) => ({ default: m.DashboardPage })),

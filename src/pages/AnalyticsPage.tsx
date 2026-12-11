@@ -11,9 +11,9 @@ import {
   type DatePresetKey,
 } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
-import { ExportActionButtons } from "../components/ExportActionButtons";
-import { DateInput } from "../components/DateInput";
-import { SalesTrendsTab } from "../components/SalesTrendsTab";
+import { ExportActionButtons } from "../components/common/ExportActionButtons";
+import { DateInput } from "../components/common/DateInput";
+import { SalesTrendsTab } from "../components/analytics/SalesTrendsTab";
 
 type TabId =
   | "trends"

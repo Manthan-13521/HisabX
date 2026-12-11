@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { BookOpenCheck, CloudDownload, Lock, AlertCircle, ShieldAlert, Loader2 } from "lucide-react";
 import toast from "react-hot-toast";
-import { CloudRecoveryModal } from "../components/CloudRecoveryModal";
+import { CloudRecoveryModal } from "../components/backup/CloudRecoveryModal";
 import { useAuth } from "../lib/auth";
 import { ipc, parseIpcError } from "../lib/ipc";
 

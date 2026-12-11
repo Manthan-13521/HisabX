@@ -14,11 +14,11 @@ import {
   type DuplicatePaymentCheckResult,
   type PaymentMethod,
   type TransactionRecord,
-} from "../lib/ipc";
-import { useAuth } from "../lib/auth";
-import { Modal } from "./Modal";
-import { CustomerSearchSelect } from "./CustomerSearchSelect";
-import { DateInput } from "./DateInput";
+} from "../../lib/ipc";
+import { useAuth } from "../../lib/auth";
+import { Modal } from "../common/Modal";
+import { CustomerSearchSelect } from "../common/CustomerSearchSelect";
+import { DateInput } from "../common/DateInput";
 
 interface PaymentTransactionModalProps {
   open: boolean;

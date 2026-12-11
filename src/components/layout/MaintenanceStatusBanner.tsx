@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, Loader2, RefreshCw } from "lucide-react";
 import toast from "react-hot-toast";
-import { ipc, parseIpcError } from "../lib/ipc";
+import { ipc, parseIpcError } from "../../lib/ipc";
 
 interface Props {
   showWhenIdle?: boolean;

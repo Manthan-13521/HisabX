@@ -20,8 +20,8 @@ import {
   type DatePresetKey,
 } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
-import { TxTypeBadge } from "../components/TxTypeBadge";
-import { DateInput } from "../components/DateInput";
+import { TxTypeBadge } from "../components/common/TxTypeBadge";
+import { DateInput } from "../components/common/DateInput";
 
 export function DashboardPage() {
   const navigate = useNavigate();

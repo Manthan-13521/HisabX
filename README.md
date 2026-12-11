@@ -14,12 +14,12 @@
 
   <p>
     <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.0/Hisab_1.0.0_x64-setup.exe">
-      <img src="https://img.shields.io/badge/Download%20Hisab%20for%20Windows-6.11%20MB%20(.exe)-2563eb?style=for-the-badge&logo=windows&logoColor=white" alt="Download Hisab for Windows" />
+      <img src="https://img.shields.io/badge/Download%20Hisab%20for%20Windows-6.20%20MB%20(.exe)-2563eb?style=for-the-badge&logo=windows&logoColor=white" alt="Download Hisab for Windows" />
     </a>
   </p>
   <p>
     <sub>
-      <strong>~5.82 MiB (6,107,932 bytes)</strong> · Controlled-Pilot Prerelease · Windows 10/11 (64-bit) Installer<br />
+      <strong>6.20 MiB</strong> · Controlled-Pilot Prerelease · Windows 10/11 (64-bit) Installer<br />
       No Git, Rust, Node.js, PowerShell, or coding tools required ·
       <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.0/SHA256SUMS.txt">SHA-256 Checksum</a> ·
       <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.0">Release Notes</a>
@@ -78,10 +78,7 @@ No programming tools or technical setup are required:
 ### System Requirements & Controlled-Pilot Notice
 
 - **Supported OS:** Windows 10 or Windows 11 (64-bit / x64). Edge WebView2 Runtime is built into modern Windows.
-- **Installer Checksum (SHA-256):**
-  ```text
-  5bfb71f7dad5c0bc4e36651c455252ec68313b0cd7dd225df11b0f2d1f268deb  Hisab_1.0.0_x64-setup.exe
-  ```
+- **Installer Checksum (SHA-256):** Always verify against [SHA256SUMS.txt](https://github.com/Manthan-13521/HisabX/releases/download/v1.0.0/SHA256SUMS.txt) on the `v1.0.0` release (`cca5f279f67a69a8395c79f891bff9a4b1cf1297b75ca6e12ed8f1399694f441`).
 - **Unsigned Installer Warning:** This `v1.0.0` installer is currently unsigned (Authenticode code signing is an external release step). Windows SmartScreen may show *"Windows protected your PC"*. Verify the file SHA-256 matches the checksum above, then click **More info -> Run anyway**.
 - **Controlled-Pilot Prerelease Status:** Full accounting, Google Drive, Cloudflare R2, dual-provider sync, and fresh-profile disaster recovery passed live end-to-end testing under Windows 11 ARM x64 emulation. Native bare-metal Intel/AMD Windows PC installation and Authenticode signing remain pending before general public release.
 
@@ -147,5 +144,6 @@ In **Business Settings -> Cloud Backup**:
 - [Developer Build & Test Guide](docs/DEVELOPER_GUIDE.md) — source setup, prerequisites, Cargo/Vitest commands, and project structure
 - [Cloud Backup Setup Guide](docs/CLOUD_BACKUP_SETUP.md) — creating a Google OAuth Desktop client or scoped Cloudflare R2 bucket
 - [Architecture Overview](docs/ARCHITECTURE.md) & [Database Schema](docs/DATABASE_SCHEMA.md)
-- [Smart Data Management & Cloud DR Report](SMART_DATA_MANAGEMENT_REPORT.md) — full live Google Drive, Cloudflare R2, dual-provider, and recovery audit logs
+- [Accounting Logic Audit Report](docs/reports/ACCOUNTING_AUDIT_REPORT.md) — independent double-entry, accrual P&L vs. cash flow, and GST audit
+- [Smart Data Management & Cloud DR Report](docs/reports/SMART_DATA_MANAGEMENT_REPORT.md) — full live Google Drive, Cloudflare R2, dual-provider, and recovery audit logs
 - [Verification & Release Report](docs/VERIFICATION_AND_RELEASE_REPORT.md)

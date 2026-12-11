@@ -23,8 +23,8 @@ import {
   showDownloadEntryInFolder,
   syncRecentDownloads,
   useDownloadsStore,
-} from "../lib/downloads";
-import { parseIpcError, type DownloadEntry } from "../lib/ipc";
+} from "../../lib/downloads";
+import { parseIpcError, type DownloadEntry } from "../../lib/ipc";
 
 function FileTypeIcon({ filename, mimeType }: { filename: string; mimeType: string }) {
   const lower = filename.toLowerCase();

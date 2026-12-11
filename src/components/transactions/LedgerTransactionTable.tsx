@@ -6,9 +6,9 @@ import {
   formatRupees,
   formatTime12hIST,
   type TransactionRecord,
-} from "../lib/ipc";
-import { buildLedgerDisplayRows, type LedgerDisplayRow } from "../lib/ledgerDisplay";
-import { TxTypeBadge } from "./TxTypeBadge";
+} from "../../lib/ipc";
+import { buildLedgerDisplayRows, type LedgerDisplayRow } from "../../lib/ledgerDisplay";
+import { TxTypeBadge } from "../common/TxTypeBadge";
 
 export interface EntryRowMeta {
   entrySeq: number;

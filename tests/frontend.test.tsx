@@ -4,12 +4,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { ReactElement } from "react";
 
-import { AppShell } from "../src/components/AppShell";
-import { ExportActionButtons } from "../src/components/ExportActionButtons";
-import { Modal } from "../src/components/Modal";
-import { PaymentTransactionModal } from "../src/components/PaymentTransactionModal";
-import { QuickNavModal } from "../src/components/QuickNavModal";
-import { ShortcutHelpModal } from "../src/components/ShortcutHelpModal";
+import { AppShell } from "../src/components/layout/AppShell";
+import { ExportActionButtons } from "../src/components/common/ExportActionButtons";
+import { Modal } from "../src/components/common/Modal";
+import { PaymentTransactionModal } from "../src/components/transactions/PaymentTransactionModal";
+import { QuickNavModal } from "../src/components/layout/QuickNavModal";
+import { ShortcutHelpModal } from "../src/components/layout/ShortcutHelpModal";
 import { DashboardPage } from "../src/pages/DashboardPage";
 import { EntryPage } from "../src/pages/EntryPage";
 import { CustomersPage } from "../src/pages/CustomersPage";
@@ -23,7 +23,7 @@ import * as invoiceExports from "../src/lib/ipc";
 import { AnalyticsPage } from "../src/pages/AnalyticsPage";
 import { SettingsPage } from "../src/pages/SettingsPage";
 import { LoginPage } from "../src/pages/LoginPage";
-import { MaintenanceStatusBanner } from "../src/components/MaintenanceStatusBanner";
+import { MaintenanceStatusBanner } from "../src/components/layout/MaintenanceStatusBanner";
 import { ShortcutsProvider } from "../src/lib/shortcuts";
 import {
   beginDownloadJob,
@@ -1411,8 +1411,8 @@ it("waits for a refreshed invoice number after saving an automatically numbered 
 });
 
 it("renders Backup Settings toggle, Once daily cadence, live Storage Usage, and AttachmentViewer unavailable fallback", async () => {
-  const { CloudBackupSection } = await import("../src/components/CloudBackupSection");
-  const { AttachmentViewer } = await import("../src/components/AttachmentViewer");
+  const { CloudBackupSection } = await import("../src/components/backup/CloudBackupSection");
+  const { AttachmentViewer } = await import("../src/components/common/AttachmentViewer");
 
   let currentIncludeAttachments = true;
   const baseImpl = invokeMock.getMockImplementation()!;

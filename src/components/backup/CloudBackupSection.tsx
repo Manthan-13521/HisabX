@@ -15,9 +15,9 @@ import {
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { CloudRecoveryModal } from "./CloudRecoveryModal";
-import { MaintenanceStatusBanner } from "../components/MaintenanceStatusBanner";
-import { formatDateTimeDDMMYYYY, ipc, parseIpcError, type CloudProviderStatusView } from "../lib/ipc";
-import { useAuth } from "../lib/auth";
+import { MaintenanceStatusBanner } from "../layout/MaintenanceStatusBanner";
+import { formatDateTimeDDMMYYYY, ipc, parseIpcError, type CloudProviderStatusView } from "../../lib/ipc";
+import { useAuth } from "../../lib/auth";
 
 function formatStorageSize(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 MB";

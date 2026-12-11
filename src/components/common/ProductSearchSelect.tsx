@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, Clock, PackageCheck } from "lucide-react";
-import { formatRupees, ipc, type ProductCatalogItem } from "../lib/ipc";
+import { formatRupees, ipc, type ProductCatalogItem } from "../../lib/ipc";
 
 interface ProductSearchSelectProps {
   value: string;

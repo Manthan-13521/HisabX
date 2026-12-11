@@ -18,15 +18,15 @@ import {
   parseIpcError,
   type TransactionRecord,
 } from "../lib/ipc";
-import { AttachmentViewer } from "../components/AttachmentViewer";
-import { Modal } from "../components/Modal";
-import { SaleTransactionModal } from "../components/SaleTransactionModal";
-import { PaymentTransactionModal } from "../components/PaymentTransactionModal";
-import { PaginationBar } from "../components/PaginationBar";
+import { AttachmentViewer } from "../components/common/AttachmentViewer";
+import { Modal } from "../components/common/Modal";
+import { SaleTransactionModal } from "../components/transactions/SaleTransactionModal";
+import { PaymentTransactionModal } from "../components/transactions/PaymentTransactionModal";
+import { PaginationBar } from "../components/common/PaginationBar";
 import {
   LedgerTransactionTable,
   type EntryRowMeta,
-} from "../components/LedgerTransactionTable";
+} from "../components/transactions/LedgerTransactionTable";
 
 export function EntryPage() {
   const navigate = useNavigate();

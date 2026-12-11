@@ -19,7 +19,7 @@ import {
   ipc,
   type SalesTrendBucket,
   type SalesTrendGranularity,
-} from "../lib/ipc";
+} from "../../lib/ipc";
 
 const GRANULARITIES: { id: SalesTrendGranularity; label: string }[] = [
   { id: "daily", label: "Daily" },

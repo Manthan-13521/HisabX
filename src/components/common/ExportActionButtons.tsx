@@ -1,13 +1,13 @@
 import { useState } from "react";
 import { FileSpreadsheet, FileText } from "lucide-react";
 import toast from "react-hot-toast";
-import { parseIpcError, type ExportResult } from "../lib/ipc";
-import { runTrackedExport } from "../lib/downloads";
+import { parseIpcError, type ExportResult } from "../../lib/ipc";
+import { runTrackedExport } from "../../lib/downloads";
 import {
   releaseGlobalExport,
   tryAcquireGlobalExport,
   useGlobalExportActive,
-} from "../lib/exportLock";
+} from "../../lib/exportLock";
 
 interface ExportActionButtonsProps {
   onExport: (kind: "xlsx" | "pdf") => Promise<ExportResult>;

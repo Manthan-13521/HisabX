@@ -24,12 +24,12 @@ import {
 } from "../lib/ipc";
 import { resolveDatePreset, type DatePresetKey } from "../lib/ledgerDisplay";
 import { useAuth } from "../lib/auth";
-import { Modal } from "../components/Modal";
-import { ExportActionButtons } from "../components/ExportActionButtons";
-import { AttachmentViewer } from "../components/AttachmentViewer";
-import { DateInput } from "../components/DateInput";
-import { PaginationBar } from "../components/PaginationBar";
-import { useDebouncedValue } from "../lib/useDebouncedValue";
+import { Modal } from "../components/common/Modal";
+import { ExportActionButtons } from "../components/common/ExportActionButtons";
+import { AttachmentViewer } from "../components/common/AttachmentViewer";
+import { DateInput } from "../components/common/DateInput";
+import { PaginationBar } from "../components/common/PaginationBar";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 export function ExpensesPage() {
   const [searchParams, setSearchParams] = useSearchParams();

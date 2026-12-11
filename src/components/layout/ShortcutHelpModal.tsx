@@ -1,6 +1,6 @@
 import { Keyboard } from "lucide-react";
-import { Modal } from "./Modal";
-import { useShortcuts } from "../lib/shortcuts";
+import { Modal } from "../common/Modal";
+import { useShortcuts } from "../../lib/shortcuts";
 
 export function ShortcutHelpModal() {
   const { bindings, helpOpen, setHelpOpen } = useShortcuts();

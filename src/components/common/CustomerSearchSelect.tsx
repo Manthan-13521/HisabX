@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Search, X, ChevronDown } from "lucide-react";
-import { ipc, type CustomerRecord } from "../lib/ipc";
+import { ipc, type CustomerRecord } from "../../lib/ipc";
 
 interface CustomerSearchSelectProps {
   value: string;

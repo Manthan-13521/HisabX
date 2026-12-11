@@ -85,12 +85,14 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 ## 6. Project Structure & Documentation
 
-- `src/` — React + TypeScript frontend (`pages/`, `components/`, `lib/`)
-- `src-tauri/` — Rust backend (`src/services/`, `src/cloud/`, `src/db.rs`, `tests/`)
-- `tests/` — Vitest frontend test suites
+- `src/` — React + TypeScript frontend (`pages/`, `components/{analytics,backup,common,customers,layout,payroll,transactions}/`, `hooks/`, `lib/`)
+- `src-tauri/` — Rust backend (`src/services/`, `src/cloud/`, `src/db.rs`, `migrations/`, `tests/`)
+- `tests/` — Vitest frontend test suites & PDF reference fixtures
+- `docs/` — guides, GitHub Pages site, and reports (`docs/reports/`)
 - [Architecture Overview](ARCHITECTURE.md)
 - [Database Schema](DATABASE_SCHEMA.md)
 - [Cloud Backup Setup](CLOUD_BACKUP_SETUP.md)
 - [Reuse & Exclusion Inventory](REUSE_AND_EXCLUSION_INVENTORY.md)
 - [Verification & Release Report](VERIFICATION_AND_RELEASE_REPORT.md)
-- [Smart Data Management & Cloud DR Report](../SMART_DATA_MANAGEMENT_REPORT.md)
+- [Accounting Logic Audit Report](reports/ACCOUNTING_AUDIT_REPORT.md)
+- [Smart Data Management & Cloud DR Report](reports/SMART_DATA_MANAGEMENT_REPORT.md)

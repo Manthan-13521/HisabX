@@ -28,10 +28,10 @@ import {
   type PayrollRegisterWorkerRow,
 } from "../lib/ipc";
 import { useAuth } from "../lib/auth";
-import { Modal } from "../components/Modal";
-import { ManageWorkerRecordsModal } from "../components/ManageWorkerRecordsModal";
-import { ExportActionButtons } from "../components/ExportActionButtons";
-import { useDebouncedValue } from "../lib/useDebouncedValue";
+import { Modal } from "../components/common/Modal";
+import { ManageWorkerRecordsModal } from "../components/payroll/ManageWorkerRecordsModal";
+import { ExportActionButtons } from "../components/common/ExportActionButtons";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import {
   BulkAttendanceModal,
   GiveAdvanceModal,

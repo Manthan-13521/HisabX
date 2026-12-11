@@ -25,7 +25,6 @@ use hisab_desktop_lib::{
         data_management::{
             execute_cleanup, expected_confirmation_phrase, get_cleanup_generation, preview_cleanup,
             toggle_customer_legal_hold, CleanupExecuteRequest, CleanupPreviewRequest,
-            CONFIRMATION_PHRASE,
         },
         engine::post_sale,
         expenses::create_expense,
