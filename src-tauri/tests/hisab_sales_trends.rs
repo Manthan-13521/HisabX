@@ -467,6 +467,7 @@ fn sales_trends_migration_v12_to_v13_and_backup_restore() {
         let pre_cust = get_customer_detail(conn, &cust.id).unwrap();
 
         // Simulate Schema v12 database state before v13 migration
+        conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql")).unwrap();
         conn.execute_batch(
             "DROP TABLE IF EXISTS sales_daily_summaries;
              DROP TRIGGER payment_rollup_insert;

@@ -42,76 +42,52 @@ pub fn get_dashboard_stats(
     filter: &DateRangeFilter,
 ) -> AppResult<DashboardStatsResponse> {
     let (sms, ems) = date_bounds(filter)?;
-    let mut tx_clauses = vec![
-        "is_reversed = 0".to_string(),
-        "doc_kind != 'REVERSAL'".to_string(),
-    ];
-    let mut binds: Vec<i64> = Vec::new();
+    let mut bounds = Vec::new();
+    let mut binds = Vec::new();
     if let Some(s) = sms {
+        bounds.push(">=");
         binds.push(s);
-        tx_clauses.push(format!("tx_date_epoch_ms >= ?{}", binds.len()));
     }
     if let Some(e) = ems {
+        bounds.push("<");
         binds.push(e);
-        tx_clauses.push(format!("tx_date_epoch_ms < ?{}", binds.len()));
     }
-    let tx_where = tx_clauses.join(" AND ");
-
+    let where_for = |column: &str| {
+        if bounds.is_empty() {
+            String::new()
+        } else {
+            let clauses = bounds.iter().enumerate()
+                .map(|(index, op)| format!("{column} {op} ?{}", index + 1))
+                .collect::<Vec<_>>();
+            format!("WHERE {}", clauses.join(" AND "))
+        }
+    };
+    let active_where = where_for("bucket_epoch_ms");
+    let historical_where = where_for("summary_date_epoch_ms");
     let (
-        active_sales_sent,
-        active_products_received,
-        active_payments_received,
-        active_payments_given,
+        total_sales_sent_paise,
+        total_products_received_paise,
+        payments_received_paise,
+        payments_given_paise,
     ): (i64, i64, i64, i64) = conn.query_row(
         &format!(
-            "SELECT
-                COALESCE(SUM(CASE
-                    WHEN category = 'SALE' AND transaction_type = 'sent' THEN subtotal_paise
-                    WHEN category = 'SALE' AND transaction_type = 'received' AND received_kind = 'SALES_RETURN' THEN -subtotal_paise
-                    ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'received' THEN amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE
-                    WHEN category = 'PAYMENT' AND transaction_type = 'received' THEN amount_paise
-                    WHEN category = 'SALE' AND transaction_type = 'sent' THEN paid_amount_paise
-                    ELSE 0 END), 0),
-                COALESCE(SUM(CASE
-                    WHEN category = 'PAYMENT' AND transaction_type IN ('paid', 'sent') THEN amount_paise
-                    WHEN category = 'SALE' AND transaction_type = 'received' THEN paid_amount_paise
-                    ELSE 0 END), 0)
-             FROM transactions WHERE {tx_where}"
+            "SELECT COALESCE(SUM(sent), 0), COALESCE(SUM(received), 0),
+                    COALESCE(SUM(paid_in), 0), COALESCE(SUM(paid_out), 0)
+             FROM (
+                 SELECT SUM(sales_sent_paise) AS sent, SUM(products_received_paise) AS received,
+                        SUM(payments_received_paise) AS paid_in, SUM(payments_given_paise) AS paid_out
+                 FROM dashboard_daily_totals {active_where}
+                 UNION ALL
+                 SELECT SUM(sales_sent_subtotal_paise - sales_returns_subtotal_paise),
+                        SUM(products_received_amount_paise),
+                        SUM(payments_received_paise + sales_sent_paid_paise),
+                        SUM(payments_given_paise + products_received_paid_paise)
+                 FROM historical_tx_daily_summaries {historical_where}
+             )"
         ),
         rusqlite::params_from_iter(binds.iter()),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-
-    let mut hist_clauses = vec!["1=1".to_string()];
-    let mut hist_binds: Vec<i64> = Vec::new();
-    if let Some(s) = sms {
-        hist_binds.push(s);
-        hist_clauses.push(format!("summary_date_epoch_ms >= ?{}", hist_binds.len()));
-    }
-    if let Some(e) = ems {
-        hist_binds.push(e);
-        hist_clauses.push(format!("summary_date_epoch_ms < ?{}", hist_binds.len()));
-    }
-    let (hist_sales_sent, hist_products_received, hist_payments_received, hist_payments_given): (i64, i64, i64, i64) = conn.query_row(
-        &format!(
-            "SELECT
-                COALESCE(SUM(sales_sent_subtotal_paise - sales_returns_subtotal_paise), 0),
-                COALESCE(SUM(products_received_amount_paise), 0),
-                COALESCE(SUM(payments_received_paise + sales_sent_paid_paise), 0),
-                COALESCE(SUM(payments_given_paise + products_received_paid_paise), 0)
-             FROM historical_tx_daily_summaries WHERE {}",
-            hist_clauses.join(" AND ")
-        ),
-        rusqlite::params_from_iter(hist_binds.iter()),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
-
-    let total_sales_sent_paise = active_sales_sent + hist_sales_sent;
-    let total_products_received_paise = active_products_received + hist_products_received;
-    let payments_received_paise = active_payments_received + hist_payments_received;
-    let payments_given_paise = active_payments_given + hist_payments_given;
 
     let (total_receivables_paise, total_payables_paise): (i64, i64) = conn.query_row(
         "SELECT

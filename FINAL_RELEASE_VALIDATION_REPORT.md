@@ -550,3 +550,37 @@ The repeated Dashboard and Health series each used seven samples on a migrated s
 | Signed Windows binary | Provide an authorized code-signing identity and signing environment for the final verified executable and installer. |
 
 The checkpoint records the provider-dependent control states, remaining command variants, and measured latency gaps. Native installer acceptance, live cloud recovery and signing also remain commercial release gates.
+
+
+## 27. Schema v17 targeted performance closure
+
+Started from `2945057` and reused the captured synthetic 3M-row snapshot. The earlier 20-year, large archive and full Windows coverage campaigns retain their existing evidence. Dedicated payroll testing remained outside this pass.
+
+- Schema v17 keeps exact IST-day Dashboard contributions and physical transaction counts in one small table. Inserts, edits, reversals and deletes update that table in the same SQLite transaction. The Dashboard still includes historical summaries and the existing exact expense and cash calculations.
+- Payments exact product matching now starts with an indexed list of qualifying items and deduplicates transaction IDs. For ordinary first-page Sales and Payments substring searches, SQL calculates totals and page IDs together across party names, notes, references and item names. Wildcards, later pages, exports and other filters retain the normal exact query path. Collection is capped at 150,000 distinct candidates, with the normal path used above the cap.
+- Accounting, deletion protection and compatible backup recovery passed the affected regression suites.
+
+### Measured results
+
+Mac backend timings on the identical 3M active records. The final series includes the first sample in each seven-sample nearest-rank P95. Dashboard and System Health SQLite cache clearing runs before the timer. Operating-system file caches are outside that control. The checked search results contained 120,000 Sales matches and 6,000,000,000 paise, plus 8,000 Payments party matches and 200,000,000 paise. The exact product benchmark searches for a name with zero matches. Separate regressions cover real product matches, duplicate lines, inline settlements, long notes, high-cardinality terms, reversed records, wildcards and cursor navigation.
+
+| Operation | Prior P95 | Final P50 | Final P95 | Target | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| First Dashboard computation | 20.338 ms | 0.441 ms | 8.911 ms | <10 ms | PASS |
+| First System Health request | 520.101 ms | 2.844 ms | 6.107 ms | <100 ms | PASS |
+| Payments exact product filter | 2,947.440 ms | 0.188 ms | 2.012 ms | <500 ms | PASS |
+| Payments party-name substring | 25,360.313 ms | 136.851 ms | 479.304 ms | <500 ms | PASS |
+| Sales broad substring | 30,674.439 ms | 288.464 ms | 596.984 ms | <300 ms | FAIL |
+
+Unfiltered Payments measured 3.447 ms P95. The useful alternatives were a bounded covering-index search and the existing reference index. Experiments with scans and joins that started from transactions were slower. In the SQL-only seven-sample comparisons, an unrestricted sorted merge reached 284.048 ms P95 on a warmed fixture and the per-source bounded merge reached 306.920 ms. The unrestricted plan can sort millions of IDs before applying its limit. The candidate retains bounded collection and the original exact fallback for very large matches. These SQL-only results are separate from the full register measurements above.
+
+The v17 derived structures use 232.50 MiB, about 5.82% of the captured database size. The Dashboard table accounts for 96 KiB. The Mac startup migration from the captured v15 data through v17 took 169.36 seconds, including the pre-migration safety snapshot. On the alternating 20,000-row write fixture, median time was 1045.7 ms before the additional v17 structures and 1180.4 ms with them. Checkpointed file growth on that fixture was 28.91 and 30.75 MiB respectively. These growth values describe retained pages after checkpoint and do not measure physical WAL writes.
+
+### Regression and installer
+
+- 73 Rust tests passed across 14 targeted suites. A separate three-test storage run confirmed v17 migration rollback after an injected schema conflict and exact restoration of a v16 backup. TypeScript and all 46 frontend tests passed.
+- Windows 11 ARM under x64 emulation passed fresh setup, upgrade from the verified v16 payload, exact migrated sale and payment searches, session invalidation during restore, wrong-PIN preservation, exact managed restore and uninstall. The final extracted payload displayed 16,035 paise receivable and exactly three financial records after restore.
+- The unsigned Windows x64 MSVC NSIS installer passed archive integrity, AMD64 PE architecture, ProductVersion `1.0.0` and installed checksum verification. Installer SHA-256 `e015364d4449db5a069f612d5f6d591b06097df62b6c5ff3fc913965cb223706`, 6,516,964 bytes. Payload SHA-256 `0e8a184815ee5b77770ee2c6c01e7ade87ad322b8489e2b562521c75c4d38dcf`.
+- Supporting evidence is under `work/hisab-perf-closure`. Windows evidence SHA-256 `3eee675b39a5d78ea520834e3b8d9f8123fe71afd35887b4629d4063d6a0e298`. The disposable guest workspace and its 3 tasks were removed. The existing synthetic reference snapshot was reused read-only.
+
+**NO-GO for commercial release.** Broad Sales substring search remains above its local latency target. Native Intel/AMD Windows acceptance, live isolated Google Drive and Cloudflare R2 recovery, and Windows signing remain blocked by external prerequisites. The published controlled-pilot assets were preserved.

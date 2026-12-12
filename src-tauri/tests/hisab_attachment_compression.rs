@@ -155,6 +155,7 @@ fn schema_seven_backup_restores_without_rewriting_legacy_attachment() {
     let (path, id) = state.with_conn(|conn| {
         let att = storage::store_attachment_from_base64(conn, &state.paths, "legacy.png", &STANDARD.encode(&original), true)?;
         conn.execute("UPDATE attachments SET status='COMMITTED' WHERE id=?1", [&att.id])?;
+        conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql"))?;
         conn.execute_batch(
             "DROP TABLE attachment_upload_fingerprints;
              ALTER TABLE cloud_backup_settings DROP COLUMN include_attachments;

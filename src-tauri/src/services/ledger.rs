@@ -751,6 +751,37 @@ fn transaction_from(filter: &TransactionFilter) -> &'static str {
     }
 }
 
+/// Start with an indexed item lookup so selective product filters never scan
+/// unrelated payment or sale rows. A sale can contain the same item more than once.
+fn transaction_input(filter: &TransactionFilter) -> AppResult<(String, String, Vec<SqlValue>)> {
+    let product = if let Some(id) = filter.product_id.as_deref() {
+        Some(("product_id", id.trim()))
+    } else {
+        filter.product_name.as_deref().map(|name| ("LOWER(name)", name.trim()))
+    };
+    if let Some((column, product)) = product.filter(|(_, value)| !value.is_empty()) {
+        let mut row_filter = filter.clone();
+        row_filter.product_id = None;
+        row_filter.product_name = None;
+        let (where_sql, mut binds) = build_transaction_where_clause(&row_filter)?;
+        binds.push(SqlValue::Text(product.to_owned()));
+        let index = binds.len();
+        let value = if column == "product_id" {
+            format!("?{index}")
+        } else {
+            format!("LOWER(?{index})")
+        };
+        let from_sql = format!(
+            "FROM (SELECT DISTINCT transaction_id FROM transaction_items WHERE {column} = {value})
+             AS items CROSS JOIN transactions t ON t.id = items.transaction_id"
+        );
+        Ok((from_sql, where_sql, binds))
+    } else {
+        let (where_sql, binds) = build_transaction_where_clause(filter)?;
+        Ok((transaction_from(filter).to_owned(), where_sql, binds))
+    }
+}
+
 pub fn list_transactions(
     conn: &Connection,
     filter: &TransactionFilter,
@@ -782,15 +813,16 @@ fn query_transactions(
         (page, limit, crate::services::calc_page_offset(page, limit)?)
     };
 
-    let (where_sql, mut bind_vals) = build_transaction_where_clause(filter)?;
-    let from_sql = if let Some(ids) = matching_ids {
-        bind_vals.push(SqlValue::Text(ids.to_owned()));
-        format!(
+    let (from_sql, where_sql, bind_vals) = if let Some(ids) = matching_ids {
+        let (where_sql, mut binds) = build_transaction_where_clause(filter)?;
+        binds.push(SqlValue::Text(ids.to_owned()));
+        let from_sql = format!(
             "FROM json_each(?{}) matches CROSS JOIN transactions t ON t.id = matches.value",
-            bind_vals.len()
-        )
+            binds.len()
+        );
+        (from_sql, where_sql, binds)
     } else {
-        transaction_from(filter).to_owned()
+        transaction_input(filter)?
     };
     let total: i64 = if let Some(t) = known_total {
         t
@@ -976,6 +1008,109 @@ pub(crate) fn sales_register_for_export(
     sales_register(conn, filter, true)
 }
 
+enum ActiveRegister {
+    Sales,
+    Payments,
+}
+
+struct ActiveSearchPage {
+    ids: String,
+    count: i64,
+    first_total: i64,
+    second_total: i64,
+    first_count: i64,
+    second_count: i64,
+}
+
+/// Look up the first chronological page and totals in a single SQLite snapshot.
+/// Other filters, SQL LIKE wildcards, later pages and exports keep their normal path.
+fn active_search_page(
+    conn: &Connection,
+    filter: &TransactionFilter,
+    all_matches: bool,
+    register: ActiveRegister,
+) -> AppResult<Option<ActiveSearchPage>> {
+    let Some(term) = filter.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if all_matches
+        || filter.include_reversed.unwrap_or(true)
+        || filter.only_payments.unwrap_or(false)
+        || filter.page.unwrap_or(1) > 1
+        || filter.cursor_epoch_ms.is_some()
+        || !matches!(filter.sort_by.as_deref(), None | Some("") | Some("date"))
+        || term.contains(['%', '_', '\0'])
+        || [
+            &filter.customer_id,
+            &filter.product_id,
+            &filter.product_name,
+            &filter.start_date,
+            &filter.end_date,
+            &filter.transaction_type,
+            &filter.payment_method,
+        ]
+        .iter()
+        .any(|value| value.as_deref().is_some_and(|value| !value.trim().is_empty()))
+    {
+        return Ok(None);
+    }
+
+    let (predicate, total_source, page_source, totals) = match register {
+        ActiveRegister::Sales => (
+            "t.category = 'SALE'",
+            "transactions t INDEXED BY idx_tx_active_sale_search_total",
+            "transactions t INDEXED BY idx_tx_active_cat_sort",
+            "COALESCE(SUM(t.amount_paise) FILTER (WHERE t.transaction_type = 'sent'), 0),
+             COALESCE(SUM(t.amount_paise) FILTER (WHERE t.transaction_type = 'received'), 0),
+             COUNT(*) FILTER (WHERE t.transaction_type = 'sent'),
+             COUNT(*) FILTER (WHERE t.transaction_type = 'received')",
+        ),
+        ActiveRegister::Payments => (
+            "(t.category = 'PAYMENT' OR (t.category = 'SALE' AND t.paid_amount_paise > 0))",
+            "transactions t",
+            "transactions t INDEXED BY idx_tx_active_payments_view",
+            "COALESCE(SUM(CASE
+                 WHEN t.category = 'PAYMENT' AND t.transaction_type = 'received' THEN t.amount_paise
+                 WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.paid_amount_paise
+                 ELSE 0 END), 0),
+             COALESCE(SUM(CASE
+                 WHEN t.category = 'PAYMENT' AND t.transaction_type IN ('paid','sent') THEN t.amount_paise
+                 WHEN t.category = 'SALE' AND t.transaction_type = 'received' THEN t.paid_amount_paise
+                 ELSE 0 END), 0), 0, 0",
+        ),
+    };
+    let dir = if filter.sort_dir.as_deref() == Some("asc") { "ASC" } else { "DESC" };
+    let where_sql = format!("t.is_reversed = 0 AND t.doc_kind != 'REVERSAL' AND {predicate}");
+    let ctes = include_str!("active_register_search.sql");
+    let sql = format!(
+        "{ctes}, totals AS (
+             SELECT COUNT(*), {totals}
+             FROM bounded CROSS JOIN matches m CROSS JOIN {total_source} ON t.id = m.id
+             WHERE {where_sql}
+         )
+         SELECT (
+             SELECT json_group_array(id) FROM (
+                 SELECT t.id FROM {page_source}
+                 WHERE {where_sql} AND t.id IN (SELECT id FROM matches)
+                 ORDER BY t.tx_date_epoch_ms {dir}, t.created_at {dir}, t.id {dir}
+                 LIMIT ?2
+             )
+         ), totals.*
+         FROM bounded CROSS JOIN totals"
+    );
+    let pattern = format!("%{}%", term.to_lowercase());
+    Ok(conn.query_row(&sql, params![pattern, filter.limit.unwrap_or(50).clamp(1, 200)], |r| {
+        Ok(ActiveSearchPage {
+            ids: r.get(0)?,
+            count: r.get(1)?,
+            first_total: r.get(2)?,
+            second_total: r.get(3)?,
+            first_count: r.get(4)?,
+            second_count: r.get(5)?,
+        })
+    }).optional()?)
+}
+
 fn sales_register(
     conn: &Connection,
     filter: &TransactionFilter,
@@ -986,7 +1121,10 @@ fn sales_register(
 
     let include_reversed = sale_filter.include_reversed.unwrap_or(true);
     let (known_total, sent_total_paise, received_total_paise, sent_count, received_count, matching_ids) =
-        if !all_matches && sale_filter.search.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        if let Some(page) = active_search_page(conn, &sale_filter, all_matches, ActiveRegister::Sales)? {
+            sale_filter.search = None;
+            (Some(page.count), page.first_total, page.second_total, page.first_count, page.second_count, Some(page.ids))
+        } else if !all_matches && sale_filter.search.as_deref().is_some_and(|s| !s.trim().is_empty()) {
             // Retain a bounded ID set while computing exact totals in the same scan.
             // Large searches only retain their totals and use SQL pagination as before.
             const MAX_SHARED_MATCHES: i64 = 4096;
@@ -1018,8 +1156,7 @@ fn sales_register(
         } else {
             let mut sum_filter = sale_filter.clone();
             sum_filter.include_reversed = Some(false);
-            let (sum_where_sql, sum_binds) = build_transaction_where_clause(&sum_filter)?;
-            let sum_from = transaction_from(&sum_filter);
+            let (sum_from, sum_where_sql, sum_binds) = transaction_input(&sum_filter)?;
             let (active_count, sent, received, sent_count, received_count): (i64, i64, i64, i64, i64) = conn.query_row(
                 &format!(
                     "SELECT
@@ -1127,7 +1264,7 @@ pub(crate) fn payments_register_for_export(
 
 #[derive(Default)]
 pub(crate) struct PaymentTotalsCache {
-    entry: Option<(String, Vec<SqlValue>, (i64, i64, i64))>,
+    entry: Option<(String, String, Vec<SqlValue>, (i64, i64, i64))>,
 }
 
 pub(crate) fn list_payments_cached(
@@ -1164,11 +1301,11 @@ fn payments_register(
     pay_filter.only_payments = Some(false);
     pay_filter.category = Some("PAYMENT_OR_INLINE".to_string());
 
+    let search_page = active_search_page(conn, &pay_filter, all_matches, ActiveRegister::Payments)?;
     let include_reversed = pay_filter.include_reversed.unwrap_or(true);
     let mut sum_filter = pay_filter.clone();
     sum_filter.include_reversed = Some(false);
-    let (sum_where_sql, sum_binds) = build_transaction_where_clause(&sum_filter)?;
-    let sum_from = transaction_from(&sum_filter);
+    let (sum_from, sum_where_sql, sum_binds) = transaction_input(&sum_filter)?;
     let load_totals = || {
         if payment_rollup_supports(&sum_filter)? {
             return Ok::<_, AppError>(conn.query_row(
@@ -1202,12 +1339,15 @@ fn payments_register(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?)
     };
-    let (active_count, total_receipts_paise, total_disbursements_paise) = if let Some(cache) = cache {
+    let (active_count, total_receipts_paise, total_disbursements_paise) = if let Some(page) = &search_page {
+        (page.count, page.first_total, page.second_total)
+    } else if let Some(cache) = cache {
         match &cache.entry {
-            Some((sql, binds, totals)) if *sql == sum_where_sql && *binds == sum_binds => *totals,
+            Some((from, sql, binds, totals))
+                if *from == sum_from && *sql == sum_where_sql && *binds == sum_binds => *totals,
             _ => {
                 let totals = load_totals()?;
-                cache.entry = Some((sum_where_sql, sum_binds, totals));
+                cache.entry = Some((sum_from, sum_where_sql, sum_binds, totals));
                 totals
             }
         }
@@ -1219,8 +1359,13 @@ fn payments_register(
     } else {
         None
     };
-    let no_matches = (known_total == Some(0)).then_some("[]");
-    let paged = query_transactions(conn, &pay_filter, all_matches, known_total, no_matches)?;
+    let page_ids = if let Some(page) = &search_page {
+        pay_filter.search = None;
+        Some(page.ids.as_str())
+    } else {
+        (known_total == Some(0)).then_some("[]")
+    };
+    let paged = query_transactions(conn, &pay_filter, all_matches, known_total, page_ids)?;
 
     let (historical_receipts_paise, historical_disbursements_paise): (i64, i64) = if filter
         .customer_id

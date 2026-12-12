@@ -1216,6 +1216,7 @@ fn schema_v6_upgrade_preserves_payments_and_indexes_duplicate_queries() {
         notes: None, receipt_attachment_id: None, idempotency_key: "qa-idx-pay-first".into(), allow_duplicate: false,
     }).unwrap();
     // Remove the relevant newer artifacts before replaying the version 6 upgrade.
+    conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql")).unwrap();
     conn.execute_batch("DROP TRIGGER payment_rollup_insert;
         DROP TRIGGER payment_rollup_delete; DROP TRIGGER payment_rollup_update;
         DROP TABLE payment_daily_rollups;

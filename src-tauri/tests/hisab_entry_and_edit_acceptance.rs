@@ -157,6 +157,7 @@ fn entry_v13_to_v14_migration_zero_fabricated_entries_and_financial_parity() {
             let pre_cust = get_customer_detail(conn, &cust.id)?;
 
             // Simulate upgrading from Schema v13 where entry_activity_log did not exist
+            conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql"))?;
             conn.execute_batch(
                 "DROP TABLE IF EXISTS entry_activity_log;
                  DROP TRIGGER payment_rollup_insert;

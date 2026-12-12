@@ -577,6 +577,7 @@ fn v15_migration_from_v14_and_backup_restore_parity() {
     std::fs::copy(std::path::Path::new(&bkp_path).join("hisab.db"), &sim_db).unwrap();
     {
         let mut conn = Connection::open(&sim_db).unwrap();
+        conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql")).unwrap();
         conn.execute_batch("DROP TRIGGER payment_rollup_insert;
             DROP TRIGGER payment_rollup_delete; DROP TRIGGER payment_rollup_update;
             DROP TABLE payment_daily_rollups;").unwrap();

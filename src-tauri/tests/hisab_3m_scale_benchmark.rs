@@ -217,10 +217,21 @@ fn measure<T, E>(
     target: i64,
     operation: &str,
     samples: usize,
+    run: impl FnMut() -> Result<T, E>,
+) -> Result<(), E> {
+    measure_after_setup(target, operation, samples, || Ok(()), run)
+}
+
+fn measure_after_setup<T, E>(
+    target: i64,
+    operation: &str,
+    samples: usize,
+    mut setup: impl FnMut() -> Result<(), E>,
     mut run: impl FnMut() -> Result<T, E>,
 ) -> Result<(), E> {
     let mut times = Vec::with_capacity(samples);
     for _ in 0..samples {
+        setup()?;
         let start = Instant::now();
         let value = run()?;
         times.push(start.elapsed().as_secs_f64() * 1000.0);
@@ -730,7 +741,11 @@ fn register_search_and_payment_queries_preserve_legacy_results() {
         conn.execute("INSERT INTO transaction_items (transaction_id,line_order,name,unit,qty_milli,price_paise) VALUES ('sc-00000020',1,'Copper Ceiling Fan','Pcs',1000,25000)",[])?;
         let legacy_search="(c.name_lower LIKE ?1 OR LOWER(t.notes) LIKE ?1 OR LOWER(t.reference_no) LIKE ?1 OR EXISTS (SELECT 1 FROM transaction_items ti WHERE ti.transaction_id=t.id AND LOWER(ti.name) LIKE ?1))";
         conn.execute("UPDATE transactions SET notes='हिसाब café' WHERE id='sc-00000001'",[])?;
-        for term in ["ceiling","CEILING","Copper","UTR","dispatch","not present","%","_", "  ceiling  ", "CAfé", "सा", "é"] {
+        conn.execute(
+            "UPDATE transactions SET notes=?1 WHERE id='sc-00000002'",
+            [format!("{} long note only token", "x".repeat(70))],
+        )?;
+        for term in ["ceiling","CEILING","Copper","UTR","dispatch","not present","%","_", "  ceiling  ", "CAfé", "सा", "é", "long note only token"] {
             for include_reversed in [false,true] {
                 for category in ["SALE","PAYMENT_OR_INLINE"] {
                     let filter=TransactionFilter { search:Some(term.into()), category:Some(category.into()),include_reversed:Some(include_reversed),limit:Some(200),..Default::default() };
@@ -761,6 +776,7 @@ fn register_search_and_payment_queries_preserve_legacy_results() {
                     if category=="PAYMENT_OR_INLINE" {
                         let pay=ledger::list_payments_with_summary(conn,&filter)?;
                         assert_eq!(pay.total,expected.len() as i64);
+                        assert_eq!(pay.data.iter().map(|row| row.id.clone()).collect::<Vec<_>>(), expected);
                         let pat=format!("%{}%",term.trim().to_lowercase());
                         let sums:(i64,i64)=conn.query_row(&format!(
                             "SELECT
@@ -802,6 +818,49 @@ fn register_search_and_payment_queries_preserve_legacy_results() {
         assert_eq!(inline.summary.total_receipts_paise, 1234);
         assert_eq!(inline.summary.total_disbursements_paise, 1234);
         assert_eq!(inline.summary.net_cashflow_paise, 0);
+
+        // Force both distinct-value probes to use their covering-index fallbacks.
+        conn.execute("UPDATE transactions SET notes = 'independent notes ' || id", [])?;
+        conn.execute("UPDATE transaction_items SET name = 'specific catalog text ' || id", [])?;
+        conn.execute(
+            "INSERT INTO transaction_items (transaction_id,line_order,name,unit,qty_milli,price_paise)
+             SELECT id, 3, 'specific catalog line ' || id, 'Pcs', 1000, 0
+             FROM transactions WHERE category='SALE' LIMIT 15",
+            [],
+        )?;
+        for sql in [
+            "SELECT COUNT(DISTINCT LOWER(notes)) FROM transactions WHERE is_reversed=0",
+            "SELECT COUNT(DISTINCT LOWER(name)) FROM transaction_items",
+        ] {
+            assert!(conn.query_row(sql, [], |r| r.get::<_,i64>(0))? > 128);
+        }
+        for (term, category) in [("catalog", "SALE"), ("independent", "PAYMENT_OR_INLINE")] {
+            let filter = TransactionFilter {
+                search: Some(term.into()), category: Some(category.into()),
+                include_reversed: Some(false), limit: Some(9), sort_dir: Some("asc".into()),
+                ..Default::default()
+            };
+            let exact = ledger::list_transactions(conn, &filter)?;
+            if category == "SALE" {
+                let first = ledger::list_sales_register(conn, &filter)?;
+                assert_eq!(first.total, exact.total);
+                assert_eq!(first.data.iter().map(|r| &r.id).collect::<Vec<_>>(), exact.data.iter().map(|r| &r.id).collect::<Vec<_>>());
+                let cursor = first.next_cursor.unwrap();
+                let cursor_filter = TransactionFilter {
+                    page: Some(2), cursor_epoch_ms: Some(cursor.epoch_ms),
+                    cursor_created_at: Some(cursor.created_at), cursor_id: Some(cursor.id),
+                    cursor_dir: Some("next".into()), ..filter.clone()
+                };
+                let next = ledger::list_sales_register(conn, &cursor_filter)?;
+                let offset = ledger::list_transactions(conn, &TransactionFilter {page: Some(2), ..filter})?;
+                assert_eq!(next.data.iter().map(|r| &r.id).collect::<Vec<_>>(), offset.data.iter().map(|r| &r.id).collect::<Vec<_>>());
+            } else {
+                let first = ledger::list_payments_with_summary(conn, &filter)?;
+                assert_eq!(first.total, exact.total);
+                assert_eq!(first.data.iter().map(|r| &r.id).collect::<Vec<_>>(), exact.data.iter().map(|r| &r.id).collect::<Vec<_>>());
+            }
+        }
+
         Ok(())
     }).unwrap();
 }
@@ -929,39 +988,123 @@ fn targeted_snapshot_fallback_profile() {
     let snapshot = std::path::PathBuf::from(
         std::env::var_os("HISAB_OPTIMIZATION_SNAPSHOT").expect("synthetic snapshot path"),
     );
-    let conn = rusqlite::Connection::open_with_flags(
-        snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    let source = rusqlite::Connection::open_with_flags(
+        &snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     ).unwrap();
-    conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;").unwrap();
-    let parties: i64 = conn.query_row(
+    assert_eq!(source.query_row(
         "SELECT COUNT(*) FROM customers WHERE name LIKE 'Optimization party %'",
-        [], |r| r.get(0),
+        [], |r| r.get::<_, i64>(0),
+    ).unwrap(), 1250);
+    assert_eq!(source.query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get::<_, i64>(0)).unwrap(), 3_000_000);
+    let wal = snapshot.with_file_name("hisab.db-wal");
+    assert!(!wal.exists() || fs::metadata(wal).unwrap().len() == 0, "Use a settled synthetic snapshot");
+    drop(source);
+
+    let root = TempDir::new().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir(&data).unwrap();
+    fs::copy(&snapshot, data.join("hisab.db")).unwrap();
+    let migration_started = Instant::now();
+    let state = AppState::initialize_with_secrets(
+        root.path().to_owned(), Arc::new(MemorySecretStore::new()),
     ).unwrap();
-    assert_eq!(parties, 1250);
+    eprintln!("PERFORMANCE_MIGRATION elapsed_ms={}", migration_started.elapsed().as_millis());
+
     let filter = TransactionFilter {
         include_reversed: Some(false), limit: Some(50), ..Default::default()
     };
     let product = TransactionFilter { product_name: Some("Ceiling Fan".into()), ..filter.clone() };
     let broad = TransactionFilter { search: Some("Ceiling Fan".into()), ..filter.clone() };
     let payment_search = TransactionFilter {
-        search: Some("Optimization party 001".into()), ..filter
+        search: Some("Optimization party 001".into()), ..filter.clone()
     };
-    measure(3_000_000, "payments-product-fallback", 7, || -> hisab_desktop_lib::error::AppResult<()> {
-        let result = ledger::list_payments_with_summary(&conn, &product)?;
-        assert_eq!(result.total, 0);
-        assert!(result.data.is_empty());
+    let month = DateRangeFilter { start_date: Some("2026-11-11".into()), end_date: Some("2026-12-10".into()) };
+
+    state.with_conn(|conn| {
+        let conn = &*conn;
+        // Test an uncached application computation on every Dashboard/Health sample.
+        measure_after_setup(3_000_000, "dashboard-first-computation", 7,
+            || Ok(conn.execute_batch("PRAGMA shrink_memory")?), || {
+            let result = analytics::get_dashboard_stats(conn, &month)?;
+            assert_eq!(result.total_sales_sent_paise, 822_000_000);
+            assert_eq!(result.payments_received_paise, 205_500_000);
+            assert_eq!(result.recent_transactions.len(), 10);
+            Ok::<_, hisab_desktop_lib::error::AppError>(())
+        })?;
+        measure_after_setup(3_000_000, "system-health-first-read", 7,
+            || Ok(conn.execute_batch("PRAGMA shrink_memory")?), || {
+            let result = system_health::get_system_health_summary(conn, &state.paths)?;
+            assert_eq!(result.transaction_count, 3_000_000);
+            assert_eq!(result.customer_count, 1250);
+            Ok::<_, hisab_desktop_lib::error::AppError>(())
+        })?;
+        measure(3_000_000, "payments-product-fallback", 7, || {
+            let result = ledger::list_payments_with_summary(conn, &product)?;
+            assert_eq!(result.total, 0);
+            assert!(result.data.is_empty());
+            Ok::<_, hisab_desktop_lib::error::AppError>(())
+        })?;
+        measure(3_000_000, "sales-broad-substring", 7, || {
+            let result = ledger::list_sales_register(conn, &broad)?;
+            assert_eq!((result.total, result.sent_total_paise), (120_000, 6_000_000_000));
+            assert_eq!(result.data.len(), 50);
+            assert_eq!(result.data[0].id,"sc-02930950");
+            Ok::<_, hisab_desktop_lib::error::AppError>(())
+        })?;
+        measure(3_000_000, "payments-party-substring-fallback", 7, || {
+            let result = ledger::list_payments_with_summary(conn, &payment_search)?;
+            assert_eq!((result.total, result.summary.total_receipts_paise), (8_000, 200_000_000));
+            assert_eq!(result.data.len(), 50);
+            assert_eq!(result.data[0].id,"sc-02828760");
+            Ok::<_, hisab_desktop_lib::error::AppError>(())
+        })?;
+        measure(3_000_000, "payments-unfiltered-first", 7, || {
+            let result = ledger::list_payments_with_summary(conn, &filter)?;
+            assert_eq!((result.total, result.summary.total_receipts_paise), (1_000_000, 25_000_000_000));
+            Ok::<_, hisab_desktop_lib::error::AppError>(())
+        })?;
+        let mut stmt = conn.prepare(
+            "SELECT name, SUM(pgsize) FROM dbstat WHERE name IN (
+                'dashboard_daily_totals', 'idx_tx_items_name_tx', 'idx_tx_short_search_notes',
+                'idx_tx_long_search_notes', 'idx_tx_active_sale_search_total'
+            ) GROUP BY name ORDER BY name",
+        )?;
+        let allocations = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,i64>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        eprintln!("PERFORMANCE_STORAGE indexes={allocations:?} rss_kib={}", read_process_rss_kb());
         Ok(())
     }).unwrap();
-    measure(3_000_000, "sales-broad-substring", 7, || -> hisab_desktop_lib::error::AppResult<()> {
-        let result = ledger::list_sales_register(&conn, &broad)?;
-        assert_eq!((result.total, result.sent_total_paise), (120_000, 6_000_000_000));
-        Ok(())
-    }).unwrap();
-    measure(3_000_000, "payments-party-substring-fallback", 7, || -> hisab_desktop_lib::error::AppResult<()> {
-        let result = ledger::list_payments_with_summary(&conn, &payment_search)?;
-        assert_eq!((result.total, result.summary.total_receipts_paise), (8_000, 200_000_000));
-        Ok(())
-    }).unwrap();
+}
+
+#[test]
+#[ignore = "isolated write-amplification profile for release performance indexes"]
+fn targeted_performance_write_cost() {
+    let day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    for (round, optimized) in [false, true, true, false, false, true].into_iter().enumerate() {
+        let root = TempDir::new().unwrap();
+        let state = AppState::initialize_with_secrets(
+            root.path().to_owned(), Arc::new(MemorySecretStore::new()),
+        ).unwrap();
+        state.with_conn(|conn| {
+            let party = customers::create_customer(conn, hisab_desktop_lib::models::CreateCustomerInput {
+                name: "Release write profile party".into(),
+                phone: None, business_name: None, gst_number: None, address: None, notes: None,
+                opening_balance_paise: None, opening_date: None,
+            })?;
+            if !optimized {
+                conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql"))?;
+            }
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+            let starting_size = fs::metadata(&state.paths.db_path)?.len();
+            let start = Instant::now();
+            seed_up_to(conn, &[party.id], 0, 20_000, false, day);
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            let db_growth_bytes = fs::metadata(&state.paths.db_path)?.len() - starting_size;
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get::<_, i64>(0))?, 20_000);
+            eprintln!("PERFORMANCE_WRITES round={round} optimized={optimized} rows=20000 elapsed_ms={elapsed:.3} db_growth_bytes={db_growth_bytes}");
+            Ok(())
+        }).unwrap();
+    }
 }
 
 #[test]

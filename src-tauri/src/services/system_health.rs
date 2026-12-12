@@ -127,7 +127,7 @@ pub(crate) fn get_system_health_cached(
             let record_counts = conn.query_row(
                 "SELECT
                     (SELECT COUNT(*) FROM customers),
-                    (SELECT COUNT(*) FROM transactions),
+                    (SELECT COALESCE(SUM(transaction_count), 0) FROM dashboard_daily_totals),
                     (SELECT COUNT(*) FROM invoices),
                     (SELECT COUNT(*) FROM expenses WHERE is_reversed = 0),
                     (SELECT COALESCE(MAX(version), 0) FROM schema_migrations)",

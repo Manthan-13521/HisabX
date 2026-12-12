@@ -34,7 +34,9 @@ const HISAB_MIGRATION_015_SQL: &str =
     include_str!("../migrations/015_hisab_perf_indexes_and_revisions.sql");
 const HISAB_MIGRATION_016_SQL: &str =
     include_str!("../migrations/016_hisab_compact_party_and_payments.sql");
-pub const SCHEMA_VERSION: i64 = 16;
+const HISAB_MIGRATION_017_SQL: &str =
+    include_str!("../migrations/017_hisab_dashboard_daily_totals.sql");
+pub const SCHEMA_VERSION: i64 = 17;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -645,6 +647,21 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (16, ?1, ?2)",
                     rusqlite::params!["016_hisab_compact_party_and_payments", Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current_version < 17 {
+                tx.execute_batch(HISAB_MIGRATION_017_SQL)?;
+                let count_matches: bool = tx.query_row(
+                    "SELECT (SELECT COUNT(*) FROM transactions) =
+                            (SELECT COALESCE(SUM(transaction_count), 0) FROM dashboard_daily_totals)",
+                    [], |row| row.get(0),
+                )?;
+                if !count_matches {
+                    return Err(AppError::DatabaseCorrupted("Dashboard daily backfill count mismatch".into()));
+                }
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (17, ?1, ?2)",
+                    rusqlite::params!["017_hisab_dashboard_daily_totals", Utc::now().to_rfc3339()],
                 )?;
             }
             tx.commit()?;

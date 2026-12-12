@@ -1,0 +1,10 @@
+DROP TRIGGER dashboard_daily_insert;
+DROP TRIGGER dashboard_daily_delete;
+DROP TRIGGER dashboard_daily_update_old;
+DROP TRIGGER dashboard_daily_update_new;
+DROP VIEW dashboard_posting_values;
+DROP TABLE dashboard_daily_totals;
+DROP INDEX idx_tx_items_name_tx;
+DROP INDEX idx_tx_short_search_notes;
+DROP INDEX idx_tx_long_search_notes;
+DROP INDEX idx_tx_active_sale_search_total;

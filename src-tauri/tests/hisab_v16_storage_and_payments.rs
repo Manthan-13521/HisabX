@@ -2,8 +2,8 @@ use hisab_desktop_lib::{
     backup,
     cloud::secrets::MemorySecretStore,
     db,
-    models::{CreateCustomerInput, CreatePaymentInput, ReverseTransactionInput, TransactionFilter, UpdatePaymentInput},
-    services::{customers, engine, ledger},
+    models::{CreateCustomerInput, CreatePaymentInput, DateRangeFilter, ReverseTransactionInput, TransactionFilter, UpdatePaymentInput},
+    services::{analytics, customers, engine, ledger, system_health},
     state::AppState,
 };
 use rusqlite::{params, Connection};
@@ -18,9 +18,10 @@ fn v15_party_history_parity_failed_migration_rollback_and_legacy_restore() {
     let workspace = tempfile::tempdir().unwrap();
     let app = state(workspace.path());
     let (legacy_backup, old) = app.with_conn(|conn| {
+        conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql"))?;
         conn.execute_batch("DROP TRIGGER payment_rollup_insert; DROP TRIGGER payment_rollup_delete;
             DROP TRIGGER payment_rollup_update; DROP TABLE payment_daily_rollups;
-            DROP TABLE historical_party_daily_summaries; DELETE FROM schema_migrations WHERE version = 16;")?;
+            DROP TABLE historical_party_daily_summaries; DELETE FROM schema_migrations WHERE version >= 16;")?;
         conn.execute_batch(include_str!("../migrations/010_hisab_simplified_ledger_maintenance.sql"))?;
         // Insert one party per day, with deliberate cross-party and adjustment values.
         conn.execute_batch("INSERT INTO historical_party_daily_summaries VALUES
@@ -37,7 +38,7 @@ fn v15_party_history_parity_failed_migration_rollback_and_legacy_restore() {
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM historical_party_daily_summaries WHERE id LIKE 'uuid-%'", [], |r| r.get::<_, i64>(0))?, 3);
         assert_eq!(conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))?, 1);
         conn.execute_batch("DROP TABLE payment_daily_rollups")?;
-        assert_eq!(db::run_migrations(conn, &app.paths.db_path, &app.paths.backups_dir)?, 16);
+        assert_eq!(db::run_migrations(conn, &app.paths.db_path, &app.paths.backups_dir)?, db::SCHEMA_VERSION);
         assert_eq!(party_rows(conn)?, old);
         let primary: i64 = conn.query_row("SELECT wr FROM pragma_table_list('historical_party_daily_summaries')", [], |r| r.get(0))?;
         assert_eq!(primary, 1);
@@ -50,7 +51,7 @@ fn v15_party_history_parity_failed_migration_rollback_and_legacy_restore() {
     let recovered = state(isolated.path());
     recovered.restore_from_backup_folder(Path::new(&legacy_backup)).unwrap();
     recovered.with_conn(|conn| {
-        assert_eq!(version(conn)?, 16);
+        assert_eq!(version(conn)?, db::SCHEMA_VERSION);
         assert_eq!(party_rows(conn)?, old);
         Ok(())
     }).unwrap();
@@ -89,6 +90,11 @@ fn payment_rollup_reconciles_post_edit_reverse_delete_and_restore() {
         assert_result(&filter, expected)?;
         // A party filter must read the live transactions, even when the global result is identical.
         assert_result(&TransactionFilter { customer_id: Some(party.id.clone()), ..filter.clone() }, expected)?;
+        let dashboard = analytics::get_dashboard_stats(conn, &DateRangeFilter::default())?;
+        assert_eq!((dashboard.payments_received_paise, dashboard.payments_given_paise), (expected.1, expected.2));
+        let health = system_health::get_system_health_summary(conn, &app.paths)?;
+        let sql_count = conn.query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get::<_, i64>(0))?;
+        assert_eq!(health.transaction_count, sql_count);
         let (dr, cr) = conn.query_row(
             "SELECT COALESCE(SUM(debit_paise),0), COALESCE(SUM(credit_paise),0) FROM journal_lines",
             [], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?)),
@@ -150,10 +156,63 @@ fn payment_rollup_reconciles_post_edit_reverse_delete_and_restore() {
         let tx = conn.transaction()?;
         assert_eq!(tx.execute("DELETE FROM transactions WHERE reference_no=?1", params!["v16-orig-ref"])?, 1);
         assert_eq!(ledger::list_payments_with_summary(&tx, &filter)?.total, 0);
+        assert_eq!(analytics::get_dashboard_stats(&tx, &DateRangeFilter::default())?.payments_received_paise, 0);
+        let system = system_health::get_system_health_summary(&tx, &app.paths)?;
+        assert_eq!(system.transaction_count, 1, "Only the opening row remains inside the transaction");
         tx.rollback()?;
         Ok(())
     }).unwrap();
     oracle(&app,(1,7_198,0));
+}
+
+#[test]
+fn v17_upgrade_rolls_back_derived_objects_and_restores_v16_exactly() {
+    let workspace = tempfile::tempdir().unwrap();
+    let app = state(workspace.path());
+    let period = DateRangeFilter {
+        start_date: Some("2026-05-02".into()), end_date: Some("2026-05-02".into())
+    };
+    let legacy = app.with_conn(|conn| {
+        let party = customers::create_customer(conn, CreateCustomerInput {
+            name: "V17 migration fixture".into(), phone: None, business_name: None,
+            gst_number: None, address: None, notes: None, opening_balance_paise: None,
+            opening_date: None,
+        })?;
+        let (payment, _) = ledger::create_payment(conn, CreatePaymentInput {
+            customer_id: party.id, payment_type: "received".into(), payment_method: "cash".into(),
+            amount_paise: 5011, reference_no: "migration-proof".into(), date: Some("2026-05-02".into()),
+            notes: None, receipt_attachment_id: None, idempotency_key: "v17-test-proof".into(),
+            allow_duplicate: false,
+        })?;
+        conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql"))?;
+        conn.execute("DELETE FROM schema_migrations WHERE version = 17", [])?;
+        let backup = backup::create_backup(conn, &app.paths, None, "v16-migration-proof")?;
+        conn.execute("CREATE TABLE dashboard_daily_totals (obstruction INTEGER)", [])?;
+        assert!(db::run_migrations(conn, &app.paths.db_path, &app.paths.backups_dir).is_err());
+        assert_eq!(version(conn)?, 16);
+        let derived: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('idx_tx_items_name_tx', 'idx_tx_active_sale_search_total', 'dashboard_posting_values')",
+            [], |r| r.get(0),
+        )?;
+        assert_eq!(derived, 0);
+        assert_eq!(conn.query_row("SELECT amount_paise FROM transactions WHERE id=?1", [&payment.id], |r| r.get::<_,i64>(0))?, 5011);
+        conn.execute("DROP TABLE dashboard_daily_totals", [])?;
+        assert_eq!(db::run_migrations(conn, &app.paths.db_path, &app.paths.backups_dir)?, db::SCHEMA_VERSION);
+        assert_eq!(analytics::get_dashboard_stats(conn, &period)?.payments_received_paise, 5011);
+        assert_eq!(system_health::get_system_health_summary(conn, &app.paths)?.transaction_count, 1);
+        Ok(backup.path)
+    }).unwrap();
+
+    let replacement = tempfile::tempdir().unwrap();
+    let restored = state(replacement.path());
+    restored.restore_from_backup_folder(Path::new(&legacy)).unwrap();
+    restored.with_conn(|conn| {
+        assert_eq!(version(conn)?, db::SCHEMA_VERSION);
+        assert_eq!(analytics::get_dashboard_stats(conn, &period)?.payments_received_paise, 5011);
+        assert_eq!(system_health::get_system_health_summary(conn, &restored.paths)?.transaction_count, 1);
+        assert!(db::verify_foreign_keys(conn)?);
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
@@ -221,7 +280,7 @@ fn v16_identical_snapshot_payment_and_storage_profile() {
     ).unwrap()));
 
     let started=Instant::now();
-    assert_eq!(db::run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap(), 16);
+    assert_eq!(db::run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap(), db::SCHEMA_VERSION);
     let rollup_size = conn.query_row("SELECT SUM(pgsize) FROM dbstat WHERE name='payment_daily_rollups'",[],|r|r.get::<_,i64>(0)).unwrap();
     let parity: (i64,i64) = conn.query_row(
         "SELECT COUNT(*), SUM(sales_sent_amount_paise+products_received_amount_paise+payments_received_paise+
@@ -229,8 +288,8 @@ fn v16_identical_snapshot_payment_and_storage_profile() {
         [], |row| Ok((row.get(0)?,row.get(1)?)),
     ).unwrap();
     assert_eq!(parity, (50_000,50_000 * (50000+12000+23456+3000+10+30)));
-    println!("v16 migration_ms={} party_old_bytes={old_size} party_new_bytes={} rollup_bytes={rollup_size}",started.elapsed().as_millis(),party_bytes(&conn));
-    measure("v16 rollup plus first page",Box::new(|| {
+    println!("latest migration_ms={} party_old_bytes={old_size} party_new_bytes={} rollup_bytes={rollup_size}",started.elapsed().as_millis(),party_bytes(&conn));
+    measure("current rollup plus first page",Box::new(|| {
         let response=ledger::list_payments_with_summary(&conn,&TransactionFilter {
             include_reversed: Some(false), limit: Some(50), ..Default::default()
         }).unwrap();
