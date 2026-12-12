@@ -887,7 +887,7 @@ fn query_transactions(
     let mut query_where = where_sql;
     let mut reverse_results = false;
 
-    let (effective_dir, eff_limit, eff_offset) = if has_cursor {
+    let (effective_dir, eff_limit, mut eff_offset) = if has_cursor {
         let c_epoch = filter.cursor_epoch_ms.unwrap();
         let c_created = filter.cursor_created_at.as_ref().unwrap().clone();
         let c_id = filter.cursor_id.as_ref().unwrap().clone();
@@ -929,6 +929,52 @@ fn query_transactions(
     } else {
         (if is_asc { "ASC" } else { "DESC" }, limit, offset)
     };
+
+    if prefer_sales_order
+        && eff_offset > 200
+        && offset < total
+        && active_sales_only(filter)
+        && matching_ids.is_none()
+        && [
+            &filter.customer_id,
+            &filter.product_id,
+            &filter.product_name,
+            &filter.search,
+            &filter.transaction_type,
+            &filter.payment_method,
+            &filter.start_date,
+            &filter.end_date,
+        ]
+        .iter()
+        .all(|value| value.as_deref().is_none_or(|value| value.trim().is_empty()))
+    {
+        // Skip whole IST days before applying the remaining offset in the date index.
+        let mut buckets = conn.prepare_cached(&format!(
+            "SELECT bucket_epoch_ms, sale_count FROM sales_register_daily_totals
+             ORDER BY bucket_epoch_ms {effective_dir}"
+        ))?;
+        let mut rows = buckets.query([])?;
+        let mut remaining = eff_offset;
+        while let Some(row) = rows.next()? {
+            let count: i64 = row.get(1)?;
+            if remaining < count {
+                let day: i64 = row.get(0)?;
+                let (operator, bound) = if effective_dir == "ASC" {
+                    (">=", day)
+                } else {
+                    ("<", day + 86_400_000)
+                };
+                page_params.push(SqlValue::Integer(bound));
+                query_where.push_str(&format!(
+                    " AND t.tx_date_epoch_ms {operator} ?{}",
+                    page_params.len()
+                ));
+                eff_offset = remaining;
+                break;
+            }
+            remaining -= count;
+        }
+    }
 
     let order_sql = match filter.sort_by.as_deref() {
         Some("amount") => format!("t.amount_paise {effective_dir}, t.tx_date_epoch_ms DESC, t.id DESC"),
@@ -1048,7 +1094,7 @@ pub fn list_sales_register(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<SalesRegisterResponse> {
-    if conn.is_autocommit() && filter.search.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+    if conn.is_autocommit() {
         let snapshot = conn.unchecked_transaction()?;
         let result = sales_register(&snapshot, filter, false)?;
         snapshot.commit()?;
@@ -1139,33 +1185,54 @@ fn active_search_page(
     let dir = if filter.sort_dir.as_deref() == Some("asc") { "ASC" } else { "DESC" };
     let where_sql = format!("t.is_reversed = 0 AND t.doc_kind != 'REVERSAL' AND {predicate}");
     let ctes = include_str!("active_register_search.sql");
-    let sql = format!(
-        "{ctes}, totals AS (
-             SELECT COUNT(*) AS match_count, {totals}
-             FROM bounded CROSS JOIN matches m CROSS JOIN {total_source} ON t.id = m.id
-             WHERE {where_sql}
-         )
-         SELECT CASE
-             WHEN totals.match_count = 0 THEN '[]'
-             WHEN totals.match_count <= 4096 THEN (
+    let sql = match register {
+        ActiveRegister::Payments => format!(
+            "{ctes}, postings AS MATERIALIZED (
+                 SELECT t.id, t.tx_date_epoch_ms, t.created_at, t.category,
+                        t.transaction_type, t.amount_paise, t.paid_amount_paise
+                 FROM bounded CROSS JOIN matches m CROSS JOIN {total_source} ON t.id = m.id
+                 WHERE {where_sql}
+             ), totals AS (
+                 SELECT COUNT(*) AS match_count, {totals}
+                 FROM postings t
+             )
+             SELECT (
                  SELECT json_group_array(id) FROM (
-                     SELECT t.id FROM matches m CROSS JOIN {total_source} ON t.id = m.id
-                     WHERE {where_sql}
-                     ORDER BY t.tx_date_epoch_ms {dir}, t.created_at {dir}, t.id {dir}
+                     SELECT id FROM postings
+                     ORDER BY tx_date_epoch_ms {dir}, created_at {dir}, id {dir}
                      LIMIT ?2
                  )
+             ), totals.*
+             FROM bounded CROSS JOIN totals"
+        ),
+        ActiveRegister::Sales => format!(
+            "{ctes}, totals AS (
+                 SELECT COUNT(*) AS match_count, {totals}
+                 FROM bounded CROSS JOIN matches m CROSS JOIN {total_source} ON t.id = m.id
+                 WHERE {where_sql}
              )
-             ELSE (
-                 SELECT json_group_array(id) FROM (
-                     SELECT t.id FROM {page_source}
-                     WHERE {where_sql} AND t.id IN (SELECT id FROM matches)
-                     ORDER BY t.tx_date_epoch_ms {dir}, t.created_at {dir}, t.id {dir}
-                     LIMIT ?2
+             SELECT CASE
+                 WHEN totals.match_count = 0 THEN '[]'
+                 WHEN totals.match_count <= 4096 THEN (
+                     SELECT json_group_array(id) FROM (
+                         SELECT t.id FROM matches m CROSS JOIN {total_source} ON t.id = m.id
+                         WHERE {where_sql}
+                         ORDER BY t.tx_date_epoch_ms {dir}, t.created_at {dir}, t.id {dir}
+                         LIMIT ?2
+                     )
                  )
-             )
-         END, totals.*
-         FROM bounded CROSS JOIN totals"
-    );
+                 ELSE (
+                     SELECT json_group_array(id) FROM (
+                         SELECT t.id FROM {page_source}
+                         WHERE {where_sql} AND t.id IN (SELECT id FROM matches)
+                         ORDER BY t.tx_date_epoch_ms {dir}, t.created_at {dir}, t.id {dir}
+                         LIMIT ?2
+                     )
+                 )
+             END, totals.*
+             FROM bounded CROSS JOIN totals"
+        ),
+    };
     let folded = term.to_lowercase();
     let narrow_reference = folded.contains(' ')
         || (!folded.contains(['%', '_']) && folded.chars().count() >= 20);

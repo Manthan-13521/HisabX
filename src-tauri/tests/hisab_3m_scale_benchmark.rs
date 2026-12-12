@@ -1225,7 +1225,7 @@ fn daily_sales_register_reconciles_dates_deep_pages_and_one_transaction_snapshot
             name: "Calendar migration QA".into(), phone: None, business_name: None, gst_number: None,
             address: None, notes: None, opening_balance_paise: None, opening_date: None,
         })?;
-        seed_up_to(conn, &[party.id], 0, 300, true, NaiveDate::from_ymd_opt(1970, 1, 2).unwrap());
+        seed_up_to(conn, &[party.id], 0, 4_500, true, NaiveDate::from_ymd_opt(1970, 1, 2).unwrap());
         // Include several active sales on the same day, either side of IST midnight.
         let midnight = hisab_desktop_lib::services::ist_start_of_day_epoch_ms("1970-01-01")?;
         conn.execute("UPDATE transactions SET tx_date_epoch_ms=?1, tx_date='1969-12-31' WHERE id='sc-00000000'",[midnight-1])?;
@@ -1246,34 +1246,45 @@ fn daily_sales_register_reconciles_dates_deep_pages_and_one_transaction_snapshot
             }
             Ok(())
         };
-        check(conn,300,299*50_000)?;
+        check(conn,4_500,4_499*50_000)?;
         let dated=ledger::list_sales_register(conn,&TransactionFilter {
             start_date:Some("1970-01-01".into()), end_date:Some("1970-01-01".into()), ..filter.clone()
         })?;
         assert_eq!((dated.total,dated.sent_total_paise,dated.received_total_paise),(2,50_000,2003));
-        let deep=ledger::list_sales_register(conn,&TransactionFilter {page:Some(44), ..filter.clone()})?;
-        let raw_ids=conn.prepare(
-            "SELECT id FROM transactions WHERE category='SALE' AND is_reversed=0 AND doc_kind!='REVERSAL'
-             ORDER BY tx_date_epoch_ms DESC,created_at DESC,id DESC LIMIT 5 OFFSET 215"
-        )?.query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
-        assert_eq!(deep.data.iter().map(|r|r.id.clone()).collect::<Vec<_>>(),raw_ids);
+        for (page, direction) in [(44, "asc"), (44, "desc"), (755, "asc"), (755, "desc")] {
+            let deep = ledger::list_sales_register(conn, &TransactionFilter {
+                page: Some(page), sort_dir: Some(direction.into()), ..filter.clone()
+            })?;
+            let order = if direction == "asc" {
+                "tx_date_epoch_ms ASC, created_at ASC, id ASC"
+            } else {
+                "tx_date_epoch_ms DESC, created_at DESC, id DESC"
+            };
+            let raw_ids = conn.prepare(&format!(
+                "SELECT id FROM transactions
+                 WHERE category='SALE' AND is_reversed=0 AND doc_kind!='REVERSAL'
+                 ORDER BY {order} LIMIT 5 OFFSET ?1"
+            ))?.query_map([(page - 1) * 5], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(deep.data.iter().map(|r| r.id.clone()).collect::<Vec<_>>(), raw_ids);
+        }
         let tx=conn.transaction()?;
         tx.execute("UPDATE transactions SET amount_paise=40000 WHERE id='sc-00000002'",[])?;
         tx.execute("UPDATE transactions SET is_reversed=1 WHERE id='sc-00000003'",[])?;
         tx.execute("DELETE FROM transactions WHERE id='sc-00000179'",[])?;
-        check(&tx,298,297*50_000-10_000)?;
+        check(&tx,4_498,4_497*50_000-10_000)?;
         tx.rollback()?;
-        check(conn,300,299*50_000)?;
+        check(conn,4_500,4_499*50_000)?;
 
         // A different WAL reader sees a consistent earlier register while a
         // posting update changes both the source row and the daily aggregate.
         let mut reader=hisab_desktop_lib::db::open_existing_connection(&state.paths.db_path)?;
         let read_snapshot=reader.transaction()?;
-        check(&read_snapshot,300,299*50_000)?;
+        check(&read_snapshot,4_500,4_499*50_000)?;
         conn.execute("UPDATE transactions SET amount_paise=40000 WHERE id='sc-00000002'",[])?;
-        check(&read_snapshot,300,299*50_000)?;
+        check(&read_snapshot,4_500,4_499*50_000)?;
         read_snapshot.commit()?;
-        check(&reader,300,299*50_000-10_000)?;
+        check(&reader,4_500,4_499*50_000-10_000)?;
         Ok(())
     }).unwrap();
 }
@@ -1282,6 +1293,10 @@ fn daily_sales_register_reconciles_dates_deep_pages_and_one_transaction_snapshot
 #[ignore = "release benchmark on an isolated synthetic snapshot or generated tiers"]
 fn release_gate_profile() {
     let anchor = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let requested_tier = std::env::var("HISAB_RELEASE_QA_TIER")
+        .ok()
+        .map(|value| value.parse::<i64>().expect("numeric scale tier"));
+    let connection_cold = std::env::var("HISAB_RELEASE_QA_COLD").as_deref() == Ok("1");
     let root = TempDir::new().unwrap();
     let existing = std::env::var_os("HISAB_RELEASE_QA_DATA").map(std::path::PathBuf::from);
     let data = existing.as_deref().unwrap_or(root.path());
@@ -1329,7 +1344,11 @@ fn release_gate_profile() {
                     address: None, notes: None, opening_balance_paise: None, opening_date: None,
                 })?.id);
             }
-            vec![10_000, 100_000, 1_000_000]
+            match requested_tier {
+                Some(rows @ (10_000 | 100_000 | 1_000_000)) => vec![rows],
+                None => vec![10_000, 100_000, 1_000_000],
+                Some(rows) => panic!("unsupported generated scale tier {rows}"),
+            }
         };
         let party = conn.query_row("SELECT id FROM customers WHERE name='Optimization party 0010'", [], |r| r.get::<_,String>(0))?;
         let mut previous = 0;
@@ -1415,7 +1434,15 @@ fn release_gate_profile() {
                     let start=Instant::now();
                     run()?;
                     eprintln!("RELEASE_FIRST tier={rows} op={label} ms={:.3}",start.elapsed().as_secs_f64()*1_000.0);
-                    measure(rows,label,samples,run)?;
+                    if connection_cold {
+                        measure_after_setup(
+                            rows, &format!("{label}-connection-cold"), samples,
+                            || Ok(conn.execute_batch("PRAGMA shrink_memory")?),
+                            run,
+                        )?;
+                    } else {
+                        measure(rows, label, samples, run)?;
+                    }
                 }
             }
             if only.as_deref().is_none_or(|x|x.split(',').any(|s|s=="entry")) {
@@ -1438,7 +1465,15 @@ fn release_gate_profile() {
                 let start=Instant::now();
                 run()?;
                 eprintln!("RELEASE_FIRST tier={rows} op=entry ms={:.3}",start.elapsed().as_secs_f64()*1_000.0);
-                measure(rows,"entry",samples,run)?;
+                if connection_cold {
+                    measure_after_setup(
+                        rows, "entry-connection-cold", samples,
+                        || Ok(conn.execute_batch("PRAGMA shrink_memory")?),
+                        run,
+                    )?;
+                } else {
+                    measure(rows, "entry", samples, run)?;
+                }
             }
             if only.as_deref().is_none_or(|x|x.split(',').any(|s|s=="payments-actual-product")) {
                 let tx=conn.transaction()?;

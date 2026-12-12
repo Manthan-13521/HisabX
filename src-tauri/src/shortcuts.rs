@@ -2,9 +2,9 @@
 
 use crate::error::{AppError, AppResult};
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,9 +45,9 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &str, &str, &str)] = &[
 
 pub fn get_shortcuts(conn: &Connection) -> AppResult<Vec<ShortcutBinding>> {
     let mut stmt = conn.prepare("SELECT action_id, keys FROM keyboard_shortcuts")?;
-    let overrides: std::collections::HashMap<String, String> = stmt
+    let overrides: HashMap<String, String> = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
+        .collect::<Result<HashMap<_, _>, _>>()?;
 
     Ok(DEFAULT_SHORTCUTS
         .iter()
@@ -115,10 +115,10 @@ pub fn save_shortcuts(
         normalized.push((u.action_id, chord));
     }
 
-    // Check duplicate key assignments across merged effective bindings
-    let mut merged: std::collections::HashMap<String, String> = DEFAULT_SHORTCUTS
-        .iter()
-        .map(|(id, _, _, def_k)| ((*id).to_string(), (*def_k).to_string()))
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut merged: HashMap<_, _> = get_shortcuts(&tx)?
+        .into_iter()
+        .map(|binding| (binding.action_id, binding.keys))
         .collect();
     for (id, k) in &normalized {
         merged.insert(id.clone(), k.clone());
@@ -135,7 +135,6 @@ pub fn save_shortcuts(
     }
 
     let now_str = Utc::now().to_rfc3339();
-    let tx = conn.transaction()?;
     for (id, chord) in normalized {
         tx.execute(
             "INSERT INTO keyboard_shortcuts (action_id, keys, updated_at)
@@ -151,4 +150,55 @@ pub fn save_shortcuts(
 pub fn reset_shortcuts(conn: &Connection) -> AppResult<Vec<ShortcutBinding>> {
     conn.execute("DELETE FROM keyboard_shortcuts", [])?;
     get_shortcuts(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_shortcut_updates_reject_a_persisted_conflict() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE keyboard_shortcuts (
+                 action_id TEXT PRIMARY KEY, keys TEXT NOT NULL, updated_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        let binding = |action: &str, keys: &str| UpdateShortcutInput {
+            action_id: action.into(),
+            keys: keys.into(),
+        };
+        save_shortcuts(&mut conn, vec![binding("customer_search", "Ctrl+Shift+9")]).unwrap();
+
+        let error = save_shortcuts(&mut conn, vec![binding("focus_date", "ctrl+shift+9")])
+            .expect_err("an incremental update must respect an existing override");
+        assert!(matches!(error, AppError::Conflict(_)));
+        let stored = get_shortcuts(&conn).unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .find(|b| b.action_id == "customer_search")
+                .unwrap()
+                .keys,
+            "Ctrl+Shift+9"
+        );
+        assert_eq!(
+            stored
+                .iter()
+                .find(|b| b.action_id == "focus_date")
+                .unwrap()
+                .keys,
+            "F2"
+        );
+
+        save_shortcuts(
+            &mut conn,
+            vec![
+                binding("customer_search", "F3"),
+                binding("focus_date", "Ctrl+Shift+9"),
+            ],
+        )
+        .unwrap();
+    }
 }
