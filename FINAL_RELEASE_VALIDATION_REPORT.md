@@ -413,3 +413,58 @@ Installer **6,501,408 bytes**, PE product version **1.0.0.0**, **AMD64** payload
 **NO-GO for commercial release.** Search, cold Payments, Dashboard, and System Health latency targets remain open at 3M. Realistic long-term archive capacity, complete UI coverage, native Intel/AMD Windows acceptance, live provider verification and signing remain gating items. The verified source can be synchronized while the published controlled-pilot release assets remain in place.
 
 Evidence under the existing campaign workspace `work/hisab-optimization`: before/after logs, per-index dbstat records, component profiles, posting probe, storage prototypes, backup-capacity log, Windows evidence zip, installer build/integrity logs, and digest manifest.
+
+## 24. Final core storage and backup follow-up
+
+Continued from `b3567b1` with synthetic datasets and Schema v16. The release stays **NO-GO**. This follow-up changes party-history storage, Payments aggregates and encrypted archives. It reuses the completed 20-year campaign. Search semantics, financial formulas, statutory protections and the published controlled-pilot release stay in place.
+
+### Schema and financial parity
+
+- The migration replaces the party summary's surrogate UUID and duplicate key indexes with a `WITHOUT ROWID` table keyed by the existing logical identity, party and summary date. It checks row counts and every retained field in the same transaction before dropping the old table. All six paise fields, original date and epoch, names and timestamps remain available. Deleted-party cleanup uses the same key.
+- The existing pre-migration snapshot is retained under a unique filename. The rollback test injected an error after the history copy and verified Schema v15, all prior rows and enabled foreign keys. A separate v15 backup restored and migrated successfully. A rollback to the older installed application requires a compatible v15 snapshot. Opening a migrated database with older code is outside the supported rollback procedure.
+- Payments now maintains exact daily buckets in the same SQLite transaction as inserts, edits, reversal updates and deletes, including maintenance cleanup. Date-aligned method and direction filters read the aggregate. Party, product, substring searches and date bounds that do not align with the buckets use the transaction scan. Historical summaries continue to use the existing calculation and reversed-inclusive lists obtain their exact count separately.
+- The parity checks covered posting, edit across dates and methods, reversal, delete and rollback, Schema v15 restore, and recent and historical reporting. The accounting shadow oracle and receipt/cleanup tests passed. Dedicated payroll UI testing remained outside this campaign.
+
+| Identical synthetic workload | Before | After |
+| --- | ---: | ---: |
+| 3M active records, warm Payments P50 / P95 | 219.798 / 302.220 ms, raw active totals only | 0.555 / 6.337 ms, uncached rollup and first page |
+| 50,000 party days, table plus index allocation | 16,478,208 bytes | 6,131,712 bytes |
+| Daily rollup allocation at 3M rows | None | 167,936 bytes |
+| Small fixture, 100 durable payments P50 / P95 | 0.655 / 0.959 ms | 0.736 / 1.237 ms |
+| Small fixture, 25 durable reversals P50 / P95 | 0.450 / 0.570 ms | 0.612 / 0.772 ms |
+
+The 3M benchmark reused the captured Schema v15 snapshot. Both paths returned 1,000,000 payments and exactly 25,000,000,000 paise in active receipts. Eleven samples were taken for each. The party fixture migrated with every daily field intact, using 62.8% less allocated table/index space. This is allocation, not instant file shrinkage. SQLite may reuse freed pages until the existing Optimize Database operation compacts the file. Snapshot and migration took 137.8 seconds on this Mac. The posting comparison measures small synthetic ledgers and cannot establish write throughput on live large datasets.
+
+### Streaming archive and recovery
+
+New archives use v2 with Argon2id and AES-256-GCM via RustCrypto STREAM-BE32. The writer compresses directly into authenticated 4 MiB frames. The header belongs to each frame's associated data. A final authenticated frame carries exact compressed size and SHA-256. The reader verifies the stream, gzip checksum and final frame before publishing staged extraction. The archive is written to a disposable file and published only after synchronization and hashing. The existing v1 reader remains for older backups. Older clients need upgrading to read v2.
+
+The v2 application ceiling is 32 GiB compressed and 128 GiB of extracted regular files. At the existing 5 MiB R2 upload part size the v2 limit stays below 10,000 parts. Drive still uses resumable transport. Provider quotas remain independent. This campaign exercised just over 1 GiB rather than the new maximum or live provider quotas. [RustCrypto STREAM](https://docs.rs/aead-stream/latest/aead_stream/) · [Drive uploads](https://developers.google.com/workspace/drive/api/guides/manage-uploads) · [R2 uploads](https://developers.cloudflare.com/r2/objects/upload-objects/)
+
+| Check | Actual result |
+| --- | --- |
+| Archive above the old ceiling | 1,075,123,410-byte file, including 1,075,118,705 compressed bytes. Decrypt and extraction matched the original SHA-256. Encryption took 44.0 seconds and the archive round trip took 67.5 seconds. Peak standalone test RSS was 49,135,616 bytes (46.9 MiB). |
+| Realistic receipt fixture | 100,000 active transactions, 5,000 retained statutory rows with items, 3,650 historical party days and 320 distinct synthetic receipts. The v2 archive with receipts measured 326,905,021 bytes. Fresh restore matched record counts, party balances, attachment integrity and zero journal drift. |
+| Legacy restore, corruption and passwords | Legacy v1 fixture restored. Generated frame boundaries round-tripped. Modified ciphertext, metadata and truncation were rejected. Existing destinations remained intact under wrong passwords. |
+| Physical disk exhaustion | V2 packaging and extraction each failed cleanly on a separate 16 MiB mounted volume. Neither published a partial result. The preceding encrypted backup still restored. |
+| Backup schedules and retention | Changed-only daily backup at the IST boundary, three managed local recovery points and controlled latest-two per provider passed. Controlled interrupted upload/download and sanitized replacement regressions passed, including cleanup-generation guards. |
+| Live providers | Blocked. No isolated Drive or R2 credentials were configured. No live upload, recovery or quota pass is claimed. |
+
+The receipt fixture and the oversized archive are separate tests. The oversized fixture verifies the compressed archive format and byte-exact extraction. The receipt fixture exercises a restorable application database with statutory records and receipts.
+
+### Windows and commercial decision
+
+**PASS for the isolated installer lifecycle and backend checks on Windows 11 ARM under x64 emulation.** NSIS installed the predecessor, upgraded it to the candidate, installed the candidate in a fresh directory, and uninstalled both test copies. Upgrade and fresh payloads matched the extracted SHA-256. The Windows builds passed two storage and Payments tests and five isolation and recovery tests. The normal business database and WAL fingerprints and desktop shortcut matched before and after the checks.
+
+**BLOCKED for candidate Windows UI acceptance.** The VM remained at the Windows sign-in screen. The staged GUI runner covers an actual v15-to-v16 app workspace upgrade, fresh install workflows, non-payroll controls and local restore. The earlier 30 Windows UI scenario passes apply to the previous payload. Native Intel/AMD installation remains independently unverified.
+
+The Mac passed 92 distinct targeted Rust regressions, plus the explicit large archive, disk exhaustion, realistic receipt restore and benchmark scenarios. The initial legacy-fixture failure was traced to fixtures that simulated an older schema while leaving v16 tables and triggers present. The corrected fixtures and all affected suites passed on rerun. Live provider tests remain unexecuted.
+
+Unsigned Windows x64 MSVC NSIS candidate, product version **1.0.0**, AMD64 PE, **6,494,610 bytes**. The NSIS archive integrity check passed.
+
+- Installer SHA-256 `dafba0145b1d95e7481cf644c79ea35084f39fe7b7111b998dabba9daac2410c`.
+- Installed payload SHA-256 `a940d151dd865d2517ad6dc8789c5b458d351f1c49a97094e5f632ed0d215b1b`.
+
+The published pilot assets were preserved. Signing, native Intel/AMD Windows, live provider recovery and the remaining commercial gates stay open. The previous broad search and other historical performance measurements still apply. No FTS5, Dashboard or System Health changes were made here.
+
+Supporting evidence is under `work/hisab-final-core`: isolated migration and posting logs, archive profiles, disk-volume and controlled-provider results, installed payload hashes, and Windows evidence.

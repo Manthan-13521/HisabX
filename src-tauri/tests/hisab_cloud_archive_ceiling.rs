@@ -1,11 +1,11 @@
-//! Opt-in QA of the real archive limit with incompressible synthetic bytes.
-use hisab_desktop_lib::{cloud::crypto::encrypt_backup_folder_to_file, error::AppError};
+//! Opt-in round trip above the legacy encrypted archive ceiling.
+use hisab_desktop_lib::{cloud::crypto::{decrypt_backup_file_to_folder, encrypt_backup_folder_to_file, read_encrypted_archive_header}, storage::sha256_file};
 use rand::{rngs::StdRng, RngCore, SeedableRng};
 use std::{fs::File, io::Write, time::Instant};
 
 #[test]
 #[ignore = "opt-in; writes just over 1 GiB of synthetic test data"]
-fn over_one_gib_compressed_backup_fails_without_publishing_an_archive() {
+fn streams_and_restores_over_one_gib_compressed_archive() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("backup");
     std::fs::create_dir(&source).unwrap();
@@ -19,9 +19,9 @@ fn over_one_gib_compressed_backup_fails_without_publishing_an_archive() {
     }
     local_backup.sync_all().unwrap();
     drop(local_backup);
-    let destination = root.path().join("rejected.hisab.enc");
+    let destination = root.path().join("large.hisab.enc");
     let started = Instant::now();
-    let result = encrypt_backup_folder_to_file(
+    let written = encrypt_backup_folder_to_file(
         &source,
         &destination,
         "SyntheticCloudQA#1",
@@ -30,19 +30,18 @@ fn over_one_gib_compressed_backup_fails_without_publishing_an_archive() {
         "synthetic-backup",
         "2026-12-05T00:00:00Z",
         "synthetic-fingerprint",
-    );
-    assert!(
-        matches!(result, Err(AppError::Validation(message)) if message.contains("1 GiB cloud archive limit"))
-    );
-    assert!(!destination.exists());
-    assert!(!destination.with_extension("enc.tmp").exists());
-    assert_eq!(
-        std::fs::metadata(source.join("hisab.db")).unwrap().len(),
-        1025 * 1024 * 1024
-    );
-    println!(
-        "synthetic_input_bytes={} rejection_ms={}",
-        1025 * 1024 * 1024u64,
-        started.elapsed().as_millis()
-    );
+    ).unwrap();
+    let encryption_ms = started.elapsed().as_millis();
+    assert_eq!(written.header.format_version, 2);
+    assert!(written.header.plaintext_size_bytes > 1024 * 1024 * 1024);
+    assert_eq!(read_encrypted_archive_header(&destination).unwrap().plaintext_size_bytes,
+        written.header.plaintext_size_bytes);
+    let extracted = root.path().join("restored");
+    let decrypted = decrypt_backup_file_to_folder(&destination, "SyntheticCloudQA#1", &extracted).unwrap();
+    assert_eq!(decrypted.plaintext_sha256, written.header.plaintext_sha256);
+    assert_eq!(sha256_file(&source.join("hisab.db")).unwrap(),sha256_file(&extracted.join("hisab.db")).unwrap());
+    assert_eq!(std::fs::read(extracted.join("manifest.json")).unwrap(),b"{}");
+    println!("archive_bytes={} compressed_bytes={} encryption_ms={} total_ms={}",
+        written.ciphertext_size_bytes, written.header.plaintext_size_bytes,
+        encryption_ms, started.elapsed().as_millis());
 }

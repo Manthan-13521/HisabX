@@ -25,7 +25,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 argon2 = "0.5"
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["stream"] }
 hmac = "0.12"
 password-hash = "0.5"
 rand = "0.8"
@@ -49,6 +49,8 @@ keyring = { version = "3", features = ["windows-native"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
+tempfile = "3"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
@@ -63,4 +65,3 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
-tempfile = "3"

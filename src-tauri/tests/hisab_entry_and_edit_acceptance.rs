@@ -159,7 +159,11 @@ fn entry_v13_to_v14_migration_zero_fabricated_entries_and_financial_parity() {
             // Simulate upgrading from Schema v13 where entry_activity_log did not exist
             conn.execute_batch(
                 "DROP TABLE IF EXISTS entry_activity_log;
-                 DELETE FROM schema_migrations WHERE version >= 14;",
+                 DROP TRIGGER payment_rollup_insert;
+             DROP TRIGGER payment_rollup_delete;
+             DROP TRIGGER payment_rollup_update;
+             DROP TABLE payment_daily_rollups;
+             DELETE FROM schema_migrations WHERE version >= 14;",
             )?;
             let ver = run_migrations(conn, &state.paths.db_path, &state.paths.backups_dir)?;
             assert_eq!(ver, SCHEMA_VERSION);

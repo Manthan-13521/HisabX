@@ -1215,8 +1215,11 @@ fn schema_v6_upgrade_preserves_payments_and_indexes_duplicate_queries() {
         amount_paise: 99100, reference_no: "QA-INDEX-UTR".into(), date: Some("2024-03-31".into()),
         notes: None, receipt_attachment_id: None, idempotency_key: "qa-idx-pay-first".into(), allow_duplicate: false,
     }).unwrap();
-    // Migration 7 changes only these indexes. Return the fixture to exactly the prior schema.
-    conn.execute_batch("DROP INDEX idx_tx_duplicate_party_date_amount;
+    // Remove the relevant newer artifacts before replaying the version 6 upgrade.
+    conn.execute_batch("DROP TRIGGER payment_rollup_insert;
+        DROP TRIGGER payment_rollup_delete; DROP TRIGGER payment_rollup_update;
+        DROP TABLE payment_daily_rollups;
+        DROP INDEX idx_tx_duplicate_party_date_amount;
         DROP INDEX idx_tx_duplicate_reference;
         DROP INDEX idx_tx_receipt_attachment;
         DELETE FROM schema_migrations WHERE version>=7;").unwrap();

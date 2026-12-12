@@ -1839,15 +1839,14 @@ fn summarize_and_delete_transactions(
 
     for ((cid, sdate), pb) in party_buckets {
         let epoch = ist_start_of_day_epoch_ms(&sdate)?;
-        let pid = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO historical_party_daily_summaries (
-                id, customer_id, customer_name, summary_date, summary_date_epoch_ms,
+                customer_id, customer_name, summary_date, summary_date_epoch_ms,
                 sales_sent_amount_paise, products_received_amount_paise,
                 payments_received_paise, payments_given_paise,
                 adj_receivable_paise, adj_payable_paise,
                 created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
              ON CONFLICT(customer_id, summary_date) DO UPDATE SET
                 customer_name = excluded.customer_name,
                 sales_sent_amount_paise = sales_sent_amount_paise + excluded.sales_sent_amount_paise,
@@ -1858,7 +1857,6 @@ fn summarize_and_delete_transactions(
                 adj_payable_paise = adj_payable_paise + excluded.adj_payable_paise,
                 updated_at = excluded.updated_at",
             params![
-                pid,
                 cid,
                 pb.customer_name,
                 sdate,

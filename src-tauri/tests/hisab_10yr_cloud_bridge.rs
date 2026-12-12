@@ -179,7 +179,7 @@ fn cloud_02_upload_and_rotate_archive() {
         enc_path.file_name().unwrap().to_string_lossy().into_owned()
     });
     let secrets = open_secrets();
-    let (header, _, _) = read_encrypted_archive_header(&enc_path).unwrap();
+    let header = read_encrypted_archive_header(&enc_path).unwrap();
     let enc_sha = sha256_file(&enc_path).unwrap();
     let enc_len = fs::metadata(&enc_path).unwrap().len();
 
@@ -286,7 +286,7 @@ fn cloud_03_failure_isolation_and_bad_password() {
     let recovery_pass = env_or_panic("HISAB_RECOVERY_PASS");
     let secrets = open_secrets();
     let (client_id, ep, fid) = load_google_client_config();
-    let (header, _, _) = read_encrypted_archive_header(&enc_path).unwrap();
+    let header = read_encrypted_archive_header(&enc_path).unwrap();
     let enc_sha = sha256_file(&enc_path).unwrap();
 
     // 1. Failing R2 config (invalid secret/bucket) must not block Google Drive upload or listing

@@ -469,6 +469,10 @@ fn sales_trends_migration_v12_to_v13_and_backup_restore() {
         // Simulate Schema v12 database state before v13 migration
         conn.execute_batch(
             "DROP TABLE IF EXISTS sales_daily_summaries;
+             DROP TRIGGER payment_rollup_insert;
+             DROP TRIGGER payment_rollup_delete;
+             DROP TRIGGER payment_rollup_update;
+             DROP TABLE payment_daily_rollups;
              DELETE FROM schema_migrations WHERE version >= 13;",
         )
         .unwrap();

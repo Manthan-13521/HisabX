@@ -676,7 +676,7 @@ fn suite4c_cloud_chunked_drive_multipart_r2_abort_corrupt_archive_and_stale_rest
         false, // DB-only fallback mode
     )
     .unwrap();
-    let (hdr, _, _) = read_encrypted_archive_header(&enc_file).unwrap();
+    let hdr = read_encrypted_archive_header(&enc_file).unwrap();
     assert!(!hdr.attachments_included);
     let out_ext = tmp.path().join("unpacked");
     assert!(

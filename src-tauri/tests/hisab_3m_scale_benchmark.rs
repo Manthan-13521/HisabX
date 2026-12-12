@@ -936,13 +936,13 @@ fn optimization_backup_capacity() {
         let tx = conn.transaction()?;
         let mut row = tx.prepare_cached(
             "INSERT INTO historical_party_daily_summaries
-             (id,customer_id,customer_name,summary_date,summary_date_epoch_ms,
+             (customer_id,customer_name,summary_date,summary_date_epoch_ms,
               sales_sent_amount_paise,products_received_amount_paise,payments_received_paise,payments_given_paise,created_at,updated_at)
-             VALUES (?1,?2,'Synthetic capacity party',?3,?4,50000,10000,25000,5000,?3,?3)"
+             VALUES (?1,'Synthetic capacity party',?2,?3,50000,10000,25000,5000,?2,?2)"
         )?;
         for days in 0..3650 {
             let date = (day - Duration::days(days+3651)).to_string();
-            row.execute(params![format!("archive-day-{days}"), party.id, date,
+            row.execute(params![party.id, date,
                 hisab_desktop_lib::services::ist_start_of_day_epoch_ms(&date)?])?;
         }
         drop(row);

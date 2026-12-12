@@ -1138,6 +1138,22 @@ pub(crate) fn list_payments_cached(
     payments_register(conn, filter, false, Some(cache))
 }
 
+fn payment_rollup_supports(filter: &TransactionFilter) -> AppResult<bool> {
+    if [&filter.customer_id, &filter.search, &filter.product_id, &filter.product_name]
+        .into_iter()
+        .any(|value| value.as_deref().is_some_and(|text| !text.trim().is_empty()))
+    {
+        return Ok(false);
+    }
+    let start = filter.start_date.as_deref().map(str::trim).filter(|text| !text.is_empty());
+    let end = filter.end_date.as_deref().map(str::trim).filter(|text| !text.is_empty());
+    let bounds = [
+        start.map(ist_start_of_day_epoch_ms).transpose()?,
+        end.map(ist_end_exclusive_epoch_ms).transpose()?,
+    ];
+    Ok(bounds.into_iter().flatten().all(|epoch| epoch.rem_euclid(86_400_000) == 66_600_000))
+}
+
 fn payments_register(
     conn: &Connection,
     filter: &TransactionFilter,
@@ -1153,7 +1169,21 @@ fn payments_register(
     sum_filter.include_reversed = Some(false);
     let (sum_where_sql, sum_binds) = build_transaction_where_clause(&sum_filter)?;
     let sum_from = transaction_from(&sum_filter);
-    let load_totals = || conn.query_row(
+    let load_totals = || {
+        if payment_rollup_supports(&sum_filter)? {
+            return Ok::<_, AppError>(conn.query_row(
+                &format!(
+                    "SELECT COALESCE(SUM(row_count), 0), COALESCE(SUM(receipt_paise), 0),
+                            COALESCE(SUM(disbursement_paise), 0)
+                     FROM (SELECT *, bucket_epoch_ms AS tx_date_epoch_ms,
+                                  0 AS is_reversed, 'PAYMENT' AS doc_kind, 1 AS paid_amount_paise
+                           FROM payment_daily_rollups) t {sum_where_sql}"
+                ),
+                rusqlite::params_from_iter(sum_binds.iter()),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?);
+        }
+        Ok(conn.query_row(
         &format!(
             "SELECT
                 COUNT(*),
@@ -1170,7 +1200,8 @@ fn payments_register(
         ),
         rusqlite::params_from_iter(sum_binds.iter()),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    );
+        )?)
+    };
     let (active_count, total_receipts_paise, total_disbursements_paise) = if let Some(cache) = cache {
         match &cache.entry {
             Some((sql, binds, totals)) if *sql == sum_where_sql && *binds == sum_binds => *totals,

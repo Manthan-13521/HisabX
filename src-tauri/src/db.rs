@@ -32,7 +32,9 @@ const HISAB_MIGRATION_014_SQL: &str =
     include_str!("../migrations/014_hisab_entry_activity_log.sql");
 const HISAB_MIGRATION_015_SQL: &str =
     include_str!("../migrations/015_hisab_perf_indexes_and_revisions.sql");
-pub const SCHEMA_VERSION: i64 = 15;
+const HISAB_MIGRATION_016_SQL: &str =
+    include_str!("../migrations/016_hisab_compact_party_and_payments.sql");
+pub const SCHEMA_VERSION: i64 = 16;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -93,6 +95,7 @@ pub fn apply_pragmas(conn: &Connection) -> AppResult<()> {
     conn.execute_batch(
         "
         PRAGMA foreign_keys = ON;
+        PRAGMA recursive_triggers = ON;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = FULL;
         PRAGMA secure_delete = ON;
@@ -171,6 +174,12 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
         0
     };
 
+    if current_version > SCHEMA_VERSION {
+        return Err(AppError::DatabaseCorrupted(format!(
+            "This database uses schema {current_version}. Open it with a compatible version of Hisab."
+        )));
+    }
+
     if current_version < SCHEMA_VERSION {
         if current_version > 0 && db_path.exists() {
             let db_copy_bytes = crate::services::housekeeping::estimate_db_with_wal_bytes(db_path);
@@ -181,9 +190,10 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 "schema migration safety snapshot",
             )?;
             let pre_mig = backups_dir.join(format!(
-                "pre_migration_v{}_{}.db",
+                "pre_migration_v{}_{}_{}.db",
                 current_version,
-                Utc::now().format("%Y%m%dT%H%M%SZ")
+                Utc::now().format("%Y%m%dT%H%M%SZ"),
+                uuid::Uuid::new_v4().simple()
             ));
             let copy_res = (|| -> AppResult<()> {
                 let mut dst = Connection::open(&pre_mig)?;
@@ -599,6 +609,42 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![15, "015_hisab_perf_indexes_and_revisions", now_str],
+                )?;
+            }
+            if current_version < 16 {
+                tx.execute_batch(HISAB_MIGRATION_016_SQL)?;
+                let count_differs: bool = tx.query_row(
+                    "SELECT (SELECT COUNT(*) FROM historical_party_daily_summaries) <>
+                            (SELECT COUNT(*) FROM historical_party_daily_compact)",
+                    [], |row| row.get(0),
+                )?;
+                let content_differs: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM historical_party_daily_summaries old
+                        LEFT JOIN historical_party_daily_compact new USING (customer_id, summary_date)
+                        WHERE new.customer_id IS NULL OR
+                         old.customer_name IS NOT new.customer_name OR
+                         old.summary_date_epoch_ms IS NOT new.summary_date_epoch_ms OR
+                         old.sales_sent_amount_paise IS NOT new.sales_sent_amount_paise OR
+                         old.products_received_amount_paise IS NOT new.products_received_amount_paise OR
+                         old.payments_received_paise IS NOT new.payments_received_paise OR
+                         old.payments_given_paise IS NOT new.payments_given_paise OR
+                         old.adj_receivable_paise IS NOT new.adj_receivable_paise OR
+                         old.adj_payable_paise IS NOT new.adj_payable_paise OR
+                         old.created_at IS NOT new.created_at OR
+                         old.updated_at IS NOT new.updated_at)",
+                    [], |row| row.get(0),
+                )?;
+                if count_differs || content_differs {
+                    return Err(AppError::DatabaseCorrupted("Historical party migration parity failed".into()));
+                }
+                tx.execute_batch(
+                    "DROP TABLE historical_party_daily_summaries;
+                     ALTER TABLE historical_party_daily_compact RENAME TO historical_party_daily_summaries;",
+                )?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (16, ?1, ?2)",
+                    rusqlite::params!["016_hisab_compact_party_and_payments", Utc::now().to_rfc3339()],
                 )?;
             }
             tx.commit()?;

@@ -162,6 +162,10 @@ fn schema_seven_backup_restores_without_rewriting_legacy_attachment() {
              ALTER TABLE cloud_backup_settings DROP COLUMN latest_cloud_archive_attachments_included;
              ALTER TABLE cloud_backup_settings DROP COLUMN last_cloud_backup_at;
              ALTER TABLE cloud_backup_records DROP COLUMN attachments_included;
+             DROP TRIGGER payment_rollup_insert;
+             DROP TRIGGER payment_rollup_delete;
+             DROP TRIGGER payment_rollup_update;
+             DROP TABLE payment_daily_rollups;
              DELETE FROM schema_migrations WHERE version >= 8;"
         )?;
         let backup = backup::create_backup(conn, &state.paths, None, "v7")?;
