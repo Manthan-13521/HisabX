@@ -1,8 +1,16 @@
 #[path = "common/receipt_fixture.rs"]
 mod receipt_fixture;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[path = "common/windows_daily_restart.rs"]
+mod windows_daily_restart;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[path = "common/workday_checkpoint.rs"]
+mod workday_checkpoint;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+use workday_checkpoint as checkpoint;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use chrono::{Duration, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate};
 use hisab_desktop_lib::auth::hash_password;
 use hisab_desktop_lib::backup;
 use hisab_desktop_lib::cloud::crypto::{
@@ -35,6 +43,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
 
+#[cfg_attr(all(target_os = "windows", target_arch = "x86_64"), derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize))]
 #[derive(Default, Clone)]
 struct DayAccum {
     gross_sales: i128,
@@ -266,18 +275,55 @@ fn print_44_table_audit(conn: &Connection, db_path: &std::path::Path, tag: &str)
 #[test]
 #[ignore = "heavy 20-year 3.2M+ transaction lifecycle campaign"]
 fn campaign_a_20_year_full_lifecycle_simulation() {
+    run_lifecycle(false);
+}
+
+#[test]
+#[ignore = "Windows x64 durability workload with 200 sales/payment operations per weekday"]
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn windows_workday_200_lifecycle() {
+    run_lifecycle(true);
+}
+
+fn run_lifecycle(workdays: bool) {
     std::env::set_var("HISAB_FORBID_DEFAULT_DATA_DIR", "1");
     std::env::set_var("HISAB_SECRET_BACKEND", "memory");
     let t_start = Instant::now();
-    let dir = TempDir::new().unwrap();
-    let state = AppState::initialize_with_secrets(
-        dir.path().to_path_buf(),
-        Arc::new(MemorySecretStore::new()),
-    )
-    .unwrap();
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let (root, desktop) = if workdays {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HISAB_WORKDAY_QA_ROOT").expect("Dedicated Windows QA directory"),
+        ).canonicalize().unwrap();
+        let desktop = windows_daily_restart::WindowsDesktop::from_env(&root);
+        (Some(root), Some(desktop))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    let root: Option<std::path::PathBuf> = None;
+    let temporary = (!workdays).then(|| TempDir::new().unwrap());
+    let fixture = match root.as_ref() {
+        Some(root) => {
+            assert_eq!(std::env::var("HISAB_FAIL_CLOSED_ISOLATION").as_deref(), Ok("1"));
+            let fixture = root.join("hisab-workday-resumed").canonicalize().unwrap();
+            assert_eq!(fixture.parent(), Some(root.as_path()));
+            assert!(root.join("interrupted-evidence/logs/startup.log").is_file());
+            assert!(fixture.join("data/hisab.db").is_file());
+            fixture
+        }
+        None => temporary.as_ref().unwrap().path().to_path_buf(),
+    };
+    let open = || AppState::initialize_with_secrets(fixture.clone(), Arc::new(MemorySecretStore::new())).unwrap();
+    let state = open();
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let mut state = state;
+    eprintln!("WORKDAY_FIXTURE path={}", fixture.display());
 
     let account_id: String = state
         .with_conn(|conn| {
+            if workdays {
+                return Ok(conn.query_row("SELECT id FROM auth_account LIMIT 1", [], |r| r.get(0))?);
+            }
             conn.execute(
                 "UPDATE business_profile SET gst_registration_type = 'UNREGISTERED', entity_type = 'PROPRIETORSHIP' WHERE id = 1",
                 [],
@@ -302,6 +348,7 @@ fn campaign_a_20_year_full_lifecycle_simulation() {
     let mut att_ids = Vec::new();
     let sample_png_b64 = BASE64.encode(receipt_fixture::receipt_png(false, false));
 
+    if !workdays {
     state
         .with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -355,10 +402,15 @@ fn campaign_a_20_year_full_lifecycle_simulation() {
         })
         .unwrap();
 
+    }
+
     // Simulate 20 full FYs: 2007-04-01 .. 2027-03-31 (7,305 calendar days), 450 tx/day = 3,287,250 tx!
     let start_day = NaiveDate::from_ymd_opt(2007, 4, 1).unwrap();
     let total_days = 7305usize;
-    let tx_per_day = 450usize;
+    let tx_per_day = if workdays { 200usize } else { 450usize };
+    let mut working_days = 0;
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let mut desktop_restarts = 0;
     let mut total_posted_tx = 0i64;
     let mut total_deleted_tx = 0i64;
     let mut total_reversals_pairs = 0i64;
@@ -372,22 +424,110 @@ fn campaign_a_20_year_full_lifecycle_simulation() {
     });
     // Cap batches at the exact fiscal checkpoints so no reporting window straddles a milestone.
     let mut day_start = 0;
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let mut committed = 0;
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let mut finished_fiscal_day = 0;
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    if let Some(root) = &root {
+        state.with_conn(|conn| {
+            party_ids = (0..1250).map(|i| {
+                if i == 10 {
+                    // The permanent erasure intentionally removed the old UUID.
+                    // Keep a test-only key that cannot appear in application rows.
+                    "<independent permanently deleted marker>".into()
+                } else {
+                    conn.query_row("SELECT id FROM customers WHERE name=?1",
+                                   [format!("Party_{i:04}")], |r| r.get(0)).unwrap()
+                }
+            }).collect();
+            marker_party_id = party_ids[10].clone();
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM customers", [], |r| r.get::<_, i64>(0))?, 1249);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM customers WHERE name=?1", [marker_party_name], |r| r.get::<_, i64>(0))?, 0);
+            committed = checkpoint::committed_day(conn);
+            assert!((checkpoint::LEGACY_COMMITTED..=total_days).contains(&committed));
+            checkpoint::setup(conn);
+            let selected = checkpoint::position(conn);
+            if let Some((seed, fiscal)) = selected {
+                assert_eq!(seed, checkpoint::LEGACY_COMMITTED);
+                finished_fiscal_day = fiscal;
+            } else {
+                assert_eq!(committed, checkpoint::LEGACY_COMMITTED);
+                finished_fiscal_day = 1827;
+            }
+            let mut replay = checkpoint::Replay::from_schedule(&party_ids, committed, finished_fiscal_day);
+            if selected.is_none() {
+                let legacy_log_hash = checkpoint::verify_legacy_log(&root.join("interrupted-evidence/logs/startup.log"));
+                let periodic = checkpoint::Replay::from_schedule(&party_ids, 2020, 1827);
+                assert_eq!((periodic.weekdays, periodic.posted), (1443, 288_611));
+                replay = replay.verify(conn, &party_ids, "LEGACY_COMMITTED_DAY_2039");
+                verify_db_integrity(conn)?;
+                assert!(verify_foreign_keys(conn)?);
+                let tx = conn.unchecked_transaction()?;
+                tx.execute(
+                    "INSERT INTO qa_workday_position VALUES(1,?1,?2,?3,?4,?5,?6)",
+                    params![committed as i64, checkpoint::LEGACY_RESTARTED as i64, legacy_log_hash, finished_fiscal_day as i64,
+                        serde_json::to_string(&replay.oracle.customer_balances).unwrap(),
+                        serde_json::to_string(&replay.oracle.days).unwrap()],
+                )?;
+                checkpoint::record_posting(&tx, committed, &checkpoint::Counters {
+                    weekdays: replay.weekdays, posted: replay.posted,
+                    deleted: replay.deleted, reversals: replay.reversals,
+                }, &replay.oracle)?;
+                tx.commit()?;
+            }
+            checkpoint::verify_posting(conn, committed, finished_fiscal_day, &replay);
+            let (restarts, last): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(day),2038) FROM qa_workday_daily WHERE restart_proof IS NOT NULL",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            desktop_restarts = checkpoint::LEGACY_RESTARTED + restarts as usize;
+            assert_eq!(desktop_restarts, last as usize);
+            assert!(matches!(committed - desktop_restarts, 0 | 1));
+            working_days = replay.weekdays;
+            total_posted_tx = replay.posted;
+            total_deleted_tx = replay.deleted;
+            total_reversals_pairs = replay.reversals;
+            oracle = replay.oracle;
+            let unfinished_fiscal = fiscal_checkpoints.iter()
+                .any(|(day, _)| *day == committed && *day > finished_fiscal_day);
+            day_start = if unfinished_fiscal || committed > desktop_restarts { committed - 1 } else { committed };
+            eprintln!("WORKDAY_RESUME committed={committed} verified_restarts={desktop_restarts} fiscal_day={finished_fiscal_day} posted={total_posted_tx} deleted={total_deleted_tx}");
+            Ok(())
+        }).unwrap();
+        if std::env::var_os("HISAB_WORKDAY_VERIFY_ONLY").is_some() {
+            return;
+        }
+    }
     while day_start < total_days {
         let (next_milestone, _) = fiscal_checkpoints
             .iter()
             .find(|(days, _)| *days > day_start)
             .unwrap();
-        let day_end = (day_start + 15).min(*next_milestone);
+        let days_per_batch = if workdays { 1 } else { 15 };
+        let day_end = (day_start + days_per_batch).min(*next_milestone);
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let needs_posting = !workdays || day_end > committed;
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+        let needs_posting = true;
+        if needs_posting {
         state
             .with_conn(|conn| {
-                // Keep WAL fast during bulk simulation, then checkpoint & verify at milestones
-                conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+                if !workdays {
+                    // Keep the legacy bulk fixture's benchmark settings.
+                    conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+                }
                 let tx = conn.unchecked_transaction()?;
                 for d_off in day_start..day_end {
                     let cur_date = start_day + Duration::days(d_off as i64);
+                    if workdays && cur_date.weekday().number_from_monday() > 5 {
+                        continue;
+                    }
+                    working_days += 1;
                     let d_str = cur_date.format("%Y-%m-%d").to_string();
                     let day_bucket = oracle.days.entry(d_str.clone()).or_default();
 
+                    let posts_before_day = total_posted_tx;
                     for k in 0..tx_per_day {
                         let global_idx = (d_off as i64) * (tx_per_day as i64) + (k as i64);
                         // Pick an active party (skip permanently deleted marker once removed)
@@ -616,6 +756,7 @@ fn campaign_a_20_year_full_lifecycle_simulation() {
                         }
                     }
 
+                    assert_eq!(total_posted_tx - posts_before_day, tx_per_day as i64);
                     // Periodic edit and reversal on an eligible party; parties 0–4 remain on legal hold.
                     if d_off > 0 && d_off % 365 == 0 {
                         let s_edit = post_sale_in_tx(
@@ -690,18 +831,76 @@ fn campaign_a_20_year_full_lifecycle_simulation() {
                         total_reversals_pairs += 1;
                     }
                 }
+                if workdays {
+                    tx.execute(
+                        "INSERT INTO app_metadata (key,value) VALUES ('qa_last_calendar_day', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        [day_end.to_string()],
+                    )?;
+                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    checkpoint::record_posting(&tx, day_end, &checkpoint::Counters {
+                        weekdays: working_days, posted: total_posted_tx,
+                        deleted: total_deleted_tx, reversals: total_reversals_pairs,
+                    }, &oracle)?;
+                }
                 tx.commit()?;
                 // Simulate natural 7-day rolling Entry retention cleanup after each batch
                 purge_expired_entry_activity_at(
                     conn,
-                    NaiveDate::from_ymd_opt(2099, 1, 1).unwrap(),
+                    if workdays {
+                        start_day + Duration::days(day_end as i64 - 1)
+                    } else {
+                        NaiveDate::from_ymd_opt(2099, 1, 1).unwrap()
+                    },
                 )?;
                 Ok(())
             })
             .unwrap();
+        }
+
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if let Some(desktop) = desktop.as_ref().filter(|_| day_end > desktop_restarts) {
+            if !needs_posting {
+                state.with_conn(|conn| {
+                    purge_expired_entry_activity_at(conn, start_day + Duration::days(day_end as i64 - 1))?;
+                    Ok(())
+                }).unwrap();
+            }
+            drop(state);
+            let proof = desktop.restart(&fixture, day_end, checkpoint::FISCAL.iter().any(|(day, _)| *day == day_end));
+            state = open();
+            state.with_conn(|conn| {
+                let marker: String = conn.query_row(
+                    "SELECT value FROM app_metadata WHERE key='qa_last_calendar_day'", [], |row| row.get(0),
+                )?;
+                assert_eq!(marker, day_end.to_string());
+                let lower = (day_start * tx_per_day) as i64;
+                let upper = (day_end * tx_per_day) as i64;
+                let daily: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM transactions WHERE idempotency_key >= ?1 AND idempotency_key < ?2",
+                    params![format!("c20-tx-{lower:09}"), format!("c20-tx-{upper:09}")], |row| row.get(0),
+                )?;
+                let d = start_day + Duration::days(day_start as i64);
+                let expected = if d.weekday().number_from_monday() <= 5 { tx_per_day as i64 } else { 0 };
+                assert_eq!(daily, expected, "acknowledged business postings on {d}");
+                assert_eq!(conn.execute(
+                    "UPDATE qa_workday_daily SET restart_proof=?1 WHERE day=?2 AND restart_proof IS NULL",
+                    params![serde_json::to_string(&proof).unwrap(), day_end as i64],
+                )?, 1);
+                Ok(())
+            }).unwrap();
+            desktop_restarts += 1;
+            if day_end == 1 || day_end % 20 == 0 {
+                eprintln!("WORKDAY_PROGRESS calendar_days={day_end} working_days={working_days} posted={total_posted_tx} desktop_restarts={desktop_restarts}");
+            }
+        }
 
         day_start = day_end;
-        if let Some((_, year)) = fiscal_checkpoints.iter().find(|(days, _)| *days == day_end) {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let needs_fiscal = !workdays || day_end > finished_fiscal_day;
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+        let needs_fiscal = true;
+        if let Some((_, year)) = fiscal_checkpoints.iter().find(|(days, _)| needs_fiscal && *days == day_end) {
             let tag = format!("Y{year}");
             let fy_tag = tag.as_str();
             eprintln!(
@@ -805,6 +1004,12 @@ fn campaign_a_20_year_full_lifecycle_simulation() {
                 };
                 let mut guard = state.conn.lock().unwrap();
                 let conn = guard.as_mut().unwrap();
+                let cutoff_done = workdays && conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM data_cleanup_audit
+                        WHERE operation='DELETE_RECORDS_BEFORE_DATE' AND cutoff_date=?1 AND status='COMMITTED')",
+                    [cutoff], |r| r.get::<_, bool>(0),
+                ).unwrap();
+                if !cutoff_done {
                 let prev = preview_cleanup(
                     conn,
                     CleanupPreviewRequest {
@@ -834,8 +1039,20 @@ fn campaign_a_20_year_full_lifecycle_simulation() {
                     .unwrap();
                     total_deleted_tx += ex.deleted_transactions;
                 }
-                // Carry forward on 5 parties at Y10 & Y15
+                }
+                // Carry forward on the same 5 parties after each cutoff.
                 for cid in &party_ids[15..20] {
+                    if workdays && conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM data_cleanup_audit
+                           WHERE operation='RESET_CUSTOMER_WITH_BALANCE' AND status='COMMITTED'
+                             AND target_party_id=?1 AND cleanup_generation > (
+                                SELECT cleanup_generation FROM data_cleanup_audit
+                                WHERE operation='DELETE_RECORDS_BEFORE_DATE' AND cutoff_date=?2
+                             ))",
+                        params![cid, cutoff], |r| r.get::<_, bool>(0),
+                    ).unwrap() {
+                        continue;
+                    }
                     let p_cf = preview_cleanup(
                         conn,
                         CleanupPreviewRequest {
@@ -876,16 +1093,26 @@ fn campaign_a_20_year_full_lifecycle_simulation() {
                     verify_db_integrity(conn)?;
                     assert!(verify_foreign_keys(conn)?);
                     print_44_table_audit(conn, &state.paths.db_path, fy_tag);
+                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    if workdays {
+                        let replay = checkpoint::Replay::from_schedule(&party_ids, day_end, day_end)
+                            .verify(conn, &party_ids, fy_tag);
+                        assert_eq!((working_days, total_posted_tx, total_reversals_pairs),
+                            (replay.weekdays, replay.posted, replay.reversals));
+                        assert_eq!(oracle.days, replay.oracle.days);
+                        assert_eq!(oracle.customer_balances, replay.oracle.customer_balances);
+                        total_deleted_tx = replay.deleted;
+                        conn.execute("UPDATE qa_workday_position SET fiscal_day=?1 WHERE id=1", [day_end as i64])?;
+                        finished_fiscal_day = day_end;
+                    }
                     Ok(())
                 })
                 .unwrap();
         }
     }
 
-    assert!(
-        total_posted_tx >= 3_200_000,
-        "Expected >= 3.2M transactions generated via production *_in_tx, got {total_posted_tx}"
-    );
+    let expected_base = if workdays { working_days * tx_per_day } else { total_days * tx_per_day };
+    assert!(total_posted_tx >= expected_base as i64);
 
     // Final Y20 checks: database optimization + marker leak scan + local backup + encrypted .hisab.enc + restore verification
     let opt = optimize_database(&state).unwrap();
@@ -996,7 +1223,7 @@ fn campaign_a_20_year_full_lifecycle_simulation() {
     // Verify the original fixture separately after reopening its dataset.
     drop(state);
     let restarted = AppState::initialize_with_secrets(
-        dir.path().to_path_buf(),
+        fixture,
         Arc::new(MemorySecretStore::new()),
     )
     .unwrap();
@@ -1007,6 +1234,34 @@ fn campaign_a_20_year_full_lifecycle_simulation() {
         })
         .unwrap();
 
+    if workdays {
+        let expected_days = (0..total_days).filter(|offset| {
+            (start_day + Duration::days(*offset as i64)).weekday().number_from_monday() <= 5
+        }).count();
+        assert_eq!(working_days, expected_days);
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            assert_eq!(desktop_restarts, total_days);
+            assert_eq!((working_days, working_days * tx_per_day), (5_218, 1_043_600));
+            let proof = checkpoint::Replay::from_schedule(&party_ids, total_days, total_days);
+            restored.with_conn(|conn| {
+                proof.verify(conn, &party_ids, "ENCRYPTED_RESTORE");
+                let restarts: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM qa_workday_daily WHERE restart_proof IS NOT NULL", [], |r| r.get(0),
+                )?;
+                assert_eq!(restarts as usize + checkpoint::LEGACY_RESTARTED, total_days);
+                Ok(())
+            }).unwrap();
+            let artifacts = root.as_ref().unwrap().join("completed-artifacts");
+            std::fs::create_dir_all(&artifacts).unwrap();
+            let artifact = artifacts.join("y20_final.hisab.enc");
+            assert!(!artifact.exists());
+            std::fs::rename(&enc_path, &artifact).unwrap();
+            eprintln!("WORKDAY_ENCRYPTED_RESTORE path={}", artifact.display());
+            eprintln!("WORKDAY_COMPLETE calendar_days={total_days} working_days={working_days} planned_postings={} desktop_restarts={desktop_restarts}", working_days*tx_per_day);
+        }
+    }
+
     eprintln!(
         "CAMPAIGN_A_COMPLETE: elapsed_s={:.1}, posted_tx={total_posted_tx}, deleted_tx={total_deleted_tx}, reversal_pairs={total_reversals_pairs}, db_before_opt_mb={:.1}, db_after_opt_mb={:.1}, enc_plaintext_mb={:.1}, enc_cipher_mb={:.1}, rss_mb={:.1}",
         t_start.elapsed().as_secs_f64(),
@@ -1016,4 +1271,114 @@ fn campaign_a_20_year_full_lifecycle_simulation() {
         enc_sum.ciphertext_size_bytes as f64 / (1024.0 * 1024.0),
         read_rss_mb()
     );
+}
+
+#[test]
+#[ignore = "spawns and terminates a disposable fixture writer before SQLite commits"]
+fn interrupted_payment_transaction_rolls_back_on_process_death() {
+    use std::{fs, process::Command, thread, time::Duration};
+
+    const CHILD_DATASET: &str = "HISAB_QA_INTERRUPTED_PAYMENT_DATASET";
+    let open = |path| {
+        AppState::initialize_with_secrets(path, Arc::new(MemorySecretStore::new())).unwrap()
+    };
+    let post = |conn: &Connection, party_id: &str, key: &str, amount_paise| {
+        create_payment_in_tx(conn, CreatePaymentInput {
+            customer_id: party_id.to_owned(),
+            payment_type: "received".into(),
+            payment_method: "cash".into(),
+            amount_paise,
+            reference_no: key.into(),
+            date: Some("2026-12-10".into()),
+            notes: None,
+            receipt_attachment_id: None,
+            idempotency_key: key.into(),
+            allow_duplicate: false,
+        })
+    };
+
+    if let Some(path) = std::env::var_os(CHILD_DATASET) {
+        let path = std::path::PathBuf::from(path);
+        assert!(path.join("interrupted-payment-fixture").is_file());
+        let state = open(path.clone());
+        state.with_conn::<_, ()>(|conn| {
+            let id: String = conn.query_row(
+                "SELECT id FROM customers WHERE name='Interrupted Payment QA'", [], |row| row.get(0)
+            )?;
+            let tx = conn.unchecked_transaction()?;
+            post(&tx, &id, "pending-crashed-payment", 567)?;
+            tx.cache_flush()?;
+            fs::write(path.join("writer-ready"), "uncommitted payment pages flushed").unwrap();
+            loop {
+                thread::park();
+            }
+        }).unwrap();
+        unreachable!();
+    }
+
+    let fixture = TempDir::new().unwrap();
+    fs::write(fixture.path().join("interrupted-payment-fixture"), "synthetic QA").unwrap();
+    let state = open(fixture.path().to_path_buf());
+    let id = state.with_conn(|conn| {
+        let party = create_customer_in_tx(conn, CreateCustomerInput {
+            name: "Interrupted Payment QA".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+            notes: None,
+            opening_balance_paise: None,
+            opening_date: None,
+        })?;
+        let tx = conn.unchecked_transaction()?;
+        post(&tx, &party.id, "committed-qa-payment", 123)?;
+        tx.commit()?;
+        Ok(party.id)
+    }).unwrap();
+    drop(state);
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["interrupted_payment_transaction_rolls_back_on_process_death", "--ignored", "--exact"])
+        .env(CHILD_DATASET, fixture.path())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let reached_write = loop {
+        if fixture.path().join("writer-ready").exists() {
+            break true;
+        }
+        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    if child.try_wait().unwrap().is_none() {
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+    }
+    assert!(reached_write, "child did not flush the uncommitted payment before interruption");
+
+    let recovered = open(fixture.path().to_path_buf());
+    recovered.with_conn(|conn| {
+        let actual = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(amount_paise),0), MIN(idempotency_key)
+             FROM transactions WHERE customer_id=?1 AND category='PAYMENT'",
+            [&id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+        )?;
+        assert_eq!(actual, (1, 123, "committed-qa-payment".into()));
+        let due: i64 = conn.query_row(
+            "SELECT current_due_paise FROM customers WHERE id=?1", [&id], |r| r.get(0),
+        )?;
+        assert_eq!(due, -123);
+        let journal = conn.query_row(
+            "SELECT COUNT(*), SUM(debit_paise), SUM(credit_paise)
+             FROM journal_lines WHERE entry_id IN
+               (SELECT id FROM journal_entries WHERE source_type='PAYMENT')",
+            [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+        )?;
+        assert_eq!(journal, (2, 123, 123));
+        verify_db_integrity(conn)?;
+        assert!(verify_foreign_keys(conn)?);
+        Ok(())
+    }).unwrap();
 }
