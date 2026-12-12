@@ -16,6 +16,8 @@ fn disk_full_keeps_the_last_verified_local_backup() {
         fs::read_to_string(volume.join("HISAB_QA_DISPOSABLE_VOLUME")).unwrap(),
         "synthetic Hisab backup QA\n"
     );
+    let volume_fixture = tempfile::tempdir_in(&volume).unwrap();
+    let volume = volume_fixture.path();
     let source = tempfile::tempdir().unwrap();
     let workspace = AppState::initialize(source.path().to_owned()).unwrap();
     let backups = volume.join("backups");
@@ -85,6 +87,8 @@ fn streaming_encryption_and_extraction_fail_cleanly_on_disk_full() {
     use rand::{rngs::StdRng, RngCore, SeedableRng};
     let volume = PathBuf::from(std::env::var_os("HISAB_QA_TINY_VOLUME").unwrap());
     assert_eq!(fs::read_to_string(volume.join("HISAB_QA_DISPOSABLE_VOLUME")).unwrap(), "synthetic Hisab backup QA\n");
+    let volume_fixture = tempfile::tempdir_in(&volume).unwrap();
+    let volume = volume_fixture.path();
     let disposable = tempfile::tempdir().unwrap();
     let source = disposable.path().join("source");
     fs::create_dir(&source).unwrap();

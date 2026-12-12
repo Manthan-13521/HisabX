@@ -1,3 +1,11 @@
+DROP TRIGGER IF EXISTS sales_register_daily_insert;
+DROP TRIGGER IF EXISTS sales_register_daily_delete;
+DROP TRIGGER IF EXISTS sales_register_daily_update_old;
+DROP TRIGGER IF EXISTS sales_register_daily_update_new;
+DROP VIEW IF EXISTS active_sales_register_posting;
+DROP TABLE IF EXISTS sales_register_daily_totals;
+DROP INDEX IF EXISTS idx_tx_reference_narrow;
+DROP INDEX IF EXISTS idx_tx_active_payment_id;
 DROP TRIGGER dashboard_daily_insert;
 DROP TRIGGER dashboard_daily_delete;
 DROP TRIGGER dashboard_daily_update_old;

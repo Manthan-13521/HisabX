@@ -745,7 +745,11 @@ fn register_search_and_payment_queries_preserve_legacy_results() {
             "UPDATE transactions SET notes=?1 WHERE id='sc-00000002'",
             [format!("{} long note only token", "x".repeat(70))],
         )?;
-        for term in ["ceiling","CEILING","Copper","UTR","dispatch","not present","%","_", "  ceiling  ", "CAfé", "सा", "é", "long note only token"] {
+        conn.execute(
+            "UPDATE transactions SET reference_no='Unique Spaced Ref' WHERE id IN ('sc-00000002','sc-00000006')",
+            [],
+        )?;
+        for term in ["ceiling","CEILING","Copper","UTR","dispatch","not present","%","_", "  ceiling  ", "CAfé", "सा", "é", "long note only token", "Spaced Ref", "Unique"] {
             for include_reversed in [false,true] {
                 for category in ["SALE","PAYMENT_OR_INLINE"] {
                     let filter=TransactionFilter { search:Some(term.into()), category:Some(category.into()),include_reversed:Some(include_reversed),limit:Some(200),..Default::default() };
@@ -1208,4 +1212,257 @@ fn optimization_backup_capacity() {
     assert_eq!(fingerprint(&empty), fingerprint(&state));
     eprintln!("CAPACITY receipts={} stored_receipt_bytes={stored_bytes} no_receipt_archive_bytes={} receipt_archive_bytes={} source_db_bytes={} restored_exact=true",
         with.attachment_count, without_archive.ciphertext_size_bytes, with_archive.ciphertext_size_bytes, with.db_size_bytes);
+}
+
+#[test]
+fn daily_sales_register_reconciles_dates_deep_pages_and_one_transaction_snapshot() {
+    let root = TempDir::new().unwrap();
+    let state = AppState::initialize_with_secrets(
+        root.path().to_owned(), Arc::new(MemorySecretStore::new()),
+    ).unwrap();
+    state.with_conn(|conn| {
+        let party = customers::create_customer(conn, hisab_desktop_lib::models::CreateCustomerInput {
+            name: "Calendar migration QA".into(), phone: None, business_name: None, gst_number: None,
+            address: None, notes: None, opening_balance_paise: None, opening_date: None,
+        })?;
+        seed_up_to(conn, &[party.id], 0, 300, true, NaiveDate::from_ymd_opt(1970, 1, 2).unwrap());
+        // Include several active sales on the same day, either side of IST midnight.
+        let midnight = hisab_desktop_lib::services::ist_start_of_day_epoch_ms("1970-01-01")?;
+        conn.execute("UPDATE transactions SET tx_date_epoch_ms=?1, tx_date='1969-12-31' WHERE id='sc-00000000'",[midnight-1])?;
+        conn.execute("UPDATE transactions SET tx_date_epoch_ms=?1, tx_date='1970-01-01',transaction_type='received',amount_paise=2003 WHERE id='sc-00000001'",[midnight])?;
+        conn.execute("UPDATE transactions SET tx_date_epoch_ms=?1,tx_date='1970-01-01' WHERE id='sc-00000002'",[midnight+1])?;
+        let filter = TransactionFilter {
+            include_reversed: Some(false), limit: Some(5), category: Some("SALE".into()),
+            ..Default::default()
+        };
+        let check = |read: &rusqlite::Connection, expected_count:i64, expected_sent:i64| -> Result<(),hisab_desktop_lib::error::AppError> {
+            let register = ledger::list_sales_register(read,&filter)?;
+            assert_eq!((register.total, register.sent_total_paise, register.received_total_paise), (expected_count, expected_sent, 2003));
+            for direction in [("sent",expected_count-1,expected_sent,0),("product_received",1,0,2003)] {
+                let r=ledger::list_sales_register(read,&TransactionFilter {
+                    transaction_type: Some(direction.0.into()), ..filter.clone()
+                })?;
+                assert_eq!((r.total,r.sent_total_paise,r.received_total_paise), (direction.1,direction.2,direction.3));
+            }
+            Ok(())
+        };
+        check(conn,300,299*50_000)?;
+        let dated=ledger::list_sales_register(conn,&TransactionFilter {
+            start_date:Some("1970-01-01".into()), end_date:Some("1970-01-01".into()), ..filter.clone()
+        })?;
+        assert_eq!((dated.total,dated.sent_total_paise,dated.received_total_paise),(2,50_000,2003));
+        let deep=ledger::list_sales_register(conn,&TransactionFilter {page:Some(44), ..filter.clone()})?;
+        let raw_ids=conn.prepare(
+            "SELECT id FROM transactions WHERE category='SALE' AND is_reversed=0 AND doc_kind!='REVERSAL'
+             ORDER BY tx_date_epoch_ms DESC,created_at DESC,id DESC LIMIT 5 OFFSET 215"
+        )?.query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+        assert_eq!(deep.data.iter().map(|r|r.id.clone()).collect::<Vec<_>>(),raw_ids);
+        let tx=conn.transaction()?;
+        tx.execute("UPDATE transactions SET amount_paise=40000 WHERE id='sc-00000002'",[])?;
+        tx.execute("UPDATE transactions SET is_reversed=1 WHERE id='sc-00000003'",[])?;
+        tx.execute("DELETE FROM transactions WHERE id='sc-00000179'",[])?;
+        check(&tx,298,297*50_000-10_000)?;
+        tx.rollback()?;
+        check(conn,300,299*50_000)?;
+
+        // A different WAL reader sees a consistent earlier register while a
+        // posting update changes both the source row and the daily aggregate.
+        let mut reader=hisab_desktop_lib::db::open_existing_connection(&state.paths.db_path)?;
+        let read_snapshot=reader.transaction()?;
+        check(&read_snapshot,300,299*50_000)?;
+        conn.execute("UPDATE transactions SET amount_paise=40000 WHERE id='sc-00000002'",[])?;
+        check(&read_snapshot,300,299*50_000)?;
+        read_snapshot.commit()?;
+        check(&reader,300,299*50_000-10_000)?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+#[ignore = "release benchmark on an isolated synthetic snapshot or generated tiers"]
+fn release_gate_profile() {
+    let anchor = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let root = TempDir::new().unwrap();
+    let existing = std::env::var_os("HISAB_RELEASE_QA_DATA").map(std::path::PathBuf::from);
+    let data = existing.as_deref().unwrap_or(root.path());
+    if let Some(snapshot) = std::env::var_os("HISAB_RELEASE_QA_SOURCE") {
+        let snapshot = std::path::PathBuf::from(snapshot);
+        let source = rusqlite::Connection::open_with_flags(&snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(source.query_row(
+            "SELECT COUNT(*) FROM customers WHERE name LIKE 'Optimization party %'",
+            [], |r| r.get::<_, i64>(0),
+        ).unwrap(), 1250);
+        assert_eq!(source.query_row("SELECT COUNT(*) FROM transactions WHERE id GLOB 'sc-????????'", [], |r| r.get::<_, i64>(0)).unwrap(), 3_000_000);
+        let wal = snapshot.with_file_name("hisab.db-wal");
+        assert!(!wal.exists() || fs::metadata(wal).unwrap().len() == 0);
+        drop(source);
+        fs::create_dir_all(data.join("data")).unwrap();
+        assert!(!data.join("data/hisab.db").exists());
+        fs::copy(snapshot, data.join("data/hisab.db")).unwrap();
+    }
+    if existing.is_some() {
+        let probe=rusqlite::Connection::open_with_flags(
+            data.join("data/hisab.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap();
+        assert_eq!(probe.query_row(
+            "SELECT COUNT(*) FROM customers WHERE name LIKE 'Optimization party %'",
+            [], |r| r.get::<_, i64>(0),
+        ).unwrap(), 1250);
+        assert_eq!(probe.query_row(
+            "SELECT COUNT(*) FROM transactions WHERE id GLOB 'sc-????????'",
+            [], |r| r.get::<_, i64>(0),
+        ).unwrap(), 3_000_000);
+    }
+    let migrated = Instant::now();
+    let state = AppState::initialize_with_secrets(data.to_owned(), Arc::new(MemorySecretStore::new())).unwrap();
+    eprintln!("RELEASE_PROFILE_OPEN elapsed_ms={}", migrated.elapsed().as_millis());
+    state.with_conn(|conn| {
+        let mut parties = Vec::new();
+        let tiers = if existing.is_some() {
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM transactions WHERE id GLOB 'sc-????????'", [], |r| r.get::<_, i64>(0))?, 3_000_000);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM customers WHERE name LIKE 'Optimization party %'", [], |r| r.get::<_, i64>(0))?,1250);
+            vec![3_000_000]
+        } else {
+            for i in 0..1250 {
+                parties.push(customers::create_customer(conn, hisab_desktop_lib::models::CreateCustomerInput {
+                    name: format!("Optimization party {i:04}"), phone: None, business_name: None, gst_number: None,
+                    address: None, notes: None, opening_balance_paise: None, opening_date: None,
+                })?.id);
+            }
+            vec![10_000, 100_000, 1_000_000]
+        };
+        let party = conn.query_row("SELECT id FROM customers WHERE name='Optimization party 0010'", [], |r| r.get::<_,String>(0))?;
+        let mut previous = 0;
+        let samples = 11;
+        let only = std::env::var("HISAB_RELEASE_QA_ONLY").ok();
+        for rows in tiers {
+            if !parties.is_empty() {
+                for start in (previous..rows).step_by(50_000) {
+                    seed_up_to(conn, &parties, start, (start + 50_000).min(rows), false, anchor);
+                }
+                refresh_scale_aggregates(conn)?;
+            }
+            previous = rows;
+            let page = TransactionFilter { include_reversed: Some(false), limit: Some(50), ..Default::default() };
+            let broad = TransactionFilter { search: Some("Ceiling Fan".into()), ..page.clone() };
+            let selective = TransactionFilter { search: Some("scarcely-occurring-term".into()), ..page.clone() };
+            let party_find = TransactionFilter { search: Some("Optimization party 001".into()), ..page.clone() };
+            let product_empty = TransactionFilter { product_name: Some("Ceiling Fan".into()), ..page.clone() };
+            let product_match = TransactionFilter { product_name: Some("Copper Ceiling Fan".into()), ..page.clone() };
+            let wild = TransactionFilter { search: Some("UTR-9999999_".into()), ..page.clone() };
+            let ledger_page = TransactionFilter { customer_id: Some(party.clone()), ..page.clone() };
+            let deep_sale = TransactionFilter { page: Some((rows / 150).max(2)), ..page.clone() };
+            let month = DateRangeFilter { start_date: Some("2026-11-11".into()), end_date: Some("2026-12-10".into()) };
+            let entry = hisab_desktop_lib::models::EntryActivityFilter { mode: Some("week".into()), limit: Some(50), ..Default::default() };
+            let broad_expected = (0..rows).filter(|i| i % 3 != 0 && (i % 20 == 0 || i % 50 == 0)).count() as i64;
+            let party_expected = (0..rows).filter(|i| i % 3 == 0 && (10..20).contains(&(i % 1250))).count() as i64;
+            let payment_expected = (rows + 2) / 3;
+            let sale_expected = rows - payment_expected;
+            use hisab_desktop_lib::error::AppError;
+            let operations: [(&str, &dyn Fn() -> Result<(), AppError>); 12] = [
+                ("sales-broad", &|| {
+                    let v=ledger::list_sales_register(conn,&broad)?;
+                    assert_eq!((v.total,v.sent_total_paise), (broad_expected,broad_expected*50_000));
+                    Ok(())
+                }),
+                ("sales-selective", &|| ledger::list_sales_register(conn,&selective).map(drop)),
+                ("sales-deep-page", &|| {
+                    let v=ledger::list_sales_register(conn,&deep_sale)?;
+                    assert_eq!((v.total,v.sent_total_paise,v.data.len()), (sale_expected,sale_expected*50_000,50));
+                    Ok(())
+                }),
+                ("payments-normal", &|| {
+                    let r=ledger::list_payments_with_summary(conn,&page)?;
+                    assert_eq!((r.total,r.summary.total_receipts_paise), (payment_expected,payment_expected*25_000));
+                    Ok(())
+                }),
+                ("payments-party", &|| {
+                    let r=ledger::list_payments_with_summary(conn,&party_find)?;
+                    assert_eq!((r.total,r.summary.total_receipts_paise), (party_expected,party_expected*25_000));
+                    Ok(())
+                }),
+                ("payments-zero-product", &|| {
+                    assert_eq!(ledger::list_payments_with_summary(conn,&product_empty)?.total,0);
+                    Ok(())
+                }),
+                ("sales-actual-product", &|| {
+                    let r=ledger::list_sales_register(conn,&product_match)?;
+                    let expected=(0..rows).filter(|i| i%3!=0 && i%20==0).count() as i64;
+                    assert_eq!((r.total,r.sent_total_paise), (expected,expected*50_000));
+                    Ok(())
+                }),
+                ("payments-wildcard", &|| {
+                    assert_eq!(ledger::list_payments_with_summary(conn,&wild)?.total,0);
+                    Ok(())
+                }),
+                ("customer-ledger", &|| {
+                    let detail=customers::get_customer_detail(conn,&party)?;
+                    let result=ledger::list_transactions(conn,&ledger_page)?;
+                    assert_eq!(result.total,(rows+1239)/1250);
+                    assert_eq!(detail.customer.id,party);
+                    Ok(())
+                }),
+                ("dashboard", &|| analytics::get_dashboard_stats(conn,&month).map(drop)),
+                ("health", &|| {
+                    assert_eq!(system_health::get_system_health_summary(conn,&state.paths)?.transaction_count,rows);
+                    Ok(())
+                }),
+                ("trends", &|| analytics::get_sales_trends_as_of(conn,"daily",anchor).map(drop)),
+            ];
+            for (label, run) in operations {
+                if only.as_deref().is_none_or(|x| x.split(',').any(|s| s==label)) {
+                    conn.execute_batch("PRAGMA shrink_memory")?;
+                    let start=Instant::now();
+                    run()?;
+                    eprintln!("RELEASE_FIRST tier={rows} op={label} ms={:.3}",start.elapsed().as_secs_f64()*1_000.0);
+                    measure(rows,label,samples,run)?;
+                }
+            }
+            if only.as_deref().is_none_or(|x|x.split(',').any(|s|s=="entry")) {
+                let cutoff=(anchor - Duration::days(6)).format("%Y-%m-%d").to_string();
+                let date=anchor.format("%Y-%m-%d").to_string();
+                // Application startup may have expired metadata relative to the
+                // host's current date. Count the surviving fixture rows independently.
+                let expected=conn.query_row(
+                    "SELECT COUNT(*) FROM entry_activity_log WHERE entry_date_ist BETWEEN ?1 AND ?2",
+                    params![cutoff,date], |r| r.get::<_,i64>(0),
+                )?;
+                assert!(expected>0 && expected<=rows.min(70_000));
+                let run=|| -> Result<(),AppError> {
+                    let result=ledger::get_entry_activity_as_of(conn,&entry,anchor)?;
+                    assert_eq!(result.total,expected);
+                    assert_eq!(result.available_days.iter().map(|day| day.count).sum::<i64>(),expected);
+                    Ok(())
+                };
+                conn.execute_batch("PRAGMA shrink_memory")?;
+                let start=Instant::now();
+                run()?;
+                eprintln!("RELEASE_FIRST tier={rows} op=entry ms={:.3}",start.elapsed().as_secs_f64()*1_000.0);
+                measure(rows,"entry",samples,run)?;
+            }
+            if only.as_deref().is_none_or(|x|x.split(',').any(|s|s=="payments-actual-product")) {
+                let tx=conn.transaction()?;
+                // Isolated filter fixture. Posting accounting itself is covered
+                // through production services in the accounting suites.
+                assert_eq!(tx.execute("UPDATE transactions SET paid_amount_paise=1700 WHERE id='sc-00000020'",[])? ,1);
+                tx.execute("INSERT INTO transaction_items
+                    (transaction_id,line_order,name,unit,qty_milli,price_paise)
+                    VALUES ('sc-00000020',5,'copper ceiling fan','Pcs',1000,0)",[])?;
+                let run=|| -> Result<(),AppError> {
+                    let result=ledger::list_payments_with_summary(&tx,&product_match)?;
+                    assert_eq!((result.total,result.summary.total_receipts_paise,result.data.len()),(1,1700,1));
+                    Ok(())
+                };
+                tx.execute_batch("PRAGMA shrink_memory")?;
+                let start=Instant::now();
+                run()?;
+                eprintln!("RELEASE_FIRST tier={rows} op=payments-actual-product ms={:.3}",start.elapsed().as_secs_f64()*1_000.0);
+                measure(rows,"payments-actual-product",samples,run)?;
+                tx.rollback()?;
+            }
+            eprintln!("RELEASE_RESOURCES tier={rows} db_bytes={} rss_kib={}",
+                fs::metadata(&state.paths.db_path)?.len(),read_process_rss_kb());
+        }
+        Ok(())
+    }).unwrap();
 }

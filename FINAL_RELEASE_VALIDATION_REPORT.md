@@ -584,3 +584,64 @@ The v17 derived structures use 232.50 MiB, about 5.82% of the captured database 
 - Supporting evidence is under `work/hisab-perf-closure`. Windows evidence SHA-256 `3eee675b39a5d78ea520834e3b8d9f8123fe71afd35887b4629d4063d6a0e298`. The disposable guest workspace and its 3 tasks were removed. The existing synthetic reference snapshot was reused read-only.
 
 **NO-GO for commercial release.** Broad Sales substring search remains above its local latency target. Native Intel/AMD Windows acceptance, live isolated Google Drive and Cloudflare R2 recovery, and Windows signing remain blocked by external prerequisites. The published controlled-pilot assets were preserved.
+
+## 28. Schema v18 release validation
+
+This pass continued from `9081203` on synthetic data. It reused the prior Windows control and IPC inventory, 20-year simulation, and coverage for unaffected workflows. Production databases, credentials, attachments and backups were outside the test scope.
+
+### Changes and financial verification
+
+- Schema v18 adds daily active Sales counts and invoice amounts maintained in the posting transaction. The register uses those counts to locate deep chronological pages. Page rows and totals share a database snapshot. The exact fallback remains available for other filters.
+- Sales substring queries now use bounded candidate collection and existing covering indexes. Payments uses an index restricted to active payment IDs for eligible product filters. Literal-reference shortcuts and Entry aggregation reduce extra scans. Regression checks preserve substring and wildcard matching, ordering, pagination, actual product matches, inline receipts and duplicate item deduplication.
+- The independent integer-paise oracle passed. The 3M fixture verified 120,000 broad Sales matches totaling 6,000,000,000 paise, 8,000 Payments party matches totaling 200,000,000 paise, and one matching inline receipt of 1,700 paise despite duplicate product lines. Direct SQLite comparisons covered IST midnight, pre-epoch dates, deep page IDs, edits, reversals, deletions, rollback and a concurrent WAL reader.
+- The locked standard Rust run passed **131 tests**, with zero failures. TypeScript and all **46 frontend tests** passed. The regression includes cleanup/carry-forward, statutory and legal-hold protection, duplicate guards, seven-day Entry expiry, historical fingerprint expiry and rollback. The previous 273 Windows control sites and 97 IPC success paths remain reusable evidence. Dedicated payroll and attendance, provider-dependent controls and unexercised IPC failure branches remain outside those totals. The machine-readable checkpoint lists the exact cases and dispositions.
+
+### Performance and storage
+
+Measured in the Mac backend, in milliseconds. Each P95 represents 11 repeated samples. The separately timed first call follows SQLite cache trimming. The operating-system file cache was not cleared. The goal column preserves the existing thresholds. Earlier §27 P95 also included the first read, so v17's 596.984 ms broad Sales P95 and v18's 213.375 ms repeat P95 have different sampling. The latest broad Sales first sample was 254.286 ms.
+
+| Operation | Target | 10K P95 | 100K P95 | 1M P95 | 3M P95 | 3M first |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sales broad substring | <300 | 2.967 | 12.856 | 64.219 | 213.375 | 254.286 |
+| Sales selective substring | <300 | 1.807 | 1.982 | 1.997 | 1.759 | 2.864 |
+| Sales deep page | <500 | 0.848 | 2.153 | 15.365 | 83.282 | 1798.687 |
+| Payments unfiltered | <500 | 0.547 | 0.563 | 0.677 | 0.626 | 12.399 |
+| Payments party name | <500 | 2.232 | 3.396 | 19.329 | 85.706 | 547.048 |
+| Payments wildcard fallback | <500 | 2.054 | 4.147 | 25.737 | 73.100 | 622.360 |
+| Payments exact product, one match | <500 | 0.395 | 2.507 | 25.214 | 77.620 | 109.585 |
+| Customer ledger | <250 | 0.272 | 0.471 | 1.338 | 4.252 | 43.085 |
+| Dashboard | <10 | 0.394 | 0.384 | 0.402 | 0.472 | 2.596 |
+| System Health | <100 | 2.800 | 2.978 | 3.136 | 2.932 | 9.344 |
+| Sales Trends | <15 | 0.024 | 0.024 | 0.024 | 0.035 | 0.266 |
+| Entry | <250 | 14.772 | 125.299 | 112.427 | 107.654 | 458.684 |
+
+All listed repeated 3M measurements met their thresholds. First Dashboard and System Health met their individual limits in the measured first calls. First deep Sales page, Payments party and wildcard, and Entry were above target at 3M. The separately seeded 1M run also recorded a 552.908 ms first broad Sales call and a 447.940 ms first Entry call. This leaves first-use performance unresolved. The timings are backend measurements and the release candidate has no native Windows user-facing latency certification.
+
+| Active transactions | SQLite file bytes | Sampled RSS (KiB) |
+| --- | ---: | ---: |
+| 10,000 | 17,616,896 | 39,040 |
+| 100,000 | 160,100,352 | 102,160 |
+| 1,000,000 | 1,500,450,816 | 100,544 |
+| 3,000,000 | 4,451,962,880 | 186,240 |
+
+Starting with the captured v17 database, migration with a safety snapshot took **157.695 s**. The checkpointed 3M database grew by **18,849,792 bytes (17.98 MiB, 0.43%)**. The new active-payment ID index used 20,094,976 bytes, the daily Sales table used 94,208 bytes, and the narrow reference index used 4,096 bytes on this synthetic fixture. Reference index size depends on the contents. Each figure is SQLite page allocation or sampled RSS, as labeled. On an alternating 20,000-row profile, the median was 1,414 ms and 30,294,016 bytes of file growth with v17/v18 performance objects removed, and 1,582 ms and 32,481,280 bytes with those objects present. This measures the combined objects under local load. Physical WAL writes and peak memory were not measured by this profile.
+
+### Backup, recovery, exports and security
+
+- The v2 encrypted archive test restored **1,075,123,409 bytes** of ciphertext in 69.620 s across its measured encryption and extraction. The separate 100,000-transaction restore round trip included 320 receipt fixtures, 5,000 statutory archived rows and 3,650 historical party summaries. The 329,072,240-byte archive restored to a fresh profile with identical checked counts and balances and zero debit/credit drift.
+- Managed backup and streaming encryption/extraction both passed actual disk exhaustion on a disposable 16 MiB filesystem. The combined run initially exposed test fixture interference because one case left a volume-filling file. Per-case temporary directories corrected that interference. The rerun verified prior backup preservation, removal of incomplete output, and restoration of the verified recovery point.
+- Regression tests passed IST changed-data-only scheduling, three managed local recovery points, two controlled-provider recovery points per provider, retry and interrupted transfer cleanup, sanitized replacement, stale generation rejection, corruption checks, wrong passwords and legacy-archive restore. Live provider authorization, rotation and independent restore remain blocked.
+- Independent PDF and XLSX parsers reconciled every Sales detail row at 1K, 10K and 50K, including date, product, quantity, price, line value and sent total. Each PDF page had sequential numbering and table headers. At 50K, PDF generation took 0.931 s, produced 4,301 pages and 30,141,818 bytes, and XLSX took 0.737 s and produced 1,092,134 bytes. These are backend generation timings. Native export interactions and other report types use the previous Windows acceptance and current focused export regressions.
+- The production frontend audit and RustSec audit reported zero vulnerability entries. The RustSec audit still flagged unmaintained dependencies and a GLib advisory outside the Windows x64 dependency graph. The Rust lockfile also replaces the yanked Serde versions. The host Rust debug-stripping utility emitted a missing-library warning. Rust tests completed and the independently built Windows installer integrity and payload checks passed. [RustSec GLib advisory](https://rustsec.org/advisories/RUSTSEC-2024-0429.html)
+
+### Windows candidate acceptance
+
+- **13 final UI cases passed across the candidate and its v17 predecessor** on Windows 11 ARM using x64 emulation. Verified fresh setup and PIN replacement, the saved v17 financial and historical fixture after Schema v18 migration, exact register and Dashboard results, wrong-PIN restore preservation, exact managed restore after a later write, and NSIS reinstall/uninstall with preserved synthetic records.
+- Two abrupt app-process stops showed acknowledged payments persisted and an interrupted cleanup preview caused no business changes. After full settlement, the reset removed exactly two eligible historical postings and preserved three unrelated postings, the party balances and journal totals. The result persisted through another launch. The initial automation failure used an obsolete selector for the customer cleanup menu. The corrected test exercised the existing Carry Forward Balance control and passed against the same candidate payload.
+- The 100-route stability sample recorded 49,102,848–49,532,928 working-set bytes and 402–405 process handles. This establishes a bounded smoke sample. It leaves long-duration memory and physical power-loss behavior unverified.
+- Unsigned Windows x64 MSVC NSIS candidate, ProductVersion `1.0.0`, **6,512,059 bytes**. Installer SHA-256 `d3ec73e03e1292b72968340719b3f648693710c8997a6fb992af0ca8746532ba`. Extracted, installed and reinstalled AMD64 payload SHA-256 `b90d9c70c05d7fce664ba28d7cc7a6514634dc417f87f838be1ecd1896d17184`.
+- Logs, test dispositions, exact Windows cases and the installer are under `work/hisab-release-closure`. The Windows evidence archive was verified on both hosts with SHA-256 `2b65b7e57f517c73938f47c80bf46f14e8275f9319d35ea75531bd5fbf8e6943`. Three scoped Windows tasks, the guest fixture, the copied 3M migration database and three disposable disk-test images were removed. The original synthetic snapshot and historical evidence were retained.
+
+### Release decision
+
+**NO-GO for unrestricted commercial release.** First-use latency misses remain. Commercial acceptance also requires an isolated native Intel/AMD Windows host for this exact installer, an approved signing identity, and isolated Google Drive and Cloudflare R2 credentials to demonstrate real upload, rotation and fresh restore. Physical power-loss proof requires a separate disposable host or VM. The separate 20-year workload with 200 weekday transactions and daily app restarts remains outside this round. Prior lifecycle evidence and the bounded Windows crash and reset cases remain available for that follow-up. Preserve the existing controlled-pilot release assets.

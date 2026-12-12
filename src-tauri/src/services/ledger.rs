@@ -751,9 +751,21 @@ fn transaction_from(filter: &TransactionFilter) -> &'static str {
     }
 }
 
+fn active_sales_only(filter: &TransactionFilter) -> bool {
+    filter.category.as_deref() == Some("SALE")
+        && !filter.include_reversed.unwrap_or(true)
+        && !filter.only_payments.unwrap_or(false)
+}
+
 /// Start with an indexed item lookup so selective product filters never scan
 /// unrelated payment or sale rows. A sale can contain the same item more than once.
-fn transaction_input(filter: &TransactionFilter) -> AppResult<(String, String, Vec<SqlValue>)> {
+fn transaction_input(
+    filter: &TransactionFilter,
+    prefer_sales_order: bool,
+) -> AppResult<(String, String, Vec<SqlValue>)> {
+    let active_payments = filter.category.as_deref() == Some("PAYMENT_OR_INLINE")
+        && !filter.include_reversed.unwrap_or(true)
+        && !filter.only_payments.unwrap_or(false);
     let product = if let Some(id) = filter.product_id.as_deref() {
         Some(("product_id", id.trim()))
     } else {
@@ -771,9 +783,27 @@ fn transaction_input(filter: &TransactionFilter) -> AppResult<(String, String, V
         } else {
             format!("LOWER(?{index})")
         };
+        let items = format!(
+            "SELECT DISTINCT transaction_id FROM transaction_items WHERE {column} = {value}"
+        );
+        if active_sales_only(filter) && prefer_sales_order {
+            // A broad product matches many sales. Read ordered page keys using
+            // the date index, then hydrate only the chosen rows.
+            return Ok((
+                "FROM transactions t INDEXED BY idx_tx_active_cat_sort".to_owned(),
+                format!("{where_sql} AND t.id IN ({items})"),
+                binds,
+            ));
+        }
+        let transactions = if active_sales_only(filter) {
+            "transactions t INDEXED BY idx_tx_active_sale_search_total"
+        } else if active_payments {
+            "transactions t INDEXED BY idx_tx_active_payment_id"
+        } else {
+            "transactions t"
+        };
         let from_sql = format!(
-            "FROM (SELECT DISTINCT transaction_id FROM transaction_items WHERE {column} = {value})
-             AS items CROSS JOIN transactions t ON t.id = items.transaction_id"
+            "FROM ({items}) AS items CROSS JOIN {transactions} ON t.id = items.transaction_id"
         );
         Ok((from_sql, where_sql, binds))
     } else {
@@ -813,6 +843,8 @@ fn query_transactions(
         (page, limit, crate::services::calc_page_offset(page, limit)?)
     };
 
+    let is_date_sort = matches!(filter.sort_by.as_deref(), None | Some("") | Some("date"));
+    let prefer_sales_order = is_date_sort && known_total.is_some_and(|total| total > 4096);
     let (from_sql, where_sql, bind_vals) = if let Some(ids) = matching_ids {
         let (where_sql, mut binds) = build_transaction_where_clause(filter)?;
         binds.push(SqlValue::Text(ids.to_owned()));
@@ -822,7 +854,7 @@ fn query_transactions(
         );
         (from_sql, where_sql, binds)
     } else {
-        transaction_input(filter)?
+        transaction_input(filter, prefer_sales_order)?
     };
     let total: i64 = if let Some(t) = known_total {
         t
@@ -836,7 +868,6 @@ fn query_transactions(
     };
 
     let is_asc = filter.sort_dir.as_deref() == Some("asc");
-    let is_date_sort = matches!(filter.sort_by.as_deref(), None | Some("") | Some("date"));
     let total_pages = if all_matches || total == 0 {
         1
     } else {
@@ -910,14 +941,40 @@ fn query_transactions(
     page_params.push(SqlValue::Integer(eff_limit));
     page_params.push(SqlValue::Integer(eff_offset));
 
-    let query_sql = format!(
-        "SELECT {TX_SELECT_COLS}
-         {from_sql}
-         JOIN customers c ON c.id = t.customer_id
-         {query_where}
-         ORDER BY {order_sql}
-         LIMIT ?{lim_idx} OFFSET ?{off_idx}"
-    );
+    let has_product = [&filter.product_id, &filter.product_name]
+        .iter().any(|value| value.as_deref().is_some_and(|value| !value.trim().is_empty()));
+    let query_sql = if is_date_sort
+        && (eff_offset > 0 || has_product)
+        && (!has_product || prefer_sales_order)
+        && matching_ids.is_none()
+        && active_sales_only(filter)
+        && [&filter.customer_id, &filter.search, &filter.payment_method]
+            .iter().all(|value| value.as_deref().is_none_or(|value| value.trim().is_empty()))
+    {
+        // On deep chronological pages, consume the offset in the covering Sales
+        // index before reading full postings, party records and invoice links.
+        format!(
+            "WITH page_ids AS MATERIALIZED (
+                SELECT t.id FROM transactions t INDEXED BY idx_tx_active_cat_sort
+                {query_where}
+                ORDER BY {order_sql}
+                LIMIT ?{lim_idx} OFFSET ?{off_idx}
+             )
+             SELECT {TX_SELECT_COLS}
+             FROM page_ids p CROSS JOIN transactions t ON t.id = p.id
+             JOIN customers c ON c.id = t.customer_id
+             ORDER BY {order_sql}"
+        )
+    } else {
+        format!(
+            "SELECT {TX_SELECT_COLS}
+             {from_sql}
+             JOIN customers c ON c.id = t.customer_id
+             {query_where}
+             ORDER BY {order_sql}
+             LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+        )
+    };
     let mut stmt = conn.prepare(&query_sql)?;
     let mut rows_with_epoch: Vec<(TransactionRecord, i64)> = stmt
         .query_map(rusqlite::params_from_iter(page_params.iter()), |r| {
@@ -1023,7 +1080,7 @@ struct ActiveSearchPage {
 }
 
 /// Look up the first chronological page and totals in a single SQLite snapshot.
-/// Other filters, SQL LIKE wildcards, later pages and exports keep their normal path.
+/// Other filters, later pages and exports keep their normal path.
 fn active_search_page(
     conn: &Connection,
     filter: &TransactionFilter,
@@ -1039,7 +1096,7 @@ fn active_search_page(
         || filter.page.unwrap_or(1) > 1
         || filter.cursor_epoch_ms.is_some()
         || !matches!(filter.sort_by.as_deref(), None | Some("") | Some("date"))
-        || term.contains(['%', '_', '\0'])
+        || term.contains('\0')
         || [
             &filter.customer_id,
             &filter.product_id,
@@ -1067,7 +1124,7 @@ fn active_search_page(
         ),
         ActiveRegister::Payments => (
             "(t.category = 'PAYMENT' OR (t.category = 'SALE' AND t.paid_amount_paise > 0))",
-            "transactions t",
+            "transactions t INDEXED BY idx_tx_active_payment_id",
             "transactions t INDEXED BY idx_tx_active_payments_view",
             "COALESCE(SUM(CASE
                  WHEN t.category = 'PAYMENT' AND t.transaction_type = 'received' THEN t.amount_paise
@@ -1084,22 +1141,36 @@ fn active_search_page(
     let ctes = include_str!("active_register_search.sql");
     let sql = format!(
         "{ctes}, totals AS (
-             SELECT COUNT(*), {totals}
+             SELECT COUNT(*) AS match_count, {totals}
              FROM bounded CROSS JOIN matches m CROSS JOIN {total_source} ON t.id = m.id
              WHERE {where_sql}
          )
-         SELECT (
-             SELECT json_group_array(id) FROM (
-                 SELECT t.id FROM {page_source}
-                 WHERE {where_sql} AND t.id IN (SELECT id FROM matches)
-                 ORDER BY t.tx_date_epoch_ms {dir}, t.created_at {dir}, t.id {dir}
-                 LIMIT ?2
+         SELECT CASE
+             WHEN totals.match_count = 0 THEN '[]'
+             WHEN totals.match_count <= 4096 THEN (
+                 SELECT json_group_array(id) FROM (
+                     SELECT t.id FROM matches m CROSS JOIN {total_source} ON t.id = m.id
+                     WHERE {where_sql}
+                     ORDER BY t.tx_date_epoch_ms {dir}, t.created_at {dir}, t.id {dir}
+                     LIMIT ?2
+                 )
              )
-         ), totals.*
+             ELSE (
+                 SELECT json_group_array(id) FROM (
+                     SELECT t.id FROM {page_source}
+                     WHERE {where_sql} AND t.id IN (SELECT id FROM matches)
+                     ORDER BY t.tx_date_epoch_ms {dir}, t.created_at {dir}, t.id {dir}
+                     LIMIT ?2
+                 )
+             )
+         END, totals.*
          FROM bounded CROSS JOIN totals"
     );
-    let pattern = format!("%{}%", term.to_lowercase());
-    Ok(conn.query_row(&sql, params![pattern, filter.limit.unwrap_or(50).clamp(1, 200)], |r| {
+    let folded = term.to_lowercase();
+    let narrow_reference = folded.contains(' ')
+        || (!folded.contains(['%', '_']) && folded.chars().count() >= 20);
+    let pattern = format!("%{folded}%");
+    Ok(conn.query_row(&sql, params![pattern, filter.limit.unwrap_or(50).clamp(1, 200), narrow_reference], |r| {
         Ok(ActiveSearchPage {
             ids: r.get(0)?,
             count: r.get(1)?,
@@ -1111,6 +1182,62 @@ fn active_search_page(
     }).optional()?)
 }
 
+type ActiveSalesTotals = (i64, i64, i64, i64, i64);
+
+fn daily_sales_register_totals(
+    conn: &Connection,
+    filter: &TransactionFilter,
+) -> AppResult<Option<ActiveSalesTotals>> {
+    if filter.include_reversed.unwrap_or(true)
+        || filter.only_payments.unwrap_or(false)
+        || [&filter.customer_id, &filter.product_id, &filter.product_name, &filter.search]
+            .iter().any(|value| value.as_deref().is_some_and(|value| !value.trim().is_empty()))
+        || filter.payment_method.as_deref().is_some_and(|value| {
+            !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("all")
+        })
+    {
+        return Ok(None);
+    }
+    let direction = filter.transaction_type.as_deref().map(str::trim).map(str::to_lowercase);
+    if matches!(direction.as_deref(), Some("payment_received" | "payment_given" | "paid" | "opening" | "adjustment")) {
+        return Ok(None);
+    }
+    let start = filter.start_date.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    let end = filter.end_date.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    if let (Some(start), Some(end)) = (start, end) {
+        if start > end {
+            return Err(AppError::Validation("Start date cannot be after end date".into()));
+        }
+    }
+    let start_epoch = start.map(ist_start_of_day_epoch_ms).transpose()?;
+    let end_epoch = end.map(ist_end_exclusive_epoch_ms).transpose()?;
+    let totals: ActiveSalesTotals = conn.query_row(
+        "SELECT COALESCE(SUM(sale_count), 0),
+                COALESCE(SUM(sent_paise), 0),
+                COALESCE(SUM(received_paise), 0),
+                COALESCE(SUM(sent_count), 0),
+                COALESCE(SUM(received_count), 0)
+         FROM sales_register_daily_totals
+         WHERE (?1 IS NULL OR bucket_epoch_ms >= ?1) AND (?2 IS NULL OR bucket_epoch_ms < ?2)",
+        params![start_epoch, end_epoch],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    )?;
+    let (_, sent, received, sent_count, received_count) = totals;
+    Ok(Some(match direction.as_deref() {
+        Some("sent" | "product_sent") => (sent_count, sent, 0, sent_count, 0),
+        Some("received" | "product_received") => (received_count, 0, received, 0, received_count),
+        _ => totals,
+    }))
+}
+
+// A LIKE pattern consisting only of percent wildcards matches every non-null
+// note, including an empty note. Notes have been NOT NULL since Schema v1.
+fn matches_all_notes(search: Option<&str>) -> bool {
+    search.map(str::trim).is_some_and(|term| {
+        !term.is_empty() && term.bytes().all(|character| character == b'%')
+    })
+}
+
 fn sales_register(
     conn: &Connection,
     filter: &TransactionFilter,
@@ -1118,6 +1245,9 @@ fn sales_register(
 ) -> AppResult<SalesRegisterResponse> {
     let mut sale_filter = filter.clone();
     sale_filter.category = Some("SALE".to_string());
+    if matches_all_notes(sale_filter.search.as_deref()) {
+        sale_filter.search = None;
+    }
 
     let include_reversed = sale_filter.include_reversed.unwrap_or(true);
     let (known_total, sent_total_paise, received_total_paise, sent_count, received_count, matching_ids) =
@@ -1153,10 +1283,14 @@ fn sales_register(
                 sale_filter.search = None;
             }
             (Some(total), sent, received, sent_count, received_count, ids)
+        } else if let Some((total, sent, received, sent_count, received_count)) =
+            daily_sales_register_totals(conn, &sale_filter)?
+        {
+            (Some(total), sent, received, sent_count, received_count, None)
         } else {
             let mut sum_filter = sale_filter.clone();
             sum_filter.include_reversed = Some(false);
-            let (sum_from, sum_where_sql, sum_binds) = transaction_input(&sum_filter)?;
+            let (sum_from, sum_where_sql, sum_binds) = transaction_input(&sum_filter, false)?;
             let (active_count, sent, received, sent_count, received_count): (i64, i64, i64, i64, i64) = conn.query_row(
                 &format!(
                     "SELECT
@@ -1300,12 +1434,15 @@ fn payments_register(
     let mut pay_filter = filter.clone();
     pay_filter.only_payments = Some(false);
     pay_filter.category = Some("PAYMENT_OR_INLINE".to_string());
+    if matches_all_notes(pay_filter.search.as_deref()) {
+        pay_filter.search = None;
+    }
 
     let search_page = active_search_page(conn, &pay_filter, all_matches, ActiveRegister::Payments)?;
     let include_reversed = pay_filter.include_reversed.unwrap_or(true);
     let mut sum_filter = pay_filter.clone();
     sum_filter.include_reversed = Some(false);
-    let (sum_from, sum_where_sql, sum_binds) = transaction_input(&sum_filter)?;
+    let (sum_from, sum_where_sql, sum_binds) = transaction_input(&sum_filter, false)?;
     let load_totals = || {
         if payment_rollup_supports(&sum_filter)? {
             return Ok::<_, AppError>(conn.query_row(
@@ -1556,24 +1693,47 @@ pub fn get_entry_activity_as_of(
         (&selected_date_ist, &selected_date_ist)
     };
 
-    // Query 1: Indexed per-day active counts across the 7-day rolling window
+    // Read the active Entry window once. The day tabs count every active
+    // posting in the window, while amounts cover the selected day or week.
     let mut day_counts: HashMap<String, i64> = HashMap::with_capacity(7);
-    {
-        let mut st_days = conn.prepare(
-            "SELECT e.entry_date_ist, COUNT(*)
-             FROM entry_activity_log e
-             JOIN transactions t ON t.id = e.tx_id
-             WHERE e.entry_date_ist >= ?1 AND e.entry_date_ist <= ?2
-               AND t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
-             GROUP BY e.entry_date_ist",
+    let (product_sent_paise, payment_received_paise, product_received_paise, payment_given_paise, total) = {
+        let mut stmt = conn.prepare(
+            "WITH daily AS MATERIALIZED (
+                 SELECT e.entry_date_ist AS day, COUNT(*) AS entries,
+                     COALESCE(SUM(CASE WHEN t.category = 'SALE' AND t.transaction_type = 'sent'
+                         THEN t.amount_paise END) FILTER (WHERE e.entry_date_ist BETWEEN ?3 AND ?4), 0) AS sold,
+                     COALESCE(SUM(CASE
+                         WHEN t.category = 'PAYMENT' AND t.transaction_type = 'received' THEN t.amount_paise
+                         WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.paid_amount_paise
+                     END) FILTER (WHERE e.entry_date_ist BETWEEN ?3 AND ?4), 0) AS paid_in,
+                     COALESCE(SUM(CASE WHEN t.category = 'SALE' AND t.transaction_type = 'received'
+                         THEN t.amount_paise END) FILTER (WHERE e.entry_date_ist BETWEEN ?3 AND ?4), 0) AS purchased,
+                     COALESCE(SUM(CASE
+                         WHEN t.category = 'PAYMENT' AND t.transaction_type IN ('paid', 'sent') THEN t.amount_paise
+                         WHEN t.category = 'SALE' AND t.transaction_type = 'received' THEN t.paid_amount_paise
+                     END) FILTER (WHERE e.entry_date_ist BETWEEN ?3 AND ?4), 0) AS paid_out
+                 FROM entry_activity_log e JOIN transactions t ON t.id = e.tx_id
+                 WHERE e.entry_date_ist BETWEEN ?1 AND ?2 AND t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
+                 GROUP BY e.entry_date_ist
+             ), summary AS (
+                 SELECT COALESCE(SUM(sold), 0), COALESCE(SUM(paid_in), 0),
+                        COALESCE(SUM(purchased), 0), COALESCE(SUM(paid_out), 0),
+                        COALESCE(SUM(entries), 0)
+                 FROM daily WHERE day BETWEEN ?3 AND ?4
+             )
+             SELECT daily.day, daily.entries, summary.*
+             FROM summary LEFT JOIN daily ON TRUE",
         )?;
-        for r in st_days.query_map(params![&window_start_ist, &window_end_ist], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })? {
-            let (d, cnt) = r?;
-            day_counts.insert(d, cnt);
+        let mut rows = stmt.query(params![&window_start_ist, &window_end_ist, query_start, query_end])?;
+        let mut totals = (0, 0, 0, 0, 0);
+        while let Some(row) = rows.next()? {
+            if let Some(day) = row.get::<_, Option<String>>(0)? {
+                day_counts.insert(day, row.get(1)?);
+            }
+            totals = (row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?);
         }
-    }
+        totals
+    };
 
     let mut available_days = Vec::with_capacity(7);
     for offset in (0..=6).rev() {
@@ -1593,34 +1753,6 @@ pub fn get_entry_activity_as_of(
             weekday: short_weekday_ist(d).to_string(),
         });
     }
-
-    // Query 2: Period-wide 4 summary totals + exact matching row count (including inline paid amounts)
-    let (product_sent_paise, payment_received_paise, product_received_paise, payment_given_paise, total): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = conn.query_row(
-        "SELECT
-            COALESCE(SUM(CASE WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE
-                WHEN t.category = 'PAYMENT' AND t.transaction_type = 'received' THEN t.amount_paise
-                WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.paid_amount_paise
-                ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN t.category = 'SALE' AND t.transaction_type = 'received' THEN t.amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE
-                WHEN t.category = 'PAYMENT' AND t.transaction_type IN ('paid', 'sent') THEN t.amount_paise
-                WHEN t.category = 'SALE' AND t.transaction_type = 'received' THEN t.paid_amount_paise
-                ELSE 0 END), 0),
-            COUNT(*)
-         FROM entry_activity_log e
-         JOIN transactions t ON t.id = e.tx_id
-         WHERE e.entry_date_ist >= ?1 AND e.entry_date_ist <= ?2
-           AND t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'",
-        params![query_start, query_end],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
 
     let is_asc = filter
         .sort_dir
@@ -1689,7 +1821,7 @@ pub fn get_entry_activity_as_of(
         "LIMIT ?4"
     };
 
-    // Query 3: Single indexed join query for Entry items (no N+1 customer/invoice queries)
+    // Single indexed join query for Entry items (no N+1 customer/invoice queries)
     let page_sql = format!(
         "SELECT {TX_SELECT_COLS}, e.entry_seq, e.entry_date_ist, e.entered_at, c.legal_hold
          FROM entry_activity_log e

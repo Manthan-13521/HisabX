@@ -36,7 +36,9 @@ const HISAB_MIGRATION_016_SQL: &str =
     include_str!("../migrations/016_hisab_compact_party_and_payments.sql");
 const HISAB_MIGRATION_017_SQL: &str =
     include_str!("../migrations/017_hisab_dashboard_daily_totals.sql");
-pub const SCHEMA_VERSION: i64 = 17;
+const HISAB_MIGRATION_018_SQL: &str =
+    include_str!("../migrations/018_hisab_register_performance.sql");
+pub const SCHEMA_VERSION: i64 = 18;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -662,6 +664,21 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (17, ?1, ?2)",
                     rusqlite::params!["017_hisab_dashboard_daily_totals", Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current_version < 18 {
+                tx.execute_batch(HISAB_MIGRATION_018_SQL)?;
+                let matches: bool = tx.query_row(
+                    "SELECT (SELECT COUNT(*) FROM active_sales_register_posting) =
+                            (SELECT COALESCE(SUM(sale_count), 0) FROM sales_register_daily_totals)",
+                    [], |row| row.get(0),
+                )?;
+                if !matches {
+                    return Err(AppError::DatabaseCorrupted("Sales register backfill count mismatch".into()));
+                }
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (18, ?1, ?2)",
+                    rusqlite::params!["018_hisab_register_performance", Utc::now().to_rfc3339()],
                 )?;
             }
             tx.commit()?;

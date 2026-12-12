@@ -185,7 +185,7 @@ fn v17_upgrade_rolls_back_derived_objects_and_restores_v16_exactly() {
             allow_duplicate: false,
         })?;
         conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql"))?;
-        conn.execute("DELETE FROM schema_migrations WHERE version = 17", [])?;
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 17", [])?;
         let backup = backup::create_backup(conn, &app.paths, None, "v16-migration-proof")?;
         conn.execute("CREATE TABLE dashboard_daily_totals (obstruction INTEGER)", [])?;
         assert!(db::run_migrations(conn, &app.paths.db_path, &app.paths.backups_dir).is_err());

@@ -49,8 +49,17 @@ hits(id) AS (
     CROSS JOIN transaction_items i INDEXED BY idx_tx_items_name_tx
     WHERE LOWER(i.name) LIKE ?1
     UNION ALL
-    SELECT id FROM transactions INDEXED BY idx_tx_duplicate_reference
-    WHERE is_reversed = 0 AND doc_kind != 'REVERSAL' AND reference_no != '' AND LOWER(reference_no) LIKE ?1
+    SELECT t.id
+    FROM (SELECT 1 WHERE ?3 LIMIT 1) multiword
+    CROSS JOIN transactions t INDEXED BY idx_tx_reference_narrow
+    WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL' AND (INSTR(t.reference_no, ' ') > 0 OR LENGTH(LOWER(t.reference_no)) >= 20)
+      AND LOWER(t.reference_no) LIKE ?1
+    UNION ALL
+    SELECT t.id
+    FROM (SELECT 1 WHERE NOT ?3 LIMIT 1) single_word
+    CROSS JOIN transactions t INDEXED BY idx_tx_duplicate_reference
+    WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL' AND t.reference_no != ''
+      AND LOWER(t.reference_no) LIKE ?1
     UNION ALL
     SELECT t.id FROM customers c
     CROSS JOIN transactions t INDEXED BY idx_tx_cust_date ON t.customer_id = c.id
