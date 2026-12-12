@@ -991,8 +991,8 @@ function installDefaultInvokeMocks() {
   });
 }
 
-function wrap(ui: ReactElement, route = "/dashboard") {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function wrap(ui: ReactElement, route = "/dashboard", staleTime = 0) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime } } });
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={[route]}>
@@ -1727,13 +1727,13 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     expect(screen.getByRole("button", { name: /^Delete Records$/i })).toBeDisabled();
   });
 
-  it("submits simplified Carry Forward Balance modal using CARRY FORWARD confirmation phrase", async () => {
+  it("refreshes the Carry Forward Balance preview after successful cleanup", async () => {
     const baseImpl = invokeMock.getMockImplementation()!;
     let capturedPhrase = "";
     invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
       if (cmd === "cmd_preview_data_cleanup") {
         return {
-          previewId: "prev_cf_ok",
+          previewId: capturedPhrase ? "prev_cf_empty" : "prev_cf_ok",
           snapshotHash: "snap_cf_ok",
           expiresAt: "2099-01-01T00:00:00Z",
           operation: "RESET_CUSTOMER_WITH_BALANCE",
@@ -1744,8 +1744,8 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
           targetCustomerName: "Rajeshwari Traders",
           beforeBalancePaise: 37669752,
           afterBalancePaise: 37669752,
-          transactionsToDelete: 1,
-          transactionItemsToDelete: 1,
+          transactionsToDelete: capturedPhrase ? 0 : 1,
+          transactionItemsToDelete: capturedPhrase ? 0 : 1,
           expensesToDelete: 0,
           attachmentsToUnreference: 0,
           partiesToDelete: 0,
@@ -1787,6 +1787,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
         <Route path="/customers/:customerId" element={<CustomerDetailPage />} />
       </Routes>,
       "/customers/cust_1",
+      30_000,
     );
 
     expect(await screen.findByText("Rajeshwari Traders")).toBeInTheDocument();
@@ -1814,6 +1815,11 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     fireEvent.click(submitBtn);
 
     await waitFor(() => expect(capturedPhrase).toBe("CARRY FORWARD"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /^Delete$/i }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Carry Forward Balance$/i }));
+    expect(await within(screen.getByRole("dialog")).findByText("0 records")).toBeInTheDocument();
+    expect(invokeMock.mock.calls.filter(([command]) => command === "cmd_preview_data_cleanup")).toHaveLength(2);
   });
 
   it("renders Financial Year (FY) and This Year presets on AnalyticsPage and passes FY/CY boundaries", async () => {

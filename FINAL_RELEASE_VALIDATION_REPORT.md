@@ -468,3 +468,39 @@ Unsigned Windows x64 MSVC NSIS candidate, product version **1.0.0**, AMD64 PE, *
 The published pilot assets were preserved. Signing, native Intel/AMD Windows, live provider recovery and the remaining commercial gates stay open. The previous broad search and other historical performance measurements still apply. No FTS5, Dashboard or System Health changes were made here.
 
 Supporting evidence is under `work/hisab-final-core`: isolated migration and posting logs, archive profiles, disk-volume and controlled-provider results, installed payload hashes, and Windows evidence.
+
+
+## 25. Schema v16 release closure
+
+Continued from `2cd1d9c`. The interactive Windows session became available, allowing the installed-app checks blocked in §24 to run. The campaign reused the 20-year simulation, 3M-row measurements, export benchmarks, the measured 1,075,123,410-byte encrypted round trip, and physical disk-full evidence. Dedicated payroll testing stayed outside scope.
+
+### Defect fixed
+
+The first Windows cutoff removed the two independently calculated eligible postings and preserved exact party balances, retained rows and gross journal totals. Immediately reopening the same cutoff showed the old preview count. The frontend retained the previous preview under the normal 30-second query cache. The backend's stale-snapshot guard still rejected a changed ledger.
+
+The fix invalidates all cleanup previews for the affected party after successful cleanup and disables submission while a replacement preview is fetching. It applies to date cutoff and carry-forward. The frontend regression reproduced the stale preview before the fix and passed afterward. The final installed Windows application reported zero eligible detail rows on the immediate repeat, and executing again preserved the records, journal totals and 14,500-paise carry-forward. A separate in-flight metadata change left the stale preview unusable and preserved financial rows.
+
+### Regression and acceptance
+
+| Area | Result and evidence |
+| --- | --- |
+| Standard regression | **PASS.** 123 Rust tests in 21 applicable suites, 46 frontend tests and the TypeScript check. The Rust suites ran before the frontend-only preview fix. The full frontend suite and type check passed after the fix. Dedicated payroll suites and repeat scale runs were excluded. |
+| Schema v16 migration, Payments and Entry | **PASS.** The installed v15 workspace advanced to v16 with the pre-migration snapshot, six exact history amounts and the 18,590-paise synthetic balance. The installed Payments case reconciled 2,555 paise received and 16,035 paise due, exercised six search terms, and reopened the ledger after restore. Regression covered posting, edits, reversals, deletion, rollback, and the seven-day Entry expiry boundary. |
+| Deletion and statutory retention | **PASS for tested scopes.** Customer and supplier date cutoffs verified eligible and protected rows, carry-forward and account totals. Legal hold blocked both customer cleanup choices. The shared receipt survived the first party cleanup and was removed after the last reference disappeared. Backend oracle and retention cases covered statutory archive preservation, protected reversals, and stale previews. |
+| Backup, recovery and isolation | **PASS for local and controlled-provider tests.** The final installer passed combined latest-three local rotation with regular and pre-restore generations, then rejected a corrupt backup without losing the ledger. A wrong restore PIN preserved the later write. Separate Rust cases verified daily IST changed-only scheduling, controlled latest-two cloud rotation, interrupted transfer, sanitized replacement, stale generation rejection, restore-process interruptions, and fresh isolated recovery. Twenty additional Windows x64 backend tests passed under ARM emulation, covering retention, cloud recovery and failure handling. |
+| Windows application and crash recovery | **PASS for the tested Windows 11 ARM/x64-emulated workflows.** The staged predecessor-to-v16 installer upgrade, fresh install and uninstall passed. The final payload passed 39 scenario executions across the standard workflows, targeted deletion and recovery, and the corrected Expenses export check. These included an abrupt application exit after a committed write, exact reopen, customer, supplier, sales, payment, expense, invoice, analysis and settings interactions. Earlier v16 passes covered the Entry and Trends controls, downloads, resource sampling, corrections, password rotation and shared-receipt lifetime. |
+| Export and conditional paths | **PASS for the checked files and workflows.** The final customer PDF and XLSX both contained the 12,550-paise payment and 37,450-paise closing due calculated from a 50,000-paise opening. The Expenses PDF and XLSX saved in the isolated Downloads folder. The JSON summary matched row counts and party balances. A legacy browser-download-event assertion was replaced with verification of the application's filesystem output. The incidental Payroll export attempt was outside scope and is unverified. The 127-command and 356-control inventory still has paths and conditional states without individual Windows evidence. |
+
+Harness troubleshooting remains in the evidence. It included stale locators for the redesigned cleanup controls, an invalid synthetic PNG checksum, missing revision in a concurrent-edit fixture, a process-tree wait after opening Downloads, and an incorrect assumption that three regular backups should survive alongside a pre-restore snapshot. The corrected cases were rerun with their financial and protection assertions intact.
+
+### Installer and release decision
+
+The final unsigned Windows x64 MSVC NSIS candidate contains the preview fix. It passed NSIS archive integrity, AMD64 PE architecture, installed payload digest and ProductVersion `1.0.0`. The installed candidate ran the final scenarios in a disposable profile.
+
+- Installer `Hisab_1.0.0_x64-setup.exe`, 6,496,693 bytes, SHA-256 `95489cd8df6018377bcd1c70517b96e2f3fb090edca24a15b90af8ff1d26097e`.
+- Installed payload SHA-256 `cc9ca6c7cfc3e51370a96b8083384e5368dde522abab9f789b802e07c32066d5`.
+- Local evidence under `work/hisab-final-core`, including `closure-evidence.zip`, `closure-rust.log`, `closure-frontend-final.log`, Windows build and integrity logs, and the final installer under `final/`.
+
+The final installer was uninstalled, its disposable Windows workspace and campaign tasks were removed, and the archived evidence passed its integrity check. The business database and WAL fingerprints and the normal desktop shortcut matched before and after testing.
+
+**NO-GO for commercial release.** Native Intel/AMD acceptance of this candidate, live Google Drive and R2 verification with isolated QA credentials, signing, and individual coverage of all relevant conditional controls remain open. The public `v1.0.0` release continues to serve the controlled-pilot assets.

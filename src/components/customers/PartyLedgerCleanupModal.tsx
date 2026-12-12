@@ -74,7 +74,7 @@ export function PartyLedgerCleanupModal({
 
   const {
     data: preview,
-    isLoading: previewLoading,
+    isFetching: previewLoading,
     error: previewError,
   } = useQuery({
     queryKey: [
@@ -113,6 +113,10 @@ export function PartyLedgerCleanupModal({
           : `Removed ${formatRecordCount(removedCount)} before ${cutoffDate}.`,
       );
       onChanged();
+      void qc.invalidateQueries({
+        queryKey: ["party-cleanup-preview", customerId],
+        refetchType: "none",
+      });
       void qc.invalidateQueries({ queryKey: ["customer-data-status", customerId] });
       void qc.invalidateQueries({ queryKey: ["maintenance-status"] });
       void qc.invalidateQueries({ queryKey: ["hisab-analysis"] });
