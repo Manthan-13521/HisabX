@@ -729,7 +729,8 @@ fn register_search_and_payment_queries_preserve_legacy_results() {
         conn.execute("UPDATE transactions SET is_reversed=1 WHERE id IN ('sc-00000003','sc-00000004')",[])?;
         conn.execute("INSERT INTO transaction_items (transaction_id,line_order,name,unit,qty_milli,price_paise) VALUES ('sc-00000020',1,'Copper Ceiling Fan','Pcs',1000,25000)",[])?;
         let legacy_search="(c.name_lower LIKE ?1 OR LOWER(t.notes) LIKE ?1 OR LOWER(t.reference_no) LIKE ?1 OR EXISTS (SELECT 1 FROM transaction_items ti WHERE ti.transaction_id=t.id AND LOWER(ti.name) LIKE ?1))";
-        for term in ["ceiling","CEILING","Copper","UTR","dispatch","not present","%","_", "  ceiling  "] {
+        conn.execute("UPDATE transactions SET notes='हिसाब café' WHERE id='sc-00000001'",[])?;
+        for term in ["ceiling","CEILING","Copper","UTR","dispatch","not present","%","_", "  ceiling  ", "CAfé", "सा", "é"] {
             for include_reversed in [false,true] {
                 for category in ["SALE","PAYMENT_OR_INLINE"] {
                     let filter=TransactionFilter { search:Some(term.into()), category:Some(category.into()),include_reversed:Some(include_reversed),limit:Some(200),..Default::default() };
@@ -743,6 +744,20 @@ fn register_search_and_payment_queries_preserve_legacy_results() {
                     let actual=ledger::list_transactions(conn,&filter)?;
                     assert_eq!(actual.total,expected.len() as i64,"{term} {include_reversed} {category}");
                     assert_eq!(actual.data.iter().map(|row|row.id.clone()).collect::<Vec<_>>(),expected);
+                    if category == "SALE" {
+                        let sales = ledger::list_sales_register(conn, &filter)?;
+                        assert_eq!(sales.total, expected.len() as i64);
+                        assert_eq!(sales.data.iter().map(|row| row.id.clone()).collect::<Vec<_>>(), expected);
+                        let active_sales = actual.data.iter().filter(|row| !row.is_reversed && row.doc_kind != "REVERSAL");
+                        let (sent, received) = active_sales.fold((0, 0), |(sent, received), row| {
+                            if row.transaction_type == "sent" {
+                                (sent + row.amount_paise, received)
+                            } else {
+                                (sent, received + row.amount_paise)
+                            }
+                        });
+                        assert_eq!((sales.sent_total_paise, sales.received_total_paise), (sent, received));
+                    }
                     if category=="PAYMENT_OR_INLINE" {
                         let pay=ledger::list_payments_with_summary(conn,&filter)?;
                         assert_eq!(pay.total,expected.len() as i64);
@@ -773,4 +788,212 @@ fn register_search_and_payment_queries_preserve_legacy_results() {
         assert_eq!(next.data.iter().map(|row|&row.id).collect::<Vec<_>>(),offset.data.iter().map(|row|&row.id).collect::<Vec<_>>());
         Ok(())
     }).unwrap();
+}
+
+#[test]
+#[ignore = "isolated before/after optimization profile"]
+fn optimization_profile() {
+    let root = TempDir::new().unwrap();
+    let saved = std::env::var_os("HISAB_OPTIMIZATION_SNAPSHOT").map(std::path::PathBuf::from);
+    if let Some(snapshot) = &saved {
+        // A captured baseline contains only synthetic benchmark records. The
+        // test opens its own copy and does not initialize the source directory.
+        let source = rusqlite::Connection::open_with_flags(
+            snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap();
+        let check: (i64, i64) = source.query_row(
+            "SELECT (SELECT COUNT(*) FROM customers WHERE name LIKE 'Optimization party %'),
+                    (SELECT COUNT(*) FROM transactions WHERE id GLOB 'sc-????????')",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(check, (1250, 3_000_000));
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        drop(source);
+        fs::copy(snapshot, data.join("hisab.db")).unwrap();
+        let wal = snapshot.with_file_name("hisab.db-wal");
+        if wal.is_file() {
+            fs::copy(wal, data.join("hisab.db-wal")).unwrap();
+        }
+    }
+    let state = AppState::initialize_with_secrets(
+        root.path().to_path_buf(),
+        Arc::new(MemorySecretStore::new()),
+    ).unwrap();
+    let day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let max_rows = std::env::var("HISAB_OPTIMIZATION_ROWS")
+        .map(|x| x.parse::<i64>().unwrap()).unwrap_or(3_000_000);
+    let token = "isolated-optimization-profile-token";
+    let parties = state.with_conn(|conn| {
+        conn.execute("UPDATE auth_account SET must_change_password=0", [])?;
+        conn.execute(
+            "INSERT INTO auth_sessions (token_hash,account_id,created_at,expires_at,last_seen_at)
+             SELECT ?1,id,'2026-01-01T00:00:00+00:00','2099-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00' FROM auth_account",
+            [hisab_desktop_lib::auth::hash_session_token(token)],
+        )?;
+        if saved.is_some() {
+            return Ok(Vec::new());
+        }
+        (0..1250).map(|i| customers::create_customer(conn, hisab_desktop_lib::models::CreateCustomerInput {
+            name: format!("Optimization party {i:04}"),
+            phone: None, business_name: None, gst_number: None, address: None, notes: None,
+            opening_balance_paise: None, opening_date: None,
+        }).map(|party| party.id)).collect::<Result<Vec<_>, _>>()
+    }).unwrap();
+    let page = TransactionFilter { include_reversed: Some(false), limit: Some(50), ..Default::default() };
+    let second = TransactionFilter { page: Some(2), ..page.clone() };
+    let search = TransactionFilter { search: Some("Ceiling Fan".into()), ..page.clone() };
+    let selective = TransactionFilter { search: Some("scarcely-occurring-term".into()), ..page.clone() };
+    let month = DateRangeFilter { start_date: Some("2026-11-11".into()), end_date: Some("2026-12-10".into()) };
+    let mut previous = 0;
+    let tiers = if saved.is_some() { &[3_000_000][..] } else { &[10_000, 100_000, 1_000_000, 3_000_000][..] };
+    for &rows in tiers.iter().filter(|&&n| n <= max_rows) {
+        state.with_conn(|conn| {
+            if saved.is_none() {
+                for start in (previous..rows).step_by(50_000) {
+                    seed_up_to(conn, &parties, start, (start + 50_000).min(rows), false, day);
+                }
+                conn.execute("UPDATE transactions SET reference_no='scarcely-occurring-term' WHERE id='sc-00000001'", [])?;
+            }
+            let ops: [(&str, &dyn Fn() -> Result<(), hisab_desktop_lib::error::AppError>); 5] = [
+                ("payments", &|| ledger::list_payments_with_summary(conn, &second).map(drop)),
+                ("search", &|| ledger::list_sales_register(conn, &search).map(drop)),
+                ("search-selective", &|| ledger::list_sales_register(conn, &selective).map(drop)),
+                ("dashboard30d", &|| analytics::get_dashboard_stats(conn, &month).map(drop)),
+                ("health", &|| system_health::get_system_health_summary(conn, &state.paths).map(drop)),
+            ];
+            for (name, run) in ops {
+                measure(rows, &format!("{name}-sqlite-cache-cleared"), 5, || {
+                    conn.execute_batch("PRAGMA shrink_memory")?;
+                    run()
+                })?;
+                measure(rows, &format!("{name}-warm"), 7, run)?;
+            }
+            let p = ledger::list_payments_with_summary(conn, &page)?;
+            assert_eq!(p.total, (rows + 2) / 3);
+            assert_eq!(p.summary.total_receipts_paise, p.total * 25_000);
+            let s = ledger::list_sales_register(conn, &search)?;
+            let expected = (0..rows).filter(|i| i%3!=0 && (i%20==0 || i%50==0)).count() as i64;
+            assert_eq!((s.total,s.sent_total_paise), (expected,expected*50_000));
+            assert_eq!(ledger::list_sales_register(conn, &selective)?.total, 1);
+            let mut indexes = conn.prepare("SELECT d.name, SUM(d.pgsize) FROM dbstat d JOIN sqlite_schema s ON s.name=d.name WHERE s.type='index' GROUP BY d.name ORDER BY d.name")?;
+            let allocations = indexes.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
+            eprintln!("OPTIMIZATION_STORAGE rows={rows} db_bytes={} rss_kib={} indexes={allocations:?}",
+                fs::metadata(&state.paths.db_path)?.len(), read_process_rss_kb());
+            Ok(())
+        }).unwrap();
+        measure(rows, "payments-cached", 7, || {
+            state.read_payments(token, &second).map(|result| {
+                assert_eq!(result.total, (rows + 2) / 3);
+                assert_eq!(result.summary.total_receipts_paise, result.total * 25_000);
+            })
+        }).unwrap();
+        measure(rows, "health-cached", 7, || {
+            state.read_system_health(token).map(|result| assert_eq!(result.transaction_count, rows))
+        }).unwrap();
+        previous=rows;
+    }
+}
+
+#[test]
+#[ignore = "attachment-heavy encrypted backup capacity profile"]
+fn optimization_backup_capacity() {
+    use hisab_desktop_lib::{backup, cloud::crypto, models::CreateCustomerInput, storage};
+    let photos = std::path::PathBuf::from(std::env::var_os("HISAB_QA_RECEIPT_DIR").expect("synthetic receipt directory"));
+    let mut images = fs::read_dir(&photos).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("qa-receipt-"))
+        .collect::<Vec<_>>();
+    images.sort();
+    assert_eq!(images.len(), 320);
+    let scratch = TempDir::new().unwrap();
+    let state = AppState::initialize_with_secrets(
+        scratch.path().join("source"), Arc::new(MemorySecretStore::new()),
+    ).unwrap();
+    let day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let party = state.with_conn(|conn| {
+        let party = customers::create_customer(conn, CreateCustomerInput {
+            name: "Synthetic capacity party".into(), phone: None, business_name: None,
+            gst_number: None, address: None, notes: None, opening_balance_paise: None,
+            opening_date: None,
+        })?;
+        for start in [0, 50_000] {
+            seed_up_to(conn, &[party.id.clone()], start, start+50_000, false, day);
+        }
+        refresh_scale_aggregates(conn)?;
+        conn.execute(
+            "INSERT INTO statutory_archived_transactions
+             (id,customer_id,tx_date,tx_date_epoch_ms,category,transaction_type,doc_kind,
+              amount_paise,subtotal_paise,retention_reason,retention_until_date,original_created_at,archived_at)
+             SELECT 'stat-'||id,customer_id,'2018-04-01',1522521000000,category,transaction_type,
+                    doc_kind,amount_paise,subtotal_paise,'QA statutory archive','2030-03-31',created_at,updated_at
+             FROM transactions WHERE category='SALE' LIMIT 5000", [],
+        )?;
+        conn.execute(
+            "INSERT INTO statutory_archived_transaction_items (id,archived_tx_id,name,unit,qty_milli,price_paise)
+             SELECT 'stat-item-'||a.id,a.id,'Synthetic retained item','Pcs',2000,25000
+             FROM statutory_archived_transactions a", [],
+        )?;
+        let tx = conn.transaction()?;
+        let mut row = tx.prepare_cached(
+            "INSERT INTO historical_party_daily_summaries
+             (id,customer_id,customer_name,summary_date,summary_date_epoch_ms,
+              sales_sent_amount_paise,products_received_amount_paise,payments_received_paise,payments_given_paise,created_at,updated_at)
+             VALUES (?1,?2,'Synthetic capacity party',?3,?4,50000,10000,25000,5000,?3,?3)"
+        )?;
+        for days in 0..3650 {
+            let date = (day - Duration::days(days+3651)).to_string();
+            row.execute(params![format!("archive-day-{days}"), party.id, date,
+                hisab_desktop_lib::services::ist_start_of_day_epoch_ms(&date)?])?;
+        }
+        drop(row);
+        tx.commit()?;
+        Ok(party.id)
+    }).unwrap();
+
+    let backup = |label: &str| {
+        let entry = state.with_conn(|conn| backup::create_backup(conn, &state.paths, None, label)).unwrap();
+        let encrypted = scratch.path().join(format!("{label}.hisab"));
+        let summary = crypto::encrypt_backup_folder_to_file(
+            Path::new(&entry.path), &encrypted, "synthetic-capacity-password",
+            "isolated-business", "Synthetic capacity QA", &entry.backup_id, &entry.created_at, "capacity-qa",
+        ).unwrap();
+        (entry, encrypted, summary)
+    };
+    let (without, _, without_archive) = backup("capacity-without-receipts");
+    assert_eq!(without.attachment_count, 0);
+    let mut stored_bytes = 0;
+    for (i, path) in images.iter().enumerate() {
+        state.with_conn(|conn| {
+            let image = storage::store_attachment_from_path(conn, &state.paths, path)?;
+            stored_bytes += image.size_bytes as u64;
+            ledger::attach_receipt_to_transaction(conn, &format!("sc-{:08}", i*3), &image.id)?;
+            Ok(())
+        }).unwrap();
+    }
+    let (with, archive, with_archive) = backup("capacity-with-receipts");
+    assert_eq!(with.attachment_count, images.len());
+    let empty = AppState::initialize_with_secrets(
+        scratch.path().join("restore"), Arc::new(MemorySecretStore::new()),
+    ).unwrap();
+    let decrypted = scratch.path().join("decrypted");
+    let header = crypto::decrypt_backup_file_to_folder(&archive, "synthetic-capacity-password", &decrypted).unwrap();
+    assert!(header.attachments_included);
+    empty.restore_from_backup_folder(&decrypted).unwrap();
+    let fingerprint = |state: &AppState| state.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM transactions),
+             (SELECT COUNT(*) FROM statutory_archived_transactions),
+             (SELECT COUNT(*) FROM historical_party_daily_summaries),
+             (SELECT COUNT(*) FROM attachments WHERE status='COMMITTED'),
+             (SELECT current_due_paise FROM customers WHERE id=?),
+             (SELECT SUM(debit_paise) - SUM(credit_paise) FROM journal_lines)",
+            [&party], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?, row.get::<_, i64>(4)?, row.get::<_, i64>(5)?)),
+        )?)
+    }).unwrap();
+    let due = 66_666 * 50_000 - 33_334 * 25_000;
+    assert_eq!(fingerprint(&state), (100_000,5_000,3_650,320,due,0));
+    assert_eq!(fingerprint(&empty), fingerprint(&state));
+    eprintln!("CAPACITY receipts={} stored_receipt_bytes={stored_bytes} no_receipt_archive_bytes={} receipt_archive_bytes={} source_db_bytes={} restored_exact=true",
+        with.attachment_count, without_archive.ciphertext_size_bytes, with_archive.ciphertext_size_bytes, with.db_size_bytes);
 }

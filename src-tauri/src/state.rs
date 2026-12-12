@@ -182,6 +182,44 @@ fn mark_initialized(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+/// One entry per dataset and query family. Both counters are connection-scoped.
+#[derive(Default)]
+struct SnapshotCache<T> {
+    revision: Option<(u64, i64)>,
+    data: T,
+}
+
+impl<T: Default> SnapshotCache<T> {
+    fn read<R>(
+        &mut self,
+        conn: &Connection,
+        changes_before_auth: u64,
+        mut query: impl FnMut(&Connection, &mut T) -> AppResult<R>,
+    ) -> AppResult<R> {
+        let data_version = || conn.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0));
+        let before = data_version()?;
+        if self.revision != Some((changes_before_auth, before)) {
+            *self = Self::default();
+        }
+
+        let snapshot = conn.unchecked_transaction()?;
+        let result = query(&snapshot, &mut self.data)?;
+        snapshot.commit()?;
+        if data_version()? == before {
+            self.revision = Some((conn.total_changes(), before));
+            return Ok(result);
+        }
+
+        // A different connection committed during this read. Take a fresh,
+        // uncached snapshot instead of pairing earlier totals with newer rows.
+        *self = Self::default();
+        let snapshot = conn.unchecked_transaction()?;
+        let result = query(&snapshot, &mut T::default())?;
+        snapshot.commit()?;
+        Ok(result)
+    }
+}
+
 pub struct AppState {
     pub paths: DbPaths,
     pub conn: Mutex<Option<Connection>>,
@@ -194,6 +232,8 @@ pub struct AppState {
     pub db_integrity_error: Mutex<Option<String>>,
     pub startup_warnings: Mutex<Vec<String>>,
     dataset_lock: Mutex<Option<DatasetLock>>,
+    payment_totals: Mutex<SnapshotCache<crate::services::ledger::PaymentTotalsCache>>,
+    health_counts: Mutex<SnapshotCache<Option<crate::services::system_health::HealthRecordCounts>>>,
 }
 
 impl AppState {
@@ -327,6 +367,8 @@ impl AppState {
             db_integrity_error: Mutex::new(db_integrity_error),
             startup_warnings: Mutex::new(startup_warnings),
             dataset_lock: Mutex::new(Some(dataset_lock)),
+            payment_totals: Mutex::default(),
+            health_counts: Mutex::default(),
         })
     }
 
@@ -459,10 +501,11 @@ impl AppState {
                 }
             }
         }
-        let _ = self.with_conn(|conn| {
-            let _ = crate::services::housekeeping::run_due_maintenance_tasks(conn, &self.paths)?;
-            Ok(())
-        });
+        if let Err(err) = self.with_conn(|conn| {
+            crate::services::housekeeping::run_due_maintenance_tasks(conn, &self.paths)
+        }) {
+            tracing::warn!("Scheduled maintenance failed and remains due: {err}");
+        }
     }
 
     pub fn with_conn<F, T>(&self, f: F) -> AppResult<T>
@@ -483,6 +526,38 @@ impl AppState {
             return Err(AppError::DatabaseCorrupted(err_msg));
         };
         f(conn)
+    }
+
+    pub fn read_payments(
+        &self,
+        token: &str,
+        filter: &crate::models::TransactionFilter,
+    ) -> AppResult<crate::models::PaymentsPageResponse> {
+        self.with_authorized_cached_read(token, &self.payment_totals, |conn, cache| {
+            crate::services::ledger::list_payments_cached(conn, filter, cache)
+        })
+    }
+
+    pub fn read_system_health(&self, token: &str) -> AppResult<crate::models::SystemHealthSummary> {
+        self.with_authorized_cached_read(token, &self.health_counts, |conn, cache| {
+            crate::services::system_health::get_system_health_cached(conn, &self.paths, cache)
+        })
+    }
+
+    fn with_authorized_cached_read<T: Default, R>(
+        &self,
+        token: &str,
+        cache: &Mutex<SnapshotCache<T>>,
+        query: impl FnMut(&Connection, &mut T) -> AppResult<R>,
+    ) -> AppResult<R> {
+        self.with_conn(|conn| {
+            // Session validation only updates last_seen_at for a valid session.
+            // Compare with the preceding change count so paging does not evict itself.
+            let changes_before_auth = conn.total_changes();
+            crate::auth::require_session(conn, token)?;
+            cache.lock().map_err(|_| AppError::Internal("Read cache lock poisoned".into()))?
+                .read(conn, changes_before_auth, query)
+        })
     }
 
     pub fn restore_from_backup_folder(&self, backup_folder: &std::path::Path) -> AppResult<PathBuf> {
@@ -516,6 +591,9 @@ impl AppState {
             .map_err(|_| AppError::Internal("Database lock poisoned".into()))?;
         let mut lease = self.dataset_lock.lock()
             .map_err(|_| AppError::Internal("Dataset lock poisoned".into()))?;
+        // SQLite counters restart when the connection is reopened.
+        *self.payment_totals.lock().unwrap_or_else(|err| err.into_inner()) = SnapshotCache::default();
+        *self.health_counts.lock().unwrap_or_else(|err| err.into_inner()) = SnapshotCache::default();
         if let Some(conn) = guard.take() {
             conn.close().map_err(|(conn, err)| {
                 *guard = Some(conn);
@@ -676,4 +754,77 @@ mod daily_backup_tests {
         assert_eq!(managed_count(), 3, "A scheduled backup must cap managed recovery points after a restore");
     }
 
+}
+
+#[cfg(test)]
+mod read_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_payment_totals_and_health_counts_follow_writes_and_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::initialize_with_secrets(
+            root.path().to_path_buf(), Arc::new(MemorySecretStore::new()),
+        ).unwrap();
+        let token = "isolated-read-cache-qa";
+        let customer_id = state.with_conn(|conn| {
+            conn.execute("UPDATE auth_account SET must_change_password=0", [])?;
+            conn.execute(
+                "INSERT INTO auth_sessions (token_hash,account_id,created_at,expires_at,last_seen_at)
+                 SELECT ?1,id,'2026-01-01T00:00:00+00:00','2099-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00'
+                 FROM auth_account", [crate::auth::hash_session_token(token)],
+            )?;
+            let customer = crate::services::customers::create_customer(conn, crate::models::CreateCustomerInput {
+                name: "QA cache customer".into(), phone: None, business_name: None,
+                gst_number: None, address: None, notes: None, opening_balance_paise: None,
+                opening_date: None,
+            })?;
+            Ok(customer.id)
+        }).unwrap();
+
+        let filter = crate::models::TransactionFilter {
+            include_reversed: Some(false), limit: Some(1), ..Default::default()
+        };
+        let payment = |id: &str, amount: i64| crate::models::CreatePaymentInput {
+            customer_id: customer_id.clone(), date: Some("2026-12-10".into()),
+            payment_type: "received".into(), amount_paise: amount,
+            payment_method: "cash".into(), reference_no: id.into(),
+            notes: None, receipt_attachment_id: None, allow_duplicate: false,
+            idempotency_key: format!("cache-test-{id}"),
+        };
+        state.with_conn(|conn| crate::services::ledger::create_payment(conn, payment("qa-first", 199))).unwrap();
+        let archived = state.with_conn(|conn| backup::create_backup(conn, &state.paths, None, "read-cache")).unwrap();
+
+        assert_eq!(state.read_payments(token, &filter).unwrap().summary.total_receipts_paise, 199);
+        let mut next = filter.clone();
+        next.page = Some(2);
+        let page = state.read_payments(token, &next).unwrap();
+        assert_eq!(page.total, 1);
+        assert!(page.data.is_empty());
+        let count = state.with_conn(|conn| Ok(conn.total_changes())).unwrap();
+        assert_eq!(state.payment_totals.lock().unwrap().revision.unwrap().0, count);
+
+        assert_eq!(state.read_system_health(token).unwrap().transaction_count, 1);
+        let (second, _) = state.with_conn(|conn| {
+            crate::services::ledger::create_payment(conn, payment("qa-second", 301))
+        }).unwrap();
+        assert_eq!(state.read_payments(token, &filter).unwrap().summary.total_receipts_paise, 500);
+        assert_eq!(state.read_system_health(token).unwrap().transaction_count, 2);
+
+        let mut writer = crate::db::open_existing_connection(&state.paths.db_path).unwrap();
+        crate::services::engine::reverse_transaction(&mut writer, crate::models::ReverseTransactionInput {
+            original_tx_id: second.id, reason: "QA cached totals reversal".into(),
+            date: Some("2026-12-10".into()), idempotency_key: "cache-test-reversal".into(),
+        }).unwrap();
+        assert_eq!(state.read_payments(token, &filter).unwrap().summary.total_receipts_paise, 199);
+        drop(writer);
+
+        state.restore_from_backup_folder(Path::new(&archived.path)).unwrap();
+        assert!(state.payment_totals.lock().unwrap().revision.is_none());
+        assert!(state.health_counts.lock().unwrap().revision.is_none());
+        assert!(state.read_payments(token, &filter).is_err(), "restore clears sessions");
+        assert_eq!(state.with_conn(|conn| {
+            Ok(crate::services::ledger::list_payments_with_summary(conn, &filter)?.summary.total_receipts_paise)
+        }).unwrap(), 199);
+    }
 }

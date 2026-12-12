@@ -322,3 +322,94 @@ Installers ran under the isolated SYSTEM profile with explicit disposable `C:\Te
 Evidence is stored in the existing `work/hisab-schema15-release-qa` directory: `query-targeted-regression.log`, `query-parity-final.log`, `query-export-regression-retry.log`, `query-profile-before.log`, `query-profile-after-unique.log`, `query-profile-3m.log`, `query-release-integrity.json`, `query-ui-evidence.zip`, the extracted eleven JSON evidence files, the staged helper scripts and `query-windows-before.json` / `query-windows-after.json`. The earlier overlapping `query-profile-after.log` was not used as final evidence.
 
 **Decision: NO-GO for commercial release.** Preserve the current controlled-pilot `v1.0.0` assets. Commit/push the verified source and this evidence update; do not replace release assets or imply that blocked/unverified gates passed.
+
+## 23. Approved minimum-change optimization follow-up
+
+**Scope.** Continued from `892807b`. Schema v15, accounting formulas, search syntax, report formatting, and statutory protections are preserved. The prior 20-year accounting and cleanup runs remain historical evidence. This campaign uses isolated synthetic datasets.
+
+| Area | Change |
+| --- | --- |
+| Payments | Reuse one exact active count and receipts/disbursements aggregate for the same SQL filter across page, cursor and sort changes. The authenticated command reads rows and totals in a SQLite snapshot. Local writes and external commits invalidate reuse. Every restore discards the cache before reopening the database. Historical summaries and reversed-row counts are read separately where applicable. |
+| Sales search | Compute exact totals and retain up to 4,096 matching IDs in the same scan. These IDs drive pagination for small result sets. Broad result sets retain exact totals and use the existing SQL paging predicate. Caller wildcard, Unicode, case, ordering and short-string semantics are preserved. |
+| Dashboard | Skip the unused count for the recent ten transactions. |
+| System Health | Profile database/attachment metadata, filesystem, and exact record counts separately. Reuse record counts only at the same database revision. Filesystem values and cloud status are read on every request. |
+| Fingerprints | A failed fingerprint insert rolls back cleanup. Duplicate lookups propagate database errors. The 730-day period remains measured from cleanup. A failed purge leaves housekeeping due and records failure when the scheduler database is writable. The next existing scheduler tick retries. |
+
+The accelerated clock regression exercised a real stored fingerprint at the 730-day boundary, restart, a failed purge, successful retry, and backup restore. The cache regression checked authenticated paging, new payments, an external connection reversal and restore. Standard recovery and cloud regressions use isolated datasets and controlled providers.
+
+### Before and after latency
+
+Backend measurements on the same Mac. The 3M comparison reused the same captured SQLite database. Smaller tiers used the same deterministic transaction generator with separately generated party IDs and page layouts. SQLite-cache-cleared samples call `PRAGMA shrink_memory`; the OS file cache remains outside this control. These were five cache-cleared and seven repeated samples per query, with nearest-rank P95 equal to the maximum. Some runs overlapped fixture generation, compilation or VM work. The untrimmed outliers are included. Warm SQL timings below bypass the application cache for comparison.
+
+| Active rows | Operation | Cache-cleared before P50/P95/max ms | Cache-cleared after P50/P95/max ms | Warm before P50/P95/max ms | Warm after P50/P95/max ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10,000 | Payments | 1.06/2.45/2.45 | 1.80/2.63/2.63 | 0.84/0.86/0.86 | 1.20/1.57/1.57 |
+| 10,000 | Sales broad search | 8.94/9.48/9.48 | 11.96/12.54/12.54 | 7.35/7.47/7.47 | 9.24/10.24/10.24 |
+| 10,000 | Sales selective search | 10.79/11.09/11.09 | 8.64/9.85/9.85 | 9.38/9.55/9.55 | 7.04/8.59/8.59 |
+| 10,000 | Dashboard 30 days | 0.48/0.81/0.81 | 0.70/1.39/1.39 | 0.39/0.40/0.40 | 0.54/0.86/0.86 |
+| 10,000 | System Health | 2.85/3.60/3.60 | 4.18/5.99/5.99 | 2.26/2.50/2.50 | 4.34/6.36/6.36 |
+| 100,000 | Payments | 8.25/13.51/13.51 | 8.00/10.68/10.68 | 6.86/6.95/6.95 | 6.89/7.20/7.20 |
+| 100,000 | Sales broad search | 103.97/104.35/104.35 | 98.18/120.01/120.01 | 86.67/87.40/87.40 | 78.56/79.98/79.98 |
+| 100,000 | Sales selective search | 130.00/132.30/132.30 | 65.40/66.41/66.41 | 114.39/115.89/115.89 | 53.53/53.85/53.85 |
+| 100,000 | Dashboard 30 days | 1.03/2.57/2.57 | 0.98/1.99/1.99 | 0.82/0.85/0.85 | 0.79/0.81/0.81 |
+| 100,000 | System Health | 3.35/3.94/3.94 | 2.83/3.82/3.82 | 2.29/2.50/2.50 | 2.29/2.77/2.77 |
+| 1,000,000 | Payments | 80.53/85.28/85.28 | 76.89/673.61/673.61 | 62.37/62.90/62.90 | 63.41/63.90/63.90 |
+| 1,000,000 | Sales broad search | 1,101.88/1,117.93/1,117.93 | 1,103.59/7,266.80/7,266.80 | 1,087.78/1,100.77/1,100.77 | 1,105.55/1,124.91/1,124.91 |
+| 1,000,000 | Sales selective search | 1,597.81/1,707.33/1,707.33 | 863.46/890.11/890.11 | 2,325.20/4,314.09/4,314.09 | 1,129.31/2,024.87/2,024.87 |
+| 1,000,000 | Dashboard 30 days | 15.12/23.15/23.15 | 7.77/20.51/20.51 | 11.62/12.87/12.87 | 6.10/6.43/6.43 |
+| 1,000,000 | System Health | 12.36/122.94/122.94 | 10.51/463.90/463.90 | 5.34/7.58/7.58 | 2.80/4.25/4.25 |
+| 3,000,000 | Payments | 229.40/2,020.07/2,020.07 | 228.36/2,300.78/2,300.78 | 236.53/248.34/248.34 | 229.98/232.12/232.12 |
+| 3,000,000 | Sales broad search | 3,648.01/34,797.46/34,797.46 | 3,726.34/26,348.42/26,348.42 | 3,789.69/30,108.67/30,108.67 | 3,757.67/3,998.74/3,998.74 |
+| 3,000,000 | Sales selective search | 7,819.85/15,955.94/15,955.94 | 2,710.45/3,031.79/3,031.79 | 6,821.22/21,251.63/21,251.63 | 2,743.81/2,858.58/2,858.58 |
+| 3,000,000 | Dashboard 30 days | 30.14/55.10/55.10 | 27.42/47.11/47.11 | 19.07/20.85/20.85 | 21.43/25.54/25.54 |
+| 3,000,000 | System Health | 22.02/540.62/540.62 | 16.25/484.84/484.84 | 3.03/5.07/5.07 | 2.99/4.81/4.81 |
+
+The authenticated candidate calls below use the application cache. Each series includes its first population.
+
+| Active rows | Payments cached P50/P95/max ms | Health cached P50/P95/max ms |
+| ---: | ---: | ---: |
+| 10,000 | 0.45/1.77/1.77 | 4.71/4.95/4.95 |
+| 100,000 | 0.32/7.34/7.34 | 2.59/3.14/3.14 |
+| 1,000,000 | 0.49/73.62/73.62 | 3.65/21.17/21.17 |
+| 3,000,000 | 0.36/267.06/267.06 | 2.42/116.48/116.48 |
+
+At 3M, cached Payments meets 500 ms. Its cache-cleared measurement misses at 2,300.78 ms. Broad Sales search misses 300 ms even with a warm SQLite cache at 3,998.74 ms. The warm Dashboard misses 10 ms at 25.54 ms. The cached Health series misses 100 ms at 116.48 ms, with a 2.42 ms median. A component probe on the same fixture measured the record-count SQL at 17.65 ms median and 551.84 ms maximum. Its plan scans the covering reversal index. Attachment SQL and DB/WAL/disk metadata were each below 0.3 ms in that probe. The full Health request also walks backup and quarantine files, which remain fresh. The fixture does not establish the cost of a large real backup tree.
+
+### Database, writes and storage decisions
+
+| Active rows | DB before / after bytes | Allocated index before / after bytes | Sampled process RSS before / after KiB |
+| ---: | ---: | ---: | ---: |
+| 10,000 | 16,220,160 / 16,224,256 | 9,846,784 / 9,850,880 | 35,024 / 35,440 |
+| 100,000 | 149,520,384 / 149,565,440 | 91,320,320 / 91,365,376 | 97,536 / 98,304 |
+| 1,000,000 | 1,400,487,936 / 1,400,680,448 | 858,374,144 / 858,566,656 | 104,496 / 104,304 |
+| 3,000,000 | 4,189,147,136 / 4,189,147,136 | 2,554,560,512 / 2,553,212,928 | 123,488 / 127,248 |
+
+No production schema or indexes changed. The 3M database file size was identical. The small dbstat allocation differences are fixture and connection-initialization effects, not credited savings. The logs include the allocation of every index present in dbstat. The schema inventory also found prefix overlap for `idx_invoices_date` and `idx_labour_att_labour_date`. Those indexes were retained because this active-transaction fixture does not prove invoice or attendance write and query parity without them. Date indexes used by active and reversed transaction queries have different key order or predicates. No index was proven unnecessary across posting, foreign keys, cleanup and reporting.
+
+A separate identical small-fixture probe measured 100 committed payments and 25 reversals using production services. Payment P50/P95/max was 0.804/1.219/5.115 ms before and 0.655/0.959/3.448 ms after. Reversal was 0.540/0.773/1.287 ms before and 0.450/0.570/1.064 ms after. Both probes reconciled the independently calculated party balance and zero journal drift. This sample does not establish large-ledger posting throughput.
+
+- **Party history.** A 50,000-row prototype kept all daily financial and audit fields and used a compact natural primary key without the redundant row ID. A two-way comparison matched every retained field. The table plus indexes fell from 18,780,160 to 8,933,376 bytes (52.4%). This is synthetic allocation evidence. A real-size migration, rollback, compatibility and archive-size proof is required before adopting it.
+- **Journals.** The 3M active fixture had 6M journal lines, no orphaned transaction sources and no consolidation candidates of that kind. The original historical campaign includes live journals and existing consolidated history. The candidate preserves both and does not infer eligibility from row counts. Existing safeguards require exact gross debit/credit parity and preserve reversal links and statutory records.
+- **Trigram search.** A separate contentless FTS5 candidate index with exact `LIKE` rechecks used 59,895,808 bytes and built in 41.7 seconds on the 3M snapshot. The rare term took 3.04 ms P95 for totals and 1.39 ms for the page. The common term took 4,781.92 ms and 712.37 ms respectively. The prototype is limited to those tested terms. Short/wildcard patterns, Unicode parity, posting maintenance, and migration would still require acceptance. The broad cost and extra storage do not justify a production index in this pass.
+- **Payment rollup.** A separate day/method/category/direction table used 180,224 allocated bytes. Against the exact 1,000,000-receipt oracle it returned the full-range count and 25,000,000,000 paise in 0.31 ms P95. This measures aggregate reads only. No production rollup is enabled. Per-filter fallback, transactional mutation cost, cleanup, restore reconciliation, and upgrade rollback remain unverified for a rollup.
+
+### Backup capacity and recovery
+
+A 100,000-posting capacity fixture included 5,000 statutory archive rows with items, 3,650 historical party days, and 320 distinct synthetic receipt photos. The same fixture without receipts encrypted to 29,821,665 bytes. With receipts it encrypted to 326,961,477 bytes, an increase of 297,139,812 bytes (283.4 MiB). The normal restore path verified the archive in a fresh isolated workspace, including attachment checksums, exact record counts, party balance and zero journal drift. The capacity command peak RSS was 779,403,264 bytes, including fixture generation, backup, encryption and restore. This is independent evidence of receipt growth. It is not a recompression of the 969.1 MiB historical archive. The measured receipt increase materially exceeds that archive’s 54.9 MiB headroom.
+
+The existing 1 GiB compressed limit remains in effect. A follow-up format design would stream a standard authenticated encryption construction in bounded frames, bind frame order and final length to an authenticated manifest, retain legacy v1 restore, and verify all parts before making a backup eligible for rotation. Existing local/cloud generation checks still apply. Use Google Drive resumable chunks aligned to 256 KiB except the final chunk. Use uniform Cloudflare R2 multipart parts within provider limits, with the smaller last-part allowance. Validate quotas, interruption recovery, missing/corrupt frames, wrong password, disk exhaustion, and sanitized replacement before publishing any new writer. [Drive upload rules](https://developers.google.com/workspace/drive/api/guides/manage-uploads) · [R2 multipart rules](https://developers.cloudflare.com/r2/objects/upload-objects/)
+
+**Recovery regression.** The library and affected integration suites passed 72 distinct tests. Coverage includes changed-only scheduled backups at the IST boundary, three local recovery points, controlled two-per-provider rotation, sanitized replacements including partial failures, corruption, and exact restore. The new accelerated expiry test and the separate encrypted capacity profile passed. The 20-year campaign was reused. Dedicated payroll UI campaigns were excluded. Live Drive/R2 credentials and an isolated provider namespace were unavailable.
+
+### Installed Windows candidate and disposition
+
+**PASS for tested Windows 11 ARM workflows under x64 emulation.** The NSIS installer ran in an isolated destination and the installed executable matched the extracted payload. Thirty scenario executions passed across focused and broad runs, including search and Payments totals, customer and supplier workflows, receipt/duplicate handling, exports, invoices, Dashboard, cleanup, and recovery. Initial attempts recorded missing Playwright resolution, stale selectors and encoding errors. The failed checks were rerun on the preserved QA fixture and passed. The normal database and WAL fingerprints, shortcut, and running process matched before/after. The QA executable was uninstalled. Remaining unexercised UI conditionals and all native Intel/AMD checks stay open.
+
+Installer **6,501,408 bytes**, PE product version **1.0.0.0**, **AMD64** payload. NSIS integrity and architecture passed. Candidate is unsigned.
+
+- Installer SHA-256 `d8a97b99ef4724def19d25469e4ef2933399d55d5cd1b104683124ec0ecf7c7a`.
+- Installed payload SHA-256 `89253ff764e71fa68d44d5bf9053d073678cd8d6daf4f52ddfcd176d2c2b4c03`.
+
+**NO-GO for commercial release.** Search, cold Payments, Dashboard, and System Health latency targets remain open at 3M. Realistic long-term archive capacity, complete UI coverage, native Intel/AMD Windows acceptance, live provider verification and signing remain gating items. The verified source can be synchronized while the published controlled-pilot release assets remain in place.
+
+Evidence under the existing campaign workspace `work/hisab-optimization`: before/after logs, per-index dbstat records, component profiles, posting probe, storage prototypes, backup-capacity log, Windows evidence zip, installer build/integrity logs, and digest manifest.

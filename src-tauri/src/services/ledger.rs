@@ -755,7 +755,15 @@ pub fn list_transactions(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<PaginatedResponse<TransactionRecord>> {
-    query_transactions(conn, filter, false, None)
+    query_transactions(conn, filter, false, None, None)
+}
+
+/// The dashboard only displays the newest ten rows and never uses pagination metadata.
+pub(super) fn recent_transactions(
+    conn: &Connection,
+    filter: &TransactionFilter,
+) -> AppResult<Vec<TransactionRecord>> {
+    Ok(query_transactions(conn, filter, false, Some(0), None)?.data)
 }
 
 fn query_transactions(
@@ -763,6 +771,7 @@ fn query_transactions(
     filter: &TransactionFilter,
     all_matches: bool,
     known_total: Option<i64>,
+    matching_ids: Option<&str>,
 ) -> AppResult<PaginatedResponse<TransactionRecord>> {
     // Report downloads select the full result. The public listing stays paginated (default 50, max 200).
     let (page, limit, offset) = if all_matches {
@@ -773,8 +782,16 @@ fn query_transactions(
         (page, limit, crate::services::calc_page_offset(page, limit)?)
     };
 
-    let (where_sql, bind_vals) = build_transaction_where_clause(filter)?;
-    let from_sql = transaction_from(filter);
+    let (where_sql, mut bind_vals) = build_transaction_where_clause(filter)?;
+    let from_sql = if let Some(ids) = matching_ids {
+        bind_vals.push(SqlValue::Text(ids.to_owned()));
+        format!(
+            "FROM json_each(?{}) matches CROSS JOIN transactions t ON t.id = matches.value",
+            bind_vals.len()
+        )
+    } else {
+        transaction_from(filter).to_owned()
+    };
     let total: i64 = if let Some(t) = known_total {
         t
     } else {
@@ -942,7 +959,14 @@ pub fn list_sales_register(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<SalesRegisterResponse> {
-    sales_register(conn, filter, false)
+    if conn.is_autocommit() && filter.search.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        let snapshot = conn.unchecked_transaction()?;
+        let result = sales_register(&snapshot, filter, false)?;
+        snapshot.commit()?;
+        Ok(result)
+    } else {
+        sales_register(conn, filter, false)
+    }
 }
 
 pub(crate) fn sales_register_for_export(
@@ -961,38 +985,59 @@ fn sales_register(
     sale_filter.category = Some("SALE".to_string());
 
     let include_reversed = sale_filter.include_reversed.unwrap_or(true);
-    let mut sum_filter = sale_filter.clone();
-    sum_filter.include_reversed = Some(false);
-    let (sum_where_sql, sum_binds) = build_transaction_where_clause(&sum_filter)?;
-    let sum_from = transaction_from(&sum_filter);
+    let (known_total, sent_total_paise, received_total_paise, sent_count, received_count, matching_ids) =
+        if !all_matches && sale_filter.search.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            // Retain a bounded ID set while computing exact totals in the same scan.
+            // Large searches only retain their totals and use SQL pagination as before.
+            const MAX_SHARED_MATCHES: i64 = 4096;
+            let (where_sql, binds) = build_transaction_where_clause(&sale_filter)?;
+            let (total, sent, received, sent_count, received_count, ids):
+                (i64, i64, i64, i64, i64, Option<String>) = conn.query_row(
+                &format!(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(amount_paise) FILTER (WHERE active AND transaction_type = 'sent'), 0),
+                            COALESCE(SUM(amount_paise) FILTER (WHERE active AND transaction_type = 'received'), 0),
+                            COUNT(*) FILTER (WHERE active AND transaction_type = 'sent'),
+                            COUNT(*) FILTER (WHERE active AND transaction_type = 'received'),
+                            CASE WHEN COUNT(*) <= {MAX_SHARED_MATCHES}
+                                 THEN json_group_array(id) FILTER (WHERE ordinal <= {MAX_SHARED_MATCHES}) END
+                     FROM (
+                         SELECT t.id, t.amount_paise, t.transaction_type,
+                                t.is_reversed = 0 AND t.doc_kind != 'REVERSAL' AS active,
+                                ROW_NUMBER() OVER () AS ordinal
+                         FROM transactions t {where_sql}
+                     )"
+                ),
+                rusqlite::params_from_iter(binds.iter()),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )?;
+            if ids.is_some() {
+                sale_filter.search = None;
+            }
+            (Some(total), sent, received, sent_count, received_count, ids)
+        } else {
+            let mut sum_filter = sale_filter.clone();
+            sum_filter.include_reversed = Some(false);
+            let (sum_where_sql, sum_binds) = build_transaction_where_clause(&sum_filter)?;
+            let sum_from = transaction_from(&sum_filter);
+            let (active_count, sent, received, sent_count, received_count): (i64, i64, i64, i64, i64) = conn.query_row(
+                &format!(
+                    "SELECT
+                        COUNT(*),
+                        COALESCE(SUM(CASE WHEN t.transaction_type = 'sent' THEN t.amount_paise ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN t.transaction_type = 'received' THEN t.amount_paise ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN t.transaction_type = 'sent' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN t.transaction_type = 'received' THEN 1 ELSE 0 END), 0)
+                     {sum_from}
+                     {sum_where_sql}"
+                ),
+                rusqlite::params_from_iter(sum_binds.iter()),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            ((!include_reversed).then_some(active_count), sent, received, sent_count, received_count, None)
+        };
 
-    let (
-        active_count,
-        sent_total_paise,
-        received_total_paise,
-        sent_count,
-        received_count,
-    ): (i64, i64, i64, i64, i64) = conn.query_row(
-        &format!(
-            "SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN t.transaction_type = 'sent' THEN t.amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN t.transaction_type = 'received' THEN t.amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN t.transaction_type = 'sent' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN t.transaction_type = 'received' THEN 1 ELSE 0 END), 0)
-             {sum_from}
-             {sum_where_sql}"
-        ),
-        rusqlite::params_from_iter(sum_binds.iter()),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
-
-    let known_total = if !include_reversed {
-        Some(active_count)
-    } else {
-        None
-    };
-    let paged = query_transactions(conn, &sale_filter, all_matches, known_total)?;
+    let paged = query_transactions(conn, &sale_filter, all_matches, known_total, matching_ids.as_deref())?;
 
     let (
         historical_sent_total_paise,
@@ -1070,20 +1115,34 @@ pub fn list_payments_with_summary(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<PaymentsPageResponse> {
-    payments_register(conn, filter, false)
+    payments_register(conn, filter, false, None)
 }
 
 pub(crate) fn payments_register_for_export(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<PaymentsPageResponse> {
-    payments_register(conn, filter, true)
+    payments_register(conn, filter, true, None)
+}
+
+#[derive(Default)]
+pub(crate) struct PaymentTotalsCache {
+    entry: Option<(String, Vec<SqlValue>, (i64, i64, i64))>,
+}
+
+pub(crate) fn list_payments_cached(
+    conn: &Connection,
+    filter: &TransactionFilter,
+    cache: &mut PaymentTotalsCache,
+) -> AppResult<PaymentsPageResponse> {
+    payments_register(conn, filter, false, Some(cache))
 }
 
 fn payments_register(
     conn: &Connection,
     filter: &TransactionFilter,
     all_matches: bool,
+    cache: Option<&mut PaymentTotalsCache>,
 ) -> AppResult<PaymentsPageResponse> {
     let mut pay_filter = filter.clone();
     pay_filter.only_payments = Some(false);
@@ -1094,7 +1153,7 @@ fn payments_register(
     sum_filter.include_reversed = Some(false);
     let (sum_where_sql, sum_binds) = build_transaction_where_clause(&sum_filter)?;
     let sum_from = transaction_from(&sum_filter);
-    let (active_count, total_receipts_paise, total_disbursements_paise): (i64, i64, i64) = conn.query_row(
+    let load_totals = || conn.query_row(
         &format!(
             "SELECT
                 COUNT(*),
@@ -1111,13 +1170,25 @@ fn payments_register(
         ),
         rusqlite::params_from_iter(sum_binds.iter()),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
+    );
+    let (active_count, total_receipts_paise, total_disbursements_paise) = if let Some(cache) = cache {
+        match &cache.entry {
+            Some((sql, binds, totals)) if *sql == sum_where_sql && *binds == sum_binds => *totals,
+            _ => {
+                let totals = load_totals()?;
+                cache.entry = Some((sum_where_sql, sum_binds, totals));
+                totals
+            }
+        }
+    } else {
+        load_totals()?
+    };
     let known_total = if !include_reversed {
         Some(active_count)
     } else {
         None
     };
-    let paged = query_transactions(conn, &pay_filter, all_matches, known_total)?;
+    let paged = query_transactions(conn, &pay_filter, all_matches, known_total, None)?;
 
     let (historical_receipts_paise, historical_disbursements_paise): (i64, i64) = if filter
         .customer_id

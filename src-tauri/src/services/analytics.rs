@@ -11,7 +11,6 @@ use crate::services::accounting::{
 };
 use crate::services::expenses::list_expenses;
 use crate::services::labour::get_labour_list;
-use crate::services::ledger::list_transactions;
 use crate::services::{ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms};
 use chrono::{Datelike, Duration, NaiveDate, Utc};
 use chrono_tz::Asia::Kolkata;
@@ -128,7 +127,7 @@ pub fn get_dashboard_stats(
     let net_cash_movement_paise =
         payments_received_paise - (payments_given_paise + other_cash_disbursements);
 
-    let recent_transactions = list_transactions(
+    let recent_transactions = super::ledger::recent_transactions(
         conn,
         &TransactionFilter {
             start_date: filter.start_date.clone(),
@@ -138,8 +137,7 @@ pub fn get_dashboard_stats(
             limit: Some(10),
             ..Default::default()
         },
-    )?
-    .data;
+    )?;
 
     Ok(DashboardStatsResponse {
         total_sales_sent_paise,

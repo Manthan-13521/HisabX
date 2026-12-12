@@ -371,10 +371,7 @@ fn cmd_list_payments(
     state: tauri::State<AppState>,
 ) -> Result<PaymentsPageResponse, String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            ledger::list_payments_with_summary(conn, &filter)
-        })
+        .read_payments(&token, &filter)
         .map_err(|e| e.to_ipc_string())
 }
 
@@ -1034,10 +1031,7 @@ fn cmd_get_system_health_summary(
     state: tauri::State<AppState>,
 ) -> Result<SystemHealthSummary, String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            system_health::get_system_health_summary(conn, &state.paths)
-        })
+        .read_system_health(&token)
         .map_err(|e| e.to_ipc_string())
 }
 

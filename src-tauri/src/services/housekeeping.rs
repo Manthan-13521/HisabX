@@ -7,8 +7,8 @@ use crate::services::retention_policy::{
 };
 use crate::state::AppState;
 use crate::storage::safe_resolve_within;
-use chrono::{Duration, Utc};
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use chrono::{DateTime, Duration, Utc};
+use rusqlite::{OptionalExtension, params, Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
@@ -131,9 +131,16 @@ pub fn run_automatic_housekeeping(
     conn: &Connection,
     paths: &DbPaths,
 ) -> AppResult<HousekeepingSummary> {
+    run_automatic_housekeeping_at(conn, paths, Utc::now())
+}
+
+fn run_automatic_housekeeping_at(
+    conn: &Connection,
+    paths: &DbPaths,
+    now: DateTime<Utc>,
+) -> AppResult<HousekeepingSummary> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let conn = &tx;
-    let now = Utc::now();
     let now_str = now.to_rfc3339();
     let staging_cutoff = (now - Duration::hours(24)).to_rfc3339();
 
@@ -148,10 +155,10 @@ pub fn run_automatic_housekeeping(
         )
         .unwrap_or(0) as i64;
 
-    let _ = conn.execute(
+    conn.execute(
         "DELETE FROM historical_payment_fingerprints WHERE expires_at < ?1",
         [&now_str],
-    );
+    )?;
 
     let tech_cutoff = (now - Duration::days(TECH_ERROR_LOG_RETENTION_DAYS)).to_rfc3339();
     let _ = conn.execute(
@@ -539,42 +546,59 @@ pub fn run_due_maintenance_tasks(
     conn: &Connection,
     paths: &DbPaths,
 ) -> AppResult<MaintenanceSchedulerReport> {
-    let now = Utc::now();
+    run_due_maintenance_tasks_at(conn, paths, Utc::now())
+}
+
+fn run_due_maintenance_tasks_at(
+    conn: &Connection,
+    paths: &DbPaths,
+    now: DateTime<Utc>,
+) -> AppResult<MaintenanceSchedulerReport> {
     let now_str = now.to_rfc3339();
     let mut ran_tasks = Vec::new();
 
-    let is_due = |task_key: &str| -> bool {
+    let is_due = |task_key: &str| -> AppResult<bool> {
         let next_due: Option<String> = conn
             .query_row(
                 "SELECT next_due_at FROM maintenance_scheduler_state WHERE task_key = ?1",
                 [task_key],
                 |r| r.get(0),
             )
-            .ok();
-        match next_due {
-            Some(d) => d <= now_str,
-            None => true,
-        }
+            .optional()?;
+        Ok(next_due.is_none_or(|date| date <= now_str))
     };
 
-    let record_run = |task_key: &str, days_ahead: i64, summary: &str| {
+    let record_run = |task_key: &str, days_ahead: i64, summary: &str| -> AppResult<()> {
         let next = (now + Duration::days(days_ahead)).to_rfc3339();
-        let _ = conn.execute(
+        conn.execute(
             "INSERT OR REPLACE INTO maintenance_scheduler_state (task_key, last_run_at, next_due_at, last_status, summary_json)
              VALUES (?1, ?2, ?3, 'OK', ?4)",
             params![task_key, now_str, next, summary],
-        );
+        )?;
+        Ok(())
     };
 
-    if is_due("daily_housekeeping") {
-        let _ = run_automatic_housekeeping(conn, paths);
-        record_run("daily_housekeeping", 1, "{}");
+    if is_due("daily_housekeeping")? {
+        if let Err(error) = run_automatic_housekeeping_at(conn, paths, now) {
+            // Leave the job due on the next scheduler tick. Even if recording
+            // the failure is unavailable, the previous due date is preserved.
+            if let Err(record_error) = conn.execute(
+                "INSERT OR REPLACE INTO maintenance_scheduler_state
+                 (task_key, last_run_at, next_due_at, last_status, summary_json)
+                 VALUES ('daily_housekeeping', ?1, ?1, 'FAILED', '{}')",
+                [&now_str],
+            ) {
+                tracing::warn!("Could not record housekeeping failure: {record_error}");
+            }
+            return Err(error);
+        }
+        record_run("daily_housekeeping", 1, "{}")?;
         ran_tasks.push("daily_housekeeping".into());
     }
 
-    if is_due("weekly_sqlite_maintenance") {
-        let _ = conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
-        record_run("weekly_sqlite_maintenance", 7, "{}");
+    if is_due("weekly_sqlite_maintenance")? {
+        conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);")?;
+        record_run("weekly_sqlite_maintenance", 7, "{}")?;
         ran_tasks.push("weekly_sqlite_maintenance".into());
     }
 
@@ -595,17 +619,17 @@ pub fn run_due_maintenance_tasks(
     let vacuum_recommended = reclaimable_bytes >= VACUUM_MIN_RECLAIMABLE_BYTES
         || (page_count > 256 && reclaimable_pct >= VACUUM_MIN_RECLAIMABLE_PCT);
 
-    if is_due("monthly_storage_review") {
+    if is_due("monthly_storage_review")? {
         record_run(
             "monthly_storage_review",
             30,
             &format!("{{\"reclaimableBytes\":{},\"vacuumRecommended\":{}}}", reclaimable_bytes, vacuum_recommended),
-        );
+        )?;
         ran_tasks.push("monthly_storage_review".into());
     }
 
     let mut eligible_rec = None;
-    if is_due("semiannual_cleanup_review") {
+    if is_due("semiannual_cleanup_review")? {
         let one_year_ago_ist = (Utc::now().with_timezone(&chrono_tz::Asia::Kolkata).date_naive()
             - Duration::days(365))
         .format("%Y-%m-%d")
@@ -636,12 +660,12 @@ pub fn run_due_maintenance_tasks(
                 old_tx
             ));
         }
-        record_run("semiannual_cleanup_review", 180, "{}");
+        record_run("semiannual_cleanup_review", 180, "{}")?;
         ran_tasks.push("semiannual_cleanup_review".into());
     }
 
-    if is_due("annual_period_review") {
-        record_run("annual_period_review", 365, "{}");
+    if is_due("annual_period_review")? {
+        record_run("annual_period_review", 365, "{}")?;
         ran_tasks.push("annual_period_review".into());
     }
 
@@ -653,4 +677,73 @@ pub fn run_due_maintenance_tasks(
         eligible_cleanup_recommendation: eligible_rec,
         ran_at: now_str,
     })
+}
+
+#[cfg(test)]
+mod fingerprint_expiry_tests {
+    use super::*;
+    use crate::{
+        backup,
+        cloud::secrets::MemorySecretStore,
+        state::AppState,
+        storage::{has_historical_payment_fingerprint, store_historical_payment_fingerprint},
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn fingerprint_expiry_survives_restart_restore_and_failed_purge_retries() {
+        let fixture = tempfile::tempdir().unwrap();
+        let open = || AppState::initialize_with_secrets(
+            fixture.path().to_path_buf(), Arc::new(MemorySecretStore::new()),
+        ).unwrap();
+        // Wall-clock startup remains before expiry, while the scheduler clock
+        // advances explicitly across the 730-day boundary.
+        let created = Utc::now();
+        let expires = created + Duration::days(730);
+        let state = open();
+        let archive = state.with_conn(|conn| {
+            store_historical_payment_fingerprint(conn, "qa-digest", "2019-07-01", 12500,
+                &created.to_rfc3339(), &expires.to_rfc3339())?;
+            backup::create_backup(conn, &state.paths, None, "fingerprint")
+        }).unwrap();
+        drop(state);
+        let state = open();
+        state.with_conn(|conn| {
+            for offset in [-1, 0] {
+                let now = expires + Duration::seconds(offset);
+                assert!(has_historical_payment_fingerprint(conn, "qa-digest", &now.to_rfc3339())?);
+            }
+
+            let after = expires + Duration::seconds(1);
+            assert!(!has_historical_payment_fingerprint(conn, "qa-digest", &after.to_rfc3339())?);
+            conn.execute_batch("CREATE TEMP TRIGGER injected_purge_error BEFORE DELETE
+                ON historical_payment_fingerprints BEGIN SELECT RAISE(ABORT, 'QA purge failed'); END")?;
+            assert!(run_due_maintenance_tasks_at(conn, &state.paths, after).is_err());
+            let status: (String, String) = conn.query_row(
+                "SELECT last_status, next_due_at FROM maintenance_scheduler_state WHERE task_key='daily_housekeeping'",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(status, ("FAILED".into(), after.to_rfc3339()));
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM historical_payment_fingerprints", [], |r| r.get::<_, i64>(0))?, 1);
+
+            conn.execute_batch("DROP TRIGGER injected_purge_error")?;
+            let run = run_due_maintenance_tasks_at(conn, &state.paths, after + Duration::hours(1))?;
+            assert!(run.ran_tasks.iter().any(|task| task == "daily_housekeeping"));
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM historical_payment_fingerprints", [], |r| r.get::<_, i64>(0))?, 0);
+            let status: String = conn.query_row("SELECT last_status FROM maintenance_scheduler_state
+                 WHERE task_key='daily_housekeeping'", [], |r| r.get(0))?;
+            assert_eq!(status, "OK");
+            Ok(())
+        }).unwrap();
+
+        state.restore_from_backup_folder(Path::new(&archive.path)).unwrap();
+        state.with_conn(|conn| {
+            assert!(has_historical_payment_fingerprint(conn, "qa-digest", &expires.to_rfc3339())?);
+            let after = expires + Duration::seconds(1);
+            assert!(!has_historical_payment_fingerprint(conn, "qa-digest", &after.to_rfc3339())?);
+            run_due_maintenance_tasks_at(conn, &state.paths, after)?;
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM historical_payment_fingerprints", [], |r| r.get::<_, i64>(0))?, 0);
+            Ok(())
+        }).unwrap();
+    }
 }

@@ -1528,6 +1528,10 @@ fn summarize_and_delete_transactions(
         return Ok((0, Vec::new(), BTreeMap::new()));
     }
 
+    let fingerprint_expiry = (chrono::DateTime::parse_from_rfc3339(now_str)
+        .map_err(|err| AppError::Internal(format!("Invalid cleanup timestamp: {err}")))? + Duration::days(730))
+        .to_rfc3339();
+
     #[derive(Default)]
     struct DayBucket {
         sales_sent_count: i64,
@@ -1729,24 +1733,18 @@ fn summarize_and_delete_transactions(
                 pb.payments_received_paise += amt;
                 pd.2 += amt;
                 let fp = crate::storage::compute_payment_fingerprint(&cid, amt, &fp_date, &ref_no);
-                let exp_at = (Utc::now() + Duration::days(730)).to_rfc3339();
-                let _ = tx.execute(
-                    "INSERT INTO historical_payment_fingerprints (id, fingerprint_hash, tx_date, amount_paise, expires_at, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![Uuid::new_v4().to_string(), fp, fp_date, amt, exp_at, now_str],
-                );
+                crate::storage::store_historical_payment_fingerprint(
+                    tx, &fp, &fp_date, amt, now_str, &fingerprint_expiry,
+                )?;
             }
             ("PAYMENT", "paid" | "sent", _) => {
                 b.payments_given_paise += amt;
                 pb.payments_given_paise += amt;
                 pd.3 += amt;
                 let fp = crate::storage::compute_payment_fingerprint(&cid, amt, &fp_date, &ref_no);
-                let exp_at = (Utc::now() + Duration::days(730)).to_rfc3339();
-                let _ = tx.execute(
-                    "INSERT INTO historical_payment_fingerprints (id, fingerprint_hash, tx_date, amount_paise, expires_at, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![Uuid::new_v4().to_string(), fp, fp_date, amt, exp_at, now_str],
-                );
+                crate::storage::store_historical_payment_fingerprint(
+                    tx, &fp, &fp_date, amt, now_str, &fingerprint_expiry,
+                )?;
             }
             (_, _, "ADJ_RECEIVABLE") => {
                 b.adj_receivable_paise += amt;

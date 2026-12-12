@@ -89,12 +89,20 @@ fn read_metadata_value(conn: &Connection, key: &str) -> Option<String> {
     .flatten()
 }
 
-/// Lightweight on-demand storage, record count, and cached cloud status overview.
-/// Never executes PRAGMA integrity_check, PRAGMA foreign_key_check, full-table scans,
-/// or live network calls.
+/// On-demand storage, exact record counts, and cached cloud provider status.
 pub fn get_system_health_summary(
     conn: &Connection,
     paths: &DbPaths,
+) -> AppResult<SystemHealthSummary> {
+    get_system_health_cached(conn, paths, &mut None)
+}
+
+pub(crate) type HealthRecordCounts = (i64, i64, i64, i64, i64);
+
+pub(crate) fn get_system_health_cached(
+    conn: &Connection,
+    paths: &DbPaths,
+    counts: &mut Option<HealthRecordCounts>,
 ) -> AppResult<SystemHealthSummary> {
     let t0 = Instant::now();
     let db_size_bytes = file_size_or_zero(&paths.db_path);
@@ -105,27 +113,37 @@ pub fn get_system_health_summary(
         [],
         |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.max(0) as u64)),
     )?;
+    let fs_started = Instant::now();
     let quarantined_files = count_quarantined_files(&paths.quarantine_dir);
     let (local_backup_count, local_backup_bytes) =
         count_and_size_local_backups(&paths.backups_dir);
     let avail_disk = available_disk_bytes(&paths.data_dir);
-
-    let (customer_count, transaction_count, invoice_count, expense_count, schema_version): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = conn.query_row(
-        "SELECT
-            (SELECT COUNT(*) FROM customers),
-            (SELECT COUNT(*) FROM transactions),
-            (SELECT COUNT(*) FROM invoices),
-            (SELECT COUNT(*) FROM expenses WHERE is_reversed = 0),
-            (SELECT COALESCE(MAX(version), 0) FROM schema_migrations)",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
+    let count_started = Instant::now();
+    let reused_counts = counts.is_some();
+    let (customer_count, transaction_count, invoice_count, expense_count, schema_version) =
+        if let Some(record_counts) = *counts {
+            record_counts
+        } else {
+            let record_counts = conn.query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM customers),
+                    (SELECT COUNT(*) FROM transactions),
+                    (SELECT COUNT(*) FROM invoices),
+                    (SELECT COUNT(*) FROM expenses WHERE is_reversed = 0),
+                    (SELECT COALESCE(MAX(version), 0) FROM schema_migrations)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            *counts = Some(record_counts);
+            record_counts
+        };
+    tracing::debug!(
+        filesystem_us = count_started.duration_since(fs_started).as_micros() as u64,
+        attachment_and_stat_us = fs_started.duration_since(t0).as_micros() as u64,
+        record_counts_us = count_started.elapsed().as_micros() as u64,
+        reused_counts,
+        "System Health operation timings"
+    );
 
     let mut cp_stmt = conn.prepare(
         "SELECT provider, status, last_success_at, last_error

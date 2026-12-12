@@ -846,14 +846,7 @@ pub fn find_duplicate_payment_candidates_excluding(
 
     let fp = compute_payment_fingerprint(customer_id, amount_paise, tx_date, ref_trimmed);
     let now_str = Utc::now().to_rfc3339();
-    let historical_fingerprint_match: bool = conn
-        .query_row(
-            "SELECT COUNT(*) > 0 FROM historical_payment_fingerprints
-             WHERE fingerprint_hash = ?1 AND expires_at >= ?2",
-            params![fp, now_str],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
+    let historical_fingerprint_match = has_historical_payment_fingerprint(conn, &fp, &now_str)?;
 
     Ok(DuplicatePaymentCheckResult {
         has_potential_duplicate: !candidates.is_empty() || historical_fingerprint_match,
@@ -861,4 +854,35 @@ pub fn find_duplicate_payment_candidates_excluding(
         historical_fingerprint_match,
         candidates,
     })
+}
+
+
+pub(crate) fn store_historical_payment_fingerprint(
+    conn: &Connection,
+    fingerprint: &str,
+    tx_date: &str,
+    amount_paise: i64,
+    created_at: &str,
+    expires_at: &str,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO historical_payment_fingerprints
+         (id, fingerprint_hash, tx_date, amount_paise, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![uuid::Uuid::new_v4().to_string(), fingerprint, tx_date, amount_paise, expires_at, created_at],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn has_historical_payment_fingerprint(
+    conn: &Connection,
+    fingerprint: &str,
+    now: &str,
+) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM historical_payment_fingerprints
+         WHERE fingerprint_hash = ?1 AND expires_at >= ?2)",
+        params![fingerprint, now],
+        |row| row.get(0),
+    )?)
 }
