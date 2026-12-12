@@ -786,6 +786,22 @@ fn register_search_and_payment_queries_preserve_legacy_results() {
         })?;
         let offset=ledger::list_payments_with_summary(conn,&TransactionFilter {page:Some(2),..filter})?;
         assert_eq!(next.data.iter().map(|row|&row.id).collect::<Vec<_>>(),offset.data.iter().map(|row|&row.id).collect::<Vec<_>>());
+        conn.execute(
+            "INSERT INTO transaction_items (transaction_id,line_order,name,unit,qty_milli,price_paise)
+             VALUES ('sc-00000001',1,'QA inline product','Pcs',1000,100),
+                    ('sc-00000001',2,'qa inline product','Pcs',1000,100),
+                    ('sc-00000002',1,'QA inline product','Pcs',1000,100)",
+            [],
+        )?;
+        let inline = ledger::list_payments_with_summary(conn, &TransactionFilter {
+            product_name: Some(" QA INLINE product ".into()),
+            include_reversed: Some(false),
+            ..Default::default()
+        })?;
+        assert_eq!(inline.total, 2);
+        assert_eq!(inline.summary.total_receipts_paise, 1234);
+        assert_eq!(inline.summary.total_disbursements_paise, 1234);
+        assert_eq!(inline.summary.net_cashflow_paise, 0);
         Ok(())
     }).unwrap();
 }
@@ -844,6 +860,7 @@ fn optimization_profile() {
     let second = TransactionFilter { page: Some(2), ..page.clone() };
     let search = TransactionFilter { search: Some("Ceiling Fan".into()), ..page.clone() };
     let selective = TransactionFilter { search: Some("scarcely-occurring-term".into()), ..page.clone() };
+    let product_fallback = TransactionFilter { product_name: Some("Ceiling Fan".into()), ..page.clone() };
     let month = DateRangeFilter { start_date: Some("2026-11-11".into()), end_date: Some("2026-12-10".into()) };
     let mut previous = 0;
     let tiers = if saved.is_some() { &[3_000_000][..] } else { &[10_000, 100_000, 1_000_000, 3_000_000][..] };
@@ -855,8 +872,9 @@ fn optimization_profile() {
                 }
                 conn.execute("UPDATE transactions SET reference_no='scarcely-occurring-term' WHERE id='sc-00000001'", [])?;
             }
-            let ops: [(&str, &dyn Fn() -> Result<(), hisab_desktop_lib::error::AppError>); 5] = [
+            let ops: [(&str, &dyn Fn() -> Result<(), hisab_desktop_lib::error::AppError>); 6] = [
                 ("payments", &|| ledger::list_payments_with_summary(conn, &second).map(drop)),
+                ("payments-product-filter", &|| ledger::list_payments_with_summary(conn, &product_fallback).map(drop)),
                 ("search", &|| ledger::list_sales_register(conn, &search).map(drop)),
                 ("search-selective", &|| ledger::list_sales_register(conn, &selective).map(drop)),
                 ("dashboard30d", &|| analytics::get_dashboard_stats(conn, &month).map(drop)),
@@ -872,6 +890,7 @@ fn optimization_profile() {
             let p = ledger::list_payments_with_summary(conn, &page)?;
             assert_eq!(p.total, (rows + 2) / 3);
             assert_eq!(p.summary.total_receipts_paise, p.total * 25_000);
+            assert_eq!(ledger::list_payments_with_summary(conn, &product_fallback)?.total, 0);
             let s = ledger::list_sales_register(conn, &search)?;
             let expected = (0..rows).filter(|i| i%3!=0 && (i%20==0 || i%50==0)).count() as i64;
             assert_eq!((s.total,s.sent_total_paise), (expected,expected*50_000));
@@ -888,11 +907,61 @@ fn optimization_profile() {
                 assert_eq!(result.summary.total_receipts_paise, result.total * 25_000);
             })
         }).unwrap();
+        let dashboard_expected = state.with_conn(|conn| analytics::get_dashboard_stats(conn, &month))
+            .map(|value| serde_json::to_value(value).unwrap()).unwrap();
+        state.read_dashboard(token, &month).unwrap();
+        measure(rows, "dashboard30d-cached", 7, || {
+            state.read_dashboard(token, &month).map(|result| {
+                assert_eq!(serde_json::to_value(result).unwrap(), dashboard_expected);
+            })
+        }).unwrap();
+        state.read_system_health(token).unwrap();
         measure(rows, "health-cached", 7, || {
             state.read_system_health(token).map(|result| assert_eq!(result.transaction_count, rows))
         }).unwrap();
         previous=rows;
     }
+}
+
+#[test]
+#[ignore = "requires the captured synthetic register snapshot"]
+fn targeted_snapshot_fallback_profile() {
+    let snapshot = std::path::PathBuf::from(
+        std::env::var_os("HISAB_OPTIMIZATION_SNAPSHOT").expect("synthetic snapshot path"),
+    );
+    let conn = rusqlite::Connection::open_with_flags(
+        snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).unwrap();
+    conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;").unwrap();
+    let parties: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM customers WHERE name LIKE 'Optimization party %'",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(parties, 1250);
+    let filter = TransactionFilter {
+        include_reversed: Some(false), limit: Some(50), ..Default::default()
+    };
+    let product = TransactionFilter { product_name: Some("Ceiling Fan".into()), ..filter.clone() };
+    let broad = TransactionFilter { search: Some("Ceiling Fan".into()), ..filter.clone() };
+    let payment_search = TransactionFilter {
+        search: Some("Optimization party 001".into()), ..filter
+    };
+    measure(3_000_000, "payments-product-fallback", 7, || -> hisab_desktop_lib::error::AppResult<()> {
+        let result = ledger::list_payments_with_summary(&conn, &product)?;
+        assert_eq!(result.total, 0);
+        assert!(result.data.is_empty());
+        Ok(())
+    }).unwrap();
+    measure(3_000_000, "sales-broad-substring", 7, || -> hisab_desktop_lib::error::AppResult<()> {
+        let result = ledger::list_sales_register(&conn, &broad)?;
+        assert_eq!((result.total, result.sent_total_paise), (120_000, 6_000_000_000));
+        Ok(())
+    }).unwrap();
+    measure(3_000_000, "payments-party-substring-fallback", 7, || -> hisab_desktop_lib::error::AppResult<()> {
+        let result = ledger::list_payments_with_summary(&conn, &payment_search)?;
+        assert_eq!((result.total, result.summary.total_receipts_paise), (8_000, 200_000_000));
+        Ok(())
+    }).unwrap();
 }
 
 #[test]

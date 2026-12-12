@@ -1029,7 +1029,7 @@ pub struct DateAttendanceRecord {
 // DASHBOARD & UNIFIED ANALYSIS
 // ═══════════════════════════════════════════════════════════════════════════
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DateRangeFilter {
     pub start_date: Option<String>,

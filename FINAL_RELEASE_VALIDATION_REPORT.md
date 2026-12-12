@@ -504,3 +504,49 @@ The final unsigned Windows x64 MSVC NSIS candidate contains the preview fix. It 
 The final installer was uninstalled, its disposable Windows workspace and campaign tasks were removed, and the archived evidence passed its integrity check. The business database and WAL fingerprints and the normal desktop shortcut matched before and after testing.
 
 **NO-GO for commercial release.** Native Intel/AMD acceptance of this candidate, live Google Drive and R2 verification with isolated QA credentials, signing, and individual coverage of all relevant conditional controls remain open. The public `v1.0.0` release continues to serve the controlled-pilot assets.
+
+
+## 26. Continuous Schema v16 coverage and performance follow-up
+
+Started from `9a01d8b`. The 20-year lifecycle, 3M record generation, large archive and export workloads retain their earlier evidence. This pass measured outstanding queries against the captured synthetic snapshot, reused the Windows runner, and ran the applicable regression suites. Dedicated Payroll and attendance stayed outside scope.
+
+### Execution evidence
+
+- The source inventory contains 127 registered IPC commands. Windows diagnostic WebView2 tests exercised a successful path for 97 in-scope commands. Eight live cloud command success paths require a disposable provider grant or credentials. Twenty-two dedicated payroll and worker commands were excluded. Each count represents a distinct command with a verified outcome. The checkpoint records request and failure variants where evidence exists. Evidence pairs resolved receipts with scenario assertions and, where applicable, exact SQLite and filesystem checks.
+- The instrumented Windows build recorded 104 passing scenario executions, using source-located control events that omit input values. A separately built non-instrumented installer provides the final candidate evidence. Of 356 source control sites, **273** have attributable interactions in passing Windows scenarios, 66 are excluded by scope, **16** require a connected or verified provider state, and **1** represents the hidden native validation field covered through the visible customer picker. Every locally testable site has passing interaction evidence. Passing credit requires an attributable interaction and assertions.
+- Windows checked exact sale and payment revisions and stale-edit rejection, settlement, receipt checksums and preview, linked invoice totals, shortcut overrides and reset, Entry chronology controls, sanitized replacement, retention and maintenance commands, disconnected provider controls, diagnostics, failed export dismissal, native print preview and cancellation, exact receipt download, and emergency restoration from a deliberately corrupted synthetic database. Final non-instrumented payload acceptance exercised fresh Schema v16 and mandatory PIN replacement, a configured synthetic sale, Payments post/filter/search parity, wrong-PIN rejection and exact managed restore. This used Windows 11 ARM under AMD64 emulation.
+- The applicable Mac baseline passed 123 Rust tests in 22 suites. After the final query-path edit, 46 affected Rust tests and the extended search and Payments oracle passed. TypeScript and all 46 frontend tests passed. The oracle includes duplicate same-name item lines, case-insensitive matching, reversals, and exact receipt/disbursement/net paise. The Dashboard cache test covers date-key changes, writes on both connections, and session invalidation on restore. The final payload used the same production source staged for this release candidate.
+
+### Performance
+
+The Dashboard uses one bounded result per dataset and date filter with the existing SQLite snapshot invalidation. Storage, posted accounting records, authentication semantics and query arithmetic stay intact. Payments reuses an exact known empty active result rather than scanning the same filter again for rows. Health uses the shared Windows reparse-point predicate when walking managed backup directories. Search prototypes preserved the broad-match count and totals but failed the target and were discarded. The final code preserves the existing substring and pagination semantics. Archived traces distinguish intermediate harness failures from the verified outcomes.
+
+| 3M synthetic active rows | Measured P95 | Existing target | Result |
+| --- | ---: | ---: | --- |
+| Payments regular, SQLite page cache cleared | 6.462 ms | <500 ms | Passed measured workload |
+| Dashboard 30 days, repeated authenticated request | 0.264 ms | <10 ms | Passed for cache hits |
+| Dashboard 30 days, direct warm query | 20.338 ms | <10 ms | First computation remains over target |
+| Health, repeated authenticated request | 4.501 ms | <100 ms | Passed measured workload |
+| Health, SQLite page cache cleared | 520.101 ms | <100 ms | First uncached count can exceed target |
+| Sales broad substring, exact rows and totals | 30,674.439 ms | <300 ms | Open |
+| Payments exact product filter, zero matches | 2,947.440 ms | <500 ms | Open |
+| Payments party-name substring fallback | 25,360.313 ms | <500 ms | Open |
+
+The repeated Dashboard and Health series each used seven samples on a migrated synthetic clone. The focused final fallback profile used the captured snapshot read-only and the application's SQLite page-cache and temp-store settings. These are Mac backend timings. Windows UI latency was outside these focused measurements. A separate default-page-cache probe ran as a diagnostic and is retained in the evidence. Schema v16 and the existing indexes remain sufficient for these changes.
+
+### Candidate and release decision
+
+- The unsigned Windows x64 MSVC NSIS candidate passed archive integrity, AMD64 PE verification, ProductVersion `1.0.0`, isolated installation, payload digest, UI acceptance and uninstall.
+- Installer SHA-256 `e11bdae75fd6c4445b4b39dfe60732d35a79074e16ac00b117f3af8e026b5db3`, 6,508,870 bytes. Installed payload SHA-256 `fdc3f69084b3224c2545f1fbb9ce57d9963c5626ab52be0bee3d53443361671b`.
+- Evidence and resumable checkpoints are under `work/hisab-continuous-qa`, including `coverage-checkpoint.json`, `windows-evidence.zip`, checked regression logs and the `candidate/` installer. The disposable guest workspace and 29 scheduled QA tasks were removed after verification. The scoped app process count was zero. The Windows evidence archive SHA-256 is `ff23748066a61ddbe3033c1e887f0709e15adc7db403f4d04bc94ac6deab9e14`.
+
+**NO-GO for commercial release.** Existing first-read and fallback performance targets remain open. The published `v1.0.0` controlled-pilot assets were preserved. The following external acceptance gates remain open.
+
+| Gate | Owner action required |
+| --- | --- |
+| Native Intel/AMD Windows x64 | Make an Intel or AMD Windows 11 test machine available with a disposable test account and storage for the candidate install, upgrade, launch, backup and restore. |
+| Google Drive live acceptance | Authorize a test-only Desktop OAuth client with an isolated Drive account and provide the disposable recovery profile. Keep live business credentials and backups separate. |
+| Cloudflare R2 live acceptance | Provide a disposable private QA bucket and restricted credentials through the approved secret channel, plus an independent QA recovery password. |
+| Signed Windows binary | Provide an authorized code-signing identity and signing environment for the final verified executable and installer. |
+
+The checkpoint records the provider-dependent control states, remaining command variants, and measured latency gaps. Native installer acceptance, live cloud recovery and signing also remain commercial release gates.

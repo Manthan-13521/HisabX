@@ -1,4 +1,4 @@
-use crate::db::{verify_foreign_keys, DbPaths};
+use crate::db::{is_symlink_or_reparse, verify_foreign_keys, DbPaths};
 use crate::error::AppResult;
 use crate::models::{CloudProviderCachedStatus, SystemHealthSummary, SystemIntegrityReport};
 use crate::services::housekeeping::available_disk_bytes;
@@ -31,7 +31,7 @@ fn folder_size_non_symlink(root: &Path) -> u64 {
             let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 continue;
             }
             if meta.is_dir() {
@@ -56,7 +56,7 @@ fn count_and_size_local_backups(backups_dir: &Path) -> (usize, u64) {
         let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             continue;
         }
         if meta.is_dir() && (name.starts_with("hisab_backup_") || name.starts_with("pre_restore_"))

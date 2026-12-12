@@ -744,10 +744,7 @@ fn cmd_get_dashboard_stats(
     state: tauri::State<AppState>,
 ) -> Result<DashboardStatsResponse, String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            analytics::get_dashboard_stats(conn, &filter.unwrap_or_default())
-        })
+        .read_dashboard(&token, &filter.unwrap_or_default())
         .map_err(|e| e.to_ipc_string())
 }
 

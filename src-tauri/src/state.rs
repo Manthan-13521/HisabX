@@ -233,8 +233,11 @@ pub struct AppState {
     pub startup_warnings: Mutex<Vec<String>>,
     dataset_lock: Mutex<Option<DatasetLock>>,
     payment_totals: Mutex<SnapshotCache<crate::services::ledger::PaymentTotalsCache>>,
+    dashboard: Mutex<SnapshotCache<DashboardCache>>,
     health_counts: Mutex<SnapshotCache<Option<crate::services::system_health::HealthRecordCounts>>>,
 }
+
+type DashboardCache = Option<(crate::models::DateRangeFilter, crate::models::DashboardStatsResponse)>;
 
 impl AppState {
     pub fn initialize(data_dir: PathBuf) -> AppResult<Self> {
@@ -368,6 +371,7 @@ impl AppState {
             startup_warnings: Mutex::new(startup_warnings),
             dataset_lock: Mutex::new(Some(dataset_lock)),
             payment_totals: Mutex::default(),
+            dashboard: Mutex::default(),
             health_counts: Mutex::default(),
         })
     }
@@ -544,6 +548,23 @@ impl AppState {
         })
     }
 
+    pub fn read_dashboard(
+        &self,
+        token: &str,
+        filter: &crate::models::DateRangeFilter,
+    ) -> AppResult<crate::models::DashboardStatsResponse> {
+        self.with_authorized_cached_read(token, &self.dashboard, |conn, cache| {
+            if let Some((previous, stats)) = cache {
+                if previous == filter {
+                    return Ok(stats.clone());
+                }
+            }
+            let stats = crate::services::analytics::get_dashboard_stats(conn, filter)?;
+            *cache = Some((filter.clone(), stats.clone()));
+            Ok(stats)
+        })
+    }
+
     fn with_authorized_cached_read<T: Default, R>(
         &self,
         token: &str,
@@ -593,6 +614,7 @@ impl AppState {
             .map_err(|_| AppError::Internal("Dataset lock poisoned".into()))?;
         // SQLite counters restart when the connection is reopened.
         *self.payment_totals.lock().unwrap_or_else(|err| err.into_inner()) = SnapshotCache::default();
+        *self.dashboard.lock().unwrap_or_else(|err| err.into_inner()) = SnapshotCache::default();
         *self.health_counts.lock().unwrap_or_else(|err| err.into_inner()) = SnapshotCache::default();
         if let Some(conn) = guard.take() {
             conn.close().map_err(|(conn, err)| {
@@ -805,11 +827,21 @@ mod read_cache_tests {
         assert_eq!(state.payment_totals.lock().unwrap().revision.unwrap().0, count);
 
         assert_eq!(state.read_system_health(token).unwrap().transaction_count, 1);
+        let period = crate::models::DateRangeFilter::default();
+        assert_eq!(state.read_dashboard(token, &period).unwrap().payments_received_paise, 199);
+        assert_eq!(state.read_dashboard(token, &period).unwrap().recent_transactions.len(), 1);
+        let excluded = crate::models::DateRangeFilter {
+            start_date: Some("2026-12-11".into()),
+            ..Default::default()
+        };
+        assert_eq!(state.read_dashboard(token, &excluded).unwrap().payments_received_paise, 0);
+        assert_eq!(state.read_dashboard(token, &period).unwrap().payments_received_paise, 199);
         let (second, _) = state.with_conn(|conn| {
             crate::services::ledger::create_payment(conn, payment("qa-second", 301))
         }).unwrap();
         assert_eq!(state.read_payments(token, &filter).unwrap().summary.total_receipts_paise, 500);
         assert_eq!(state.read_system_health(token).unwrap().transaction_count, 2);
+        assert_eq!(state.read_dashboard(token, &period).unwrap().payments_received_paise, 500);
 
         let mut writer = crate::db::open_existing_connection(&state.paths.db_path).unwrap();
         crate::services::engine::reverse_transaction(&mut writer, crate::models::ReverseTransactionInput {
@@ -817,12 +849,15 @@ mod read_cache_tests {
             date: Some("2026-12-10".into()), idempotency_key: "cache-test-reversal".into(),
         }).unwrap();
         assert_eq!(state.read_payments(token, &filter).unwrap().summary.total_receipts_paise, 199);
+        assert_eq!(state.read_dashboard(token, &period).unwrap().payments_received_paise, 199);
         drop(writer);
 
         state.restore_from_backup_folder(Path::new(&archived.path)).unwrap();
         assert!(state.payment_totals.lock().unwrap().revision.is_none());
         assert!(state.health_counts.lock().unwrap().revision.is_none());
+        assert!(state.dashboard.lock().unwrap().revision.is_none());
         assert!(state.read_payments(token, &filter).is_err(), "restore clears sessions");
+        assert!(state.read_dashboard(token, &period).is_err());
         assert_eq!(state.with_conn(|conn| {
             Ok(crate::services::ledger::list_payments_with_summary(conn, &filter)?.summary.total_receipts_paise)
         }).unwrap(), 199);

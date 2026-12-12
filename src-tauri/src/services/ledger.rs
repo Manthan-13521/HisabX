@@ -1219,7 +1219,8 @@ fn payments_register(
     } else {
         None
     };
-    let paged = query_transactions(conn, &pay_filter, all_matches, known_total, None)?;
+    let no_matches = (known_total == Some(0)).then_some("[]");
+    let paged = query_transactions(conn, &pay_filter, all_matches, known_total, no_matches)?;
 
     let (historical_receipts_paise, historical_disbursements_paise): (i64, i64) = if filter
         .customer_id
