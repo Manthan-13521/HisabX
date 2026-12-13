@@ -1057,4 +1057,6 @@ Cargo Mutants 27.1.0 rechecked 15 changes in a disposable source copy after a pa
 
 Local evidence is under `resumption/advanced-integrity` in `step7-affected-regressions.log`, `step7-read-performance-smoke.log`, `step7-windows-build-retry.log`, `step7-install-result.json`, `step7-windows-fresh.json` and `step7-windows-query.json`.
 
+The first hosted run stopped during a clean pnpm install because the existing esbuild postinstall lacked approval. The workspace configuration approves only the locked `esbuild@0.28.2` and retains pnpm's strict build policy for other dependencies. A clean Node 22 CI-mode frozen install, build, fast-check and Playwright passed, and the generated frontend matched the previous build byte for byte. The validated installer uses the same lockfile and application sources. See `step7-clean-ci-frontend.log`. [Initial hosted run](https://github.com/Manthan-13521/HisabX/actions/runs/49106423500)
+
 The completed stress, lifecycle and live-cloud campaigns were carried forward. Dedicated payroll and attendance remained excluded. Cybersecurity auditing, native Intel/AMD Windows acceptance, abrupt disposable VM power-off, physical power-loss recovery, live Drive quota rejection, code signing and the business pilot remain pending.
