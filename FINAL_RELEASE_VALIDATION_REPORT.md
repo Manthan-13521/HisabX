@@ -955,3 +955,20 @@ Real Google authentication was verified in the Windows application. The first di
 The same-session case covers loss before the next chunk was accepted. A lost response after the server committed bytes was outside the executed fault boundary. [Google Drive resumable-upload protocol](https://developers.google.com/workspace/drive/api/guides/manage-uploads)
 
 See `drive-resume-edge-live.log`, `drive-resume-edge-financial.json`, and `drive-edge-quota-preflight.log` in the external validation evidence directory. The 113.92-second diagnostic included the wait for consent. Its maximum resident set size was 73,940,992 bytes.
+
+## 35. Cloud closeout and hardware readiness
+
+**Commercial release remains NO-GO.** The last live cloud case is quota rejection on a dedicated Drive account already near its storage limit. The available QA account had about 5.48 TB of free quota. The live Drive and R2 evidence in §§33–34 was reused.
+
+One focused loopback test injected HTTP 403 `storageQuotaExceeded` at Drive upload creation using the existing mock provider. Hisab surfaced the quota error and queued the upload. Both prior archives retained their exact remote IDs and ciphertext SHA-256 values while the fault was active. After the mock restored capacity, the automatic scheduler path verified a 29,426-byte encrypted backup, kept the previous newest copy, and retired the oldest. A fresh restore and a second open matched three transactions, 5,500 paise due, a balanced trial balance, and the receipt SHA-256. SQLite integrity and foreign-key checks passed.
+
+The scoped test ran in **1.31 seconds** in a separate QA checkout. No production code, installer, or live cloud backups changed. The controlled quota test is closed. Live quota rejection remains pending. See `drive-quota-injected-focused.log` in the external validation evidence directory.
+
+| Remaining hardware gate | Current readiness |
+| --- | --- |
+| Native Intel/AMD Windows acceptance | The verified kit is available and the physical AMD laptop passed the earlier preflight in §32. The staged laptop was unreachable during this check. Resume when the clean `HisabX-QA` Windows desktop is active or an equivalent authorized Intel/AMD machine is available. |
+| Abrupt VM power-off | UTM still has one registered guest, the shared Windows VM. No disposable guest, saved snapshot, or mounted external physical drive was available. The Mac had about 18 GiB free. The staged power-off harness still needs a separate disposable guest. The shared VM stayed running. |
+| Physical power-loss recovery | The staged harness requires an available disposable physical machine and explicit approval for the interruption. |
+| Code signing | Remains a separate commercial requirement. |
+
+The existing kit archive matched its recorded SHA-256. The hardware checks produced no new acceptance or power-loss evidence.
