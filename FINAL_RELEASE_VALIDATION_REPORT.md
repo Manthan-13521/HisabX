@@ -938,4 +938,20 @@ The macOS attachment diagnostic used a stale manifest-field assertion. The Windo
 
 ### Remaining external proof
 
-Real Google authentication was verified in the Windows application. The isolated diagnostic consent timed out, leaving forced Google token refresh, explicit expiry recovery, and a Drive fault injected after the first accepted upload chunk unverified. The Windows outbound-block exercise covers real network failure and scheduler recovery. Live Google quota rejection still requires a quota-constrained dedicated QA account. The single shared UTM guest stayed running, so disposable VM power-off, native Windows acceptance, and physical power loss remain open. Code signing is a separate commercial gate.
+Real Google authentication was verified in the Windows application. The first diagnostic consent timed out. Section 34 records the later live token and chunk recovery results. The Windows outbound-block exercise covers real network failure and scheduler recovery. Live Google quota rejection still requires a quota-constrained dedicated QA account. The single shared UTM guest stayed running, so disposable VM power-off, native Windows acceptance, and physical power loss remain open. Code signing is a separate commercial gate.
+
+## 34. Targeted live Google Drive edge cases
+
+**Commercial release remains NO-GO.** The operator approved a separate macOS diagnostic session for the authorized QA account. The worker used a new synthetic business identity, a fail-closed data directory, and in-memory credentials. It exercised the same Drive service as HisabX. Only the scratch test harness changed. The production installer SHA-256 matched `31809d9568f25861a70bbc96e86eb2334cfa2b91ce6c204d516411fd4d967ddd`. The prior Windows cloud campaign was reused, and the shared UTM guest stayed running.
+
+| Targeted case | Live result |
+| --- | --- |
+| Forced token refresh and expiry recovery | The live token endpoint refreshed the valid QA authorization. A deliberately expired timestamp and invalid refresh token were then installed only in the diagnostic secret store. Google rejected the refresh. Both existing verified archives stayed available. Restoring the valid authorization produced a successful real refresh, and the scheduler path completed the queued backup. The test did not revoke the account's consent. |
+| Same-session upload recovery | Drive acknowledged bytes 0–8,388,607 of the first chunk. A test-only loopback cut disconnected the next chunk before any of its bytes reached Google. The application retried that chunk on the original Drive session, completed and verified the 25,203,315-byte archive, and retained the previous valid archive. |
+| Full transfer interruption after an accepted chunk | The diagnostic stopped the upload after Drive acknowledged the same first byte range. Both prior verified archives remained available. The automatic scheduler path retried, published a verified replacement, and kept the previous newest copy. |
+| Fresh encrypted restore after retries | The newest Drive archive was downloaded, decrypted, and restored into a new profile. Three transactions, 600 paise due, and three attachment hashes covering 25,165,824 bytes matched the source on two opens. SQLite integrity and foreign keys passed. Two verified Drive archives remained, totaling 50,406,856 bytes. |
+| Live quota rejection | **Pending.** Drive reported about 5.48 TB free. No quota was consumed to manufacture a failure. A designated QA account already near its storage limit is required for the negative test. |
+
+The same-session case covers loss before the next chunk was accepted. A lost response after the server committed bytes was outside the executed fault boundary. [Google Drive resumable-upload protocol](https://developers.google.com/workspace/drive/api/guides/manage-uploads)
+
+See `drive-resume-edge-live.log`, `drive-resume-edge-financial.json`, and `drive-edge-quota-preflight.log` in the external validation evidence directory. The 113.92-second diagnostic included the wait for consent. Its maximum resident set size was 73,940,992 bytes.
