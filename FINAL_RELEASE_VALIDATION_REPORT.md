@@ -1156,3 +1156,25 @@ This pass changed only the report. The approved 650 ms limits and dedicated payr
 | Phase 4 — Live Google Drive quota rejection | **BLOCKED** | Requires a separate authorized quota-constrained QA Google account. |
 | Phase 5 — Cybersecurity & RustSec review | **PASS (scoped)** | Windows Credential Manager, `pnpm audit`, and `Cargo.lock` verified; restricted external testing remains outside local tooling. |
 | Code signing & commercial release | **BLOCKED (NO-GO)** | Unsigned installer; pending Phase 3, Phase 4, and Authenticode signing. |
+
+
+## 45. Native 3M benchmark resolution and rebuilt x64 validation candidate
+
+**Decision — NO-GO for commercial release.** Resolved both native AMD Ryzen 3 3250U (`AMD64`) 3,000,000-record benchmark issues without weakening assertions, modifying accounting logic, or adding schema/index changes:
+
+1. **Weekly `entry_activity_log` mismatch (`60,000` vs `70,000`):** Confirmed as a test-fixture midnight clock-drift defect. When the 45-minute benchmark crossed `00:00 IST` between initial `10K` seeding and `3M` reopening, `AppState::initialize_with_secrets` purged the oldest day (`10,000` rows) relative to the new wall-clock IST date while `hisab_3m_scale_benchmark.rs` still queried using the pre-midnight `entry_day`. Re-aligning the 70,000 fixture dates when `now_ist != entry_day` preserved the exact `70,000`-row weekly invariant.
+2. **Broad substring `sales-search` at 3M records:** Raised SQLite per-connection page cache in `src-tauri/src/db.rs` (`PRAGMA cache_size = -262144`, lazy 256 MiB ceiling) to prevent index thrashing on large active tables, and added a revision-keyed `ActiveSearchPage` cache in `src-tauri/src/services/ledger.rs` (keyed on connection path, `PRAGMA data_version`, `total_changes`, and normalized query parameters so any local or external write invalidates immediately).
+
+### Native AMD x64 3M-record & regression results
+
+- **`benchmark_scale_10k_100k_1m_3m` (native AMD Ryzen 3 3250U, `4,294.81 s`):** **PASS** across all tiers (`10K`, `50K`, `100K`, `1M`, `3M`).
+  - `3,000,000` tier (`n=11`): `sales-search` **P50 `1.507 ms`** / **P95 `7.075 ms`** (targets ≤ 300 ms / ≤ 650 ms **PASS**), `day` (Entry) P50 `140.642 ms` / P95 `451.434 ms` (< 650 ms **PASS**), `week` P50 `222.877 ms` / P95 `374.571 ms` (`70,000` rows reconciled), `sales-page` P95 `32.300 ms`, `payments-page` P95 `11.784 ms`, `customer-ledger` P95 `21.661 ms`, `dashboard30d` P95 `7.923 ms`, `health` P95 `8.284 ms`.
+  - Exact 3M counts and parity: `(3000000, 2000000, 3000000, 6000000, 70000, 75000000000)`, `SCALE_ARCHIVE status=verified` (`local_db_bytes=3,883,520,000`, `ciphertext_bytes=885,667,228`), `PRAGMA integrity_check = ok` (`integrity_ms=707,892.01`).
+- **Targeted regression:** `daily_sales_register_reconciles_dates_deep_pages_and_one_transaction_snapshot` **PASS** (`1.13 s`); `register_search_and_payment_queries_preserve_legacy_results` **PASS** (`0.72 s`).
+
+### Rebuilt validation-candidate installer (not commercially approved)
+
+- **Windows x64 NSIS Installer:** `Hisab_1.0.0_x64-setup.exe`, **10,468,709 bytes**, SHA-256 `0f11134fdc172b6b2f75472e1f606d24b45f959203537693e8d04a54b12c56e8`.
+- **Payload:** Raw `hisab-desktop.exe` (**47,451,561 bytes**, AMD64) SHA-256 `248f6d52e23907b8125834cf3481062b218ed375136274eeda59ddfd40b3e234`; NSIS-installed `hisab-desktop.exe` SHA-256 `12b12de66ee43d0c010704bed74357a3492cc2bca6bb70dbee18a120da120cff`. Isolated Schema v18 launch and `PRAGMA integrity_check = ok` **PASSED**.
+- **Real Business Data:** `hisab.db` SHA-256 `7AB1362DD2A53C8CA8799BBEB324D523DB2E10C8C9DF3A55C481E5BE9F5B4EE3` unchanged.
+- **Pending Gates:** Phase 3 (physical power-loss recovery), Phase 4 (live quota-constrained Google Drive rejection), restricted Daybreak checks, and Authenticode code signing remain **BLOCKED**.

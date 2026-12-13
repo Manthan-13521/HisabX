@@ -300,7 +300,7 @@ fn benchmark_scale_10k_100k_1m_3m() {
         })
         .unwrap();
 
-    let entry_day = Utc::now().with_timezone(&Kolkata).date_naive();
+    let mut entry_day = Utc::now().with_timezone(&Kolkata).date_naive();
     let mut current_rows = 0i64;
     let target_tiers = [10_000i64, 50_000, 100_000, 1_000_000, 3_000_000];
     let focus_cust = cust_ids[0].clone();
@@ -341,6 +341,33 @@ fn benchmark_scale_10k_100k_1m_3m() {
             AppState::initialize_with_secrets(dir.path().to_path_buf(), secrets.clone()).unwrap();
         let startup_ms = t_startup.elapsed().as_secs_f64() * 1000.0;
         state_opt = Some(reopened);
+
+        // If wall-clock IST crossed midnight during a long seed, AppState::initialize purged the oldest
+        // day of the 7-day entry_activity_log window. Re-align the 70k fixture dates to current IST today
+        // so the 7-day week assertion remains exact without weakening the 70,000-row invariant.
+        let now_ist = Utc::now().with_timezone(&Kolkata).date_naive();
+        if now_ist != entry_day {
+            state_opt
+                .as_ref()
+                .unwrap()
+                .with_conn(|conn| {
+                    conn.execute("DELETE FROM entry_activity_log", [])?;
+                    let mut stmt = conn.prepare_cached(
+                        "INSERT INTO entry_activity_log (tx_id, entry_date_ist, entered_at) VALUES (?1, ?2, ?3)",
+                    )?;
+                    for idx in 0..70_000i64 {
+                        let d = now_ist - Duration::days(idx % 7);
+                        stmt.execute(params![
+                            format!("sc-{idx:08}"),
+                            d.to_string(),
+                            format!("{d}T12:00:00+05:30")
+                        ])?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            entry_day = now_ist;
+        }
 
         state_opt
             .as_ref()

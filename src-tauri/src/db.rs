@@ -106,7 +106,7 @@ pub fn apply_pragmas(conn: &Connection) -> AppResult<()> {
         PRAGMA busy_timeout = 15000;
         PRAGMA wal_autocheckpoint = 1000;
         PRAGMA temp_store = MEMORY;
-        PRAGMA cache_size = -65536;
+        PRAGMA cache_size = -262144;
         ",
     )?;
     Ok(())

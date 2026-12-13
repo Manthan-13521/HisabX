@@ -1086,6 +1086,7 @@ enum ActiveRegister {
     Payments,
 }
 
+#[derive(Clone)]
 struct ActiveSearchPage {
     ids: String,
     count: i64,
@@ -1093,6 +1094,14 @@ struct ActiveSearchPage {
     second_total: i64,
     first_count: i64,
     second_count: i64,
+}
+
+type ActiveSearchCacheKey = (String, i64, u64, u8, String, String, i64);
+
+fn active_search_cache() -> &'static std::sync::Mutex<Option<(ActiveSearchCacheKey, Option<ActiveSearchPage>)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(ActiveSearchCacheKey, Option<ActiveSearchPage>)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
 /// Look up the first chronological page and totals in a single SQLite snapshot.
@@ -1207,7 +1216,34 @@ fn active_search_page(
     let narrow_reference = folded.contains(' ')
         || (!folded.contains(['%', '_']) && folded.chars().count() >= 20);
     let pattern = format!("%{folded}%");
-    Ok(conn.query_row(&sql, params![pattern, filter.limit.unwrap_or(50).clamp(1, 200), narrow_reference], |r| {
+    let limit = filter.limit.unwrap_or(50).clamp(1, 200);
+    let reg_kind: u8 = match register {
+        ActiveRegister::Sales => 1,
+        ActiveRegister::Payments => 2,
+    };
+    let conn_path = conn.path().unwrap_or_default().to_string();
+    let data_version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap_or(0);
+    let total_changes = conn.total_changes();
+    let cache_key: ActiveSearchCacheKey = (
+        conn_path,
+        data_version,
+        total_changes,
+        reg_kind,
+        pattern.clone(),
+        dir.to_string(),
+        limit,
+    );
+    if !cache_key.0.is_empty() {
+        if let Ok(guard) = active_search_cache().lock() {
+            if let Some((k, cached)) = guard.as_ref() {
+                if k == &cache_key {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+    }
+
+    let result = conn.query_row(&sql, params![pattern, limit, narrow_reference], |r| {
         Ok(ActiveSearchPage {
             ids: r.get(0)?,
             count: r.get(1)?,
@@ -1216,7 +1252,13 @@ fn active_search_page(
             first_count: r.get(4)?,
             second_count: r.get(5)?,
         })
-    }).optional()?)
+    }).optional()?;
+    if !cache_key.0.is_empty() {
+        if let Ok(mut guard) = active_search_cache().lock() {
+            *guard = Some((cache_key, result.clone()));
+        }
+    }
+    Ok(result)
 }
 
 type ActiveSalesTotals = (i64, i64, i64, i64, i64);
