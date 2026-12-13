@@ -892,3 +892,50 @@ Authenticated SSH reached the authorized Dell Inspiron 15 3515 after the operato
 At the operator's direction, work moved back to Windows 11 ARM in UTM and physical AMD testing was deferred. One fresh isolated synthetic profile reached **Business Settings → Cloud Backup & Recovery** through the verified AMD64 payload from the previously accepted installer. The fixture had **18,590 paise** due and passed SQLite integrity and foreign-key checks before either provider was connected. The profile used in-memory secrets. The first launch runner exited before settings could be verified. The corrected guest launcher kept the Node process and its log streams separate, and the retry verified the page was visible. No production change or repeated installer acceptance run was required. Live Drive and R2 evidence awaits user authorization in the staged window. See `utm-cloud-launch.log` and `utm-cloud-settings-final.log`.
 
 UTM listed only the shared Windows guest and reported no saved snapshots. The Mac had approximately **19 GiB** free and no mounted external physical drive. No disposable VM was available for an abrupt power-off. The shared guest stayed running. VM power-off recovery, native Intel/AMD installer acceptance, and genuine physical power-loss testing remain open. The commercial release decision remains **NO-GO**.
+
+## 33. Live cloud validation
+
+**Commercial release remains NO-GO.** The checksum-verified AMD64 payload ran in the isolated Windows 11 ARM guest. Live cloud access was granted only to the synthetic test process. Fail-closed data-directory checks and in-memory secret storage remained active. Google Drive was authorized by the operator, and the dedicated private R2 QA bucket passed the application connection test. The verified installer and production code were reused.
+
+| Live check | Evidence |
+| --- | --- |
+| Manual encrypted backup and rotation | Three runs produced verified copies on each provider. Each retained two after the third run. The previous verified copy survived and the oldest was removed. The original 18,590-paise ledger and two transactions matched throughout. |
+| Scheduled large attachment backup | After posting three documents and ageing only the synthetic schedule timestamps, the normal Windows scheduler published a 25,207,240-byte encrypted archive to both providers with matching SHA-256. Each provider retained 25,235,372 bytes across two backups. The observed active phase was 13.67 seconds with 53,764,096 bytes sampled working set. The process lifetime peak was 132,542,464 bytes. |
+| Windows network outage and automatic retry | A temporary outbound TCP 443 block scoped to the verified QA executable queued both failures after 3.41 seconds. Both providers preserved the same two verified archives. The rule was removed and the Windows scheduler completed both retries without another manual backup, approximately 94.52 seconds after the failures were queued. |
+| Provider independence and changed-only scheduling | A separate program-scoped HTTPS block for each provider showed that the other provider could still complete the same backup run. Each failed provider kept both verified archives. After the rules were removed, R2 retried after 253.17 seconds and Drive after 291.08 seconds from their queued failures. At each scheduler tick, the unchanged healthy provider kept its existing backup ID. Both runs ended with two verified backups per provider, no pending upload, and exact financial parity. |
+| Windows R2 fresh restore | The recovery screen restored a 25,207,240-byte live archive into an empty profile in 4.68 seconds with a 76,070,912-byte sampled peak working set. It matched the five transactions, 18,890-paise balance, and all three receipt hashes. SQLite integrity and foreign keys passed. |
+| Google Drive recovery | The Windows application restored the live archive in place in 9.36 seconds, removed only a post-backup synthetic sentinel, and retained a pre-restore snapshot. The sampled peak working set was 34,181,120 bytes. The diagnostic worker authenticated a separately downloaded, hash-verified Drive archive and rebuilt a fresh profile in 1.47 seconds, with exact receipt hashes, balance, transaction count, and second-open parity. A wrong password preserved the Windows source, and a changed ciphertext copy was rejected. |
+| Permanent deletion and sanitized backups | The Windows UI removed exactly two eligible historical payments and preserved all five protected transactions, three receipts and 18,890 paise due. Both providers replaced the two prior versions with a verified sanitized snapshot in 21.32 seconds. SQLite integrity and foreign keys passed. |
+| R2 interruption, credential and corruption checks | A macOS diagnostic injected a stop after a real uploaded multipart part, verified the prior two copies survived and checked for incomplete parts. The retry succeeded. A separate continuation verified live credential rejection, restored access, and restored the sanitized 25,209,662-byte archive into a fresh profile in 3.53 seconds. The altered ciphertext copy was rejected. The scoped read-only key could list the bucket and a signed QA canary write returned HTTP 403. |
+
+The host diagnostic initially received an invalid read-only credential from the launcher and the copied Google diagnostic needed its in-memory recovery key restored after restart. Neither was a production defect. A later sign-in request for the independent Google diagnostic expired. The Windows connection remained usable, and the verified live archive was used for the fresh restore instead. The first receipt comparison used a mistyped expected checksum. Re-reading all expected receipt hashes directly from the Windows fixture evidence resolved the failed check. The sanitized-replacement runner also resumed from its saved pre-deletion checkpoint after correcting its UI selector.
+
+The evidence is stored under `work/hisab-pending-closure/resumption/external-validation/evidence/`. See `utm-live-cloud-rotation.log`, `utm-live-automatic-large.log`, `utm-cloud-network-failure.log`, `utm-independent-cloudflare_r2.log`, `utm-independent-google_drive.log`, `utm-fresh-r2-restore.log`, `utm-drive-restore.log`, `verified-drive-fresh-restore.log`, `utm-sanitized-cloud-resume-v2.log`, `r2-live-diagnostic.log`, `r2-read-only-live.log` and `r2-sanitized-auth-continuation.log`.
+
+### Attachment modes
+
+The Windows AMD64 app in UTM switched **ON → OFF → ON** through Settings. The synthetic fixture held six transactions, 18,990 paise due, one PNG image, and three PDF supporting documents totaling 25,167,207 bytes. Both providers uploaded the same checksum-verified encrypted archive for each run. The validated retention transition kept the previous verified backup beside each new backup and retained the latest two per provider.
+
+| Mode and launch | Archive bytes | Google Drive | Cloudflare R2 | Retained bytes per provider |
+| --- | ---: | ---: | ---: | ---: |
+| OFF, automatic | 34,823 | 3.02 s | 5.41 s | 25,244,412 |
+| OFF, manual | 35,067 | 5.53 s | 8.51 s | 69,890 |
+| ON, automatic | 25,210,924 | 7.14 s | 13.56 s | 25,245,991 |
+| ON, manual | 25,210,947 | 13.03 s | 19.69 s | 50,421,871 |
+
+Automatic durations are sampled from first observed transfer activity to provider success and exclude the scheduler wait. Manual durations begin immediately before the button click. Retained bytes include the prior archive at each checkpoint, so they reflect mixed modes immediately after each switch. Only the isolated fixture's provider timestamps were aged to exercise the daily scheduler. Attachment modes were changed through the installed UI.
+
+The Windows app fetched the exact manual archive in each mode from each provider and verified the ciphertext checksum. A deliberately wrong password left the source database and all four files unchanged. The Windows diagnostic then authenticated and restored the four captured downloads into isolated profiles and measured the local restore stages separately from download.
+
+| Provider | ON decrypt + restore | OFF decrypt + fresh restore | OFF restore with matching files present |
+| --- | ---: | ---: | ---: |
+| Google Drive | 0.394 s + 0.786 s | 0.073 s + 0.142 s | 0.354 s |
+| Cloudflare R2 | 0.330 s + 0.783 s | 0.071 s + 0.128 s | 0.352 s |
+
+Every ON restore matched all four original file hashes. Every OFF archive excluded the attachment directory and retained all four metadata rows and transaction links. Fresh OFF restores reported each file as unavailable through the attachment preview API. Applying the same OFF archive over a matching ON restore kept every local file and checksum. All cases reconciled the journal, customer identity and balance, and transaction and attachment references. SQLite integrity, foreign keys and second-reopen parity passed. The initial image fixture was unreadable by the app. A valid generated PNG resolved the fixture error without a production change. See `utm-attachment-mode-evidence.jsonl` and `dual-attachment-mode-windows-restore.log`.
+
+The macOS attachment diagnostic used a stale manifest-field assertion. The Windows diagnostic used the manifest's serialized field name and passed. The preserved production installer SHA-256 is `31809d9568f25861a70bbc96e86eb2334cfa2b91ce6c204d516411fd4d967ddd`.
+
+### Remaining external proof
+
+Real Google authentication was verified in the Windows application. The isolated diagnostic consent timed out, leaving forced Google token refresh, explicit expiry recovery, and a Drive fault injected after the first accepted upload chunk unverified. The Windows outbound-block exercise covers real network failure and scheduler recovery. Live Google quota rejection still requires a quota-constrained dedicated QA account. The single shared UTM guest stayed running, so disposable VM power-off, native Windows acceptance, and physical power loss remain open. Code signing is a separate commercial gate.
