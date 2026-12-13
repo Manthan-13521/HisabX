@@ -826,3 +826,41 @@ The targeted deep Sales pagination, Payments search parity, interrupted-payment 
 ### External gates
 
 Native Intel/AMD Windows acceptance, authorized code signing, live recovery through isolated Google Drive and Cloudflare R2 accounts, and physical power-loss proof on a disposable system remain externally blocked. The existing controlled-pilot assets are preserved.
+
+## 31. Native Windows, live providers and crash durability follow-up
+
+**Decision — NO-GO for commercial release.** This follow-up starts at `9251b34`. The controlled-pilot assets remain in place. The 7,305-restart campaign, 20-year reconciliation and verified installer acceptance in §30 were carried forward.
+
+### Process crash recovery
+
+Four test cases drove **11 hard terminations per platform** on macOS ARM64 and x64 emulation in Windows 11 ARM. The test code invokes the production sales, edit, cleanup, migration, and local backup services. Test-only pauses pin the interruption points. The parent kills the worker while it is parked. At each pre-commit stop, dirty pages were flushed into SQLite's WAL before the kill. The checked WAL sizes for those stops ranged from **32,992 to 304,912 bytes** on both platforms.
+
+| Boundary | Verified recovery on both platforms |
+| --- | --- |
+| Sale before commit and after service return | The unfinished 700-paise sale was absent on both reopens. The acknowledged sale and its ID survived. Retrying the same idempotency key produced one sale and a total receivable of 1,700 paise. |
+| Edit before commit and after service return | The uncommitted edit left the original 1,000 paise at revision 1. The acknowledged edit left 1,700 paise at revision 2. Retrying a stale revision was rejected. Transaction items, register totals, receivables and trial balance reconciled. |
+| Cleanup before commit, after commit before file housekeeping, and after service return | Rollback retained the settled synthetic sale and its receipt hash. Committed cleanup retained the separate 1,000-paise receivable and advanced exactly one cleanup generation. The queued receipt deletion completed on startup when killed between the commit and housekeeping. |
+| v17→v18 migration before commit and after startup | The pre-commit kill left the v17 version and schema objects intact. The v17 safety snapshot retained the 1,000-paise sale and balance. Startup migrated or reopened at v18 with one exact sales rollup and the same ledger, and a second reopen agreed. The v17 fixture was made by removing the v18-only schema objects and migration entry from a populated synthetic copy. |
+| Local backup before publication and after service return | An unpublished generation was absent from the backup list and its staging folder was reclaimed on startup. The prior verified backup survived both stops. When the new generation was published, both backups restored independently into fresh profiles with exact ledger and attachment snapshots. |
+
+Each database check included SQLite integrity and foreign keys. The focused suite took **1.69 seconds** on macOS and **6.43 seconds** in Windows ARM emulation. The macOS run used parallel tests and the Windows run was serial. These are test durations. The first run exposed two harness assumptions. The synthetic deletion originally fell inside statutory retention and the staging check expected the orphan to remain after startup. The corrected fixture uses an eligible historical sale, checks staging before startup, and verifies its removal afterward. The bare Windows unit executable failed to load with `0xC0000139`. The guest import probe identified `TaskDialogIndirect` in Common Controls. Embedding Tauri's Common Controls manifest into the disposable QA executable resolved the loader failure. No production behavior change was required.
+
+Prior interrupted-payment evidence saw a committed 123-paise payment survive and an uncommitted 567-paise payment disappear on macOS and Windows ARM emulation (§29). The restore suite passed in the Windows ARM guest in **10.49 seconds**. It exercised 13 initial interruption points, repeated interruption during replay and cleanup, rejection of damaged recovery data, and exclusion of a separate CLI process while recovery owned the dataset. The macOS result remains in `work/hisab-release-closure/final-rust.log`. The prior Windows encrypted restore and full balance reconciliation are recorded in §30.
+
+### External acceptance
+
+| Gate | Outcome and required test environment |
+| --- | --- |
+| Native Intel/AMD Windows x64 | **Blocked.** The available Mac and UTM guest are ARM. Installation, startup, upgrade, restart, uninstall, native workflow performance and financial reconciliation require an accessible native Intel/AMD Windows test machine with an isolated profile. §30 retains the emulator acceptance and its measurements. |
+| Live Google Drive | **Blocked.** No authorized test account, OAuth session and isolated backup destination were available. Live authentication, token refresh and expiry, daily changed-only and manual backups, quota and retry behavior, latest-two retention, corruption handling, and independent encrypted restore with deletion rules remain unverified. |
+| Live Cloudflare R2 | **Blocked.** No isolated test bucket and scoped test credentials were available. Live multipart, permissions, interrupted transfers and retry, latest-two retention, corrupt and large encrypted archive recovery, financial and attachment reconciliation, and live independence from Drive remain unverified. |
+| VM power-off simulation | **Unverified.** No disposable VM was available for abrupt power-off. The shared Windows guest was used for process testing only. |
+| Physical power loss | **Blocked.** Requires authorized disposable physical hardware and isolated synthetic storage. Service process termination leaves the operating system and storage stack running. |
+
+Earlier local provider simulations remain applicable to their original scenarios. The opt-in live bridge can fall back to the normal Windows dataset and keyring. It stayed off during this follow-up. Code signing remains a separate commercial gate outside this pass.
+
+### Installer and evidence
+
+The existing installer SHA-256 was reverified as `31809d9568f25861a70bbc96e86eb2334cfa2b91ce6c204d516411fd4d967ddd`. The extracted AMD64 payload matched `ec4f8d0f709a485ec95ac13f6873a9ebc91c284a42256519f16f45fe8933365a`. All Rust changes in this pass are test-only and the installer was reused.
+
+Evidence is under the existing `work/hisab-pending-closure/resumption/four-gates/` directory. See `macos-process-crash.log`, `windows-process-crash.log`, `windows-guest-preflight.log` and `verified-installer.sha256`. The fixture and loader diagnostics are preserved in `macos-fixture-diagnostics.log`, `windows-direct-launch-diagnostics.log` and `windows-loader-imports.log`. The guest execution steps are in `windows-crash-run-embedded.ps1`.

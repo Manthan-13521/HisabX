@@ -3012,7 +3012,11 @@ pub fn execute_cleanup(
             params![new_gen, i64::from(any_cloud_enabled), now_str],
         )?;
 
+        #[cfg(test)]
+        crate::crash_recovery_tests::before_commit("cleanup-before-commit", &tx)?;
         tx.commit()?;
+        #[cfg(test)]
+        crate::crash_recovery_tests::pause_at("cleanup-after-commit-before-housekeeping")?;
         (
             audit_id,
             op,

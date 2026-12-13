@@ -2432,6 +2432,9 @@ pub fn run() {
 mod restore_fault_tests;
 
 #[cfg(test)]
+mod crash_recovery_tests;
+
+#[cfg(test)]
 mod privileged_command_tests {
     use super::*;
     use crate::cloud::secrets::MemorySecretStore;

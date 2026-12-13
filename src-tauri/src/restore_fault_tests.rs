@@ -19,7 +19,7 @@ const PNG: &[u8] = &[
     0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-fn populated(state: &AppState, generation: u8) {
+pub(super) fn populated(state: &AppState, generation: u8) {
     state
         .with_conn(|conn| {
             let buyer = customers::create_customer(
@@ -104,7 +104,7 @@ fn populated(state: &AppState, generation: u8) {
         .unwrap();
 }
 
-fn snapshot(state: &AppState) -> Value {
+pub(super) fn snapshot(state: &AppState) -> Value {
     state
         .with_conn(|conn| {
             verify_db_integrity(conn)?;

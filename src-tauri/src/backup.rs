@@ -236,6 +236,8 @@ pub fn create_backup_with_options(
         let manifest_path = temp_dir.join("manifest.json");
         fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).map_err(|e| AppError::Internal(e.to_string()))?)?;
 
+        #[cfg(test)]
+        crate::crash_recovery_tests::pause_at("backup-before-publish")?;
         fs::rename(&temp_dir, &final_dir)?;
 
         Ok(BackupEntry {

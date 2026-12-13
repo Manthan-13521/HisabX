@@ -530,6 +530,8 @@ pub(crate) fn apply_sales_daily_delta_in_tx(
 pub fn post_sale(conn: &mut Connection, input: PostSaleInput) -> AppResult<EngineResult> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let res = post_sale_in_tx(&tx, input)?;
+    #[cfg(test)]
+    crate::crash_recovery_tests::before_commit("sale-before-commit", &tx)?;
     tx.commit()?;
     Ok(res)
 }
@@ -664,6 +666,8 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
 pub fn update_sale(conn: &mut Connection, input: UpdateSaleInput) -> AppResult<EngineResult> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let res = update_sale_in_tx(&tx, input)?;
+    #[cfg(test)]
+    crate::crash_recovery_tests::before_commit("edit-before-commit", &tx)?;
     tx.commit()?;
     Ok(res)
 }

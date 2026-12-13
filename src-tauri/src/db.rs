@@ -681,6 +681,8 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                     rusqlite::params!["018_hisab_register_performance", Utc::now().to_rfc3339()],
                 )?;
             }
+            #[cfg(test)]
+            crate::crash_recovery_tests::before_commit("migration-before-commit", &tx)?;
             tx.commit()?;
             Ok(())
         })();
