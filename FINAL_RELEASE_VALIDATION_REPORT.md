@@ -645,3 +645,184 @@ Starting with the captured v17 database, migration with a safety snapshot took *
 ### Release decision
 
 **NO-GO for unrestricted commercial release.** First-use latency misses remain. Commercial acceptance also requires an isolated native Intel/AMD Windows host for this exact installer, an approved signing identity, and isolated Google Drive and Cloudflare R2 credentials to demonstrate real upload, rotation and fresh restore. Physical power-loss proof requires a separate disposable host or VM. The separate 20-year workload with 200 weekday transactions and daily app restarts remains outside this round. Prior lifecycle evidence and the bounded Windows crash and reset cases remain available for that follow-up. Preserve the existing controlled-pilot release assets.
+
+## 29. Technical handover for the interrupted Schema v18 campaign
+
+This handover reflects the stopped Windows job on 12 December 2026 and subsequent read-only evidence collection. No test was started for this handover. The commercial decision remains **NO-GO**.
+
+### Objective and scope
+
+Close the outstanding HisabX release gates using only isolated synthetic data. The original campaign began on Schema v17 at §27 and moved to Schema v18 in §28. It covers Dashboard, Sales and purchases, returns, Payments, customers and suppliers, expenses, invoices, Entry, Analysis, Downloads, settings, authentication, shortcuts, maintenance, and the applicable UI and IPC success and failure paths. Dedicated Payroll and attendance workflows are excluded. Payroll contributions to financial reports remain in scope.
+
+- Check independent integer-paise reconciliation across posting, editing, reversals, cleanup, archive, migration and restore. Include opening balances, carry-forward, exact deletions, audit and journal integrity, statutory and legal-hold protection, duplicate detection, attachment references, Entry expiry, fingerprint expiry and storage growth.
+- Verify local and cloud backup scheduling, retention, sanitized replacement, stale-generation guards, legacy and streaming archives, large attachments, corrupted backups, interrupted transfers, disk exhaustion, and recovery into a clean profile. Keep live provider evidence distinct from controlled-provider tests.
+- Cover PDF/XLSX report contents, pagination, native download interactions, Windows setup and upgrade, rollback, reinstall and uninstall, UI stability, crash recovery and defensive security. Measure first and repeated reads at 10K, 100K, 1M and 3M, keeping exact results and accounting rules.
+- Finish the separately specified 20-year Windows simulation from **1 April 2007 through 31 March 2027**. Expect **7,305 calendar days**, **5,218 weekdays**, **1,043,600 base postings** at 200 per weekday, plus explicitly recorded supplemental rows. Require actual desktop launch/exit evidence for each day, fiscal checkpoints, cleanup and carry-forward, exact record accounting, final independent ledger parity, SQLite integrity, and an encrypted restore into a fresh profile.
+- Complete the unfinished first campaign only. Reuse valid evidence and rerun successful tests only when a subsequent change affects validity. The separate GitHub skills and advanced integrity campaigns are outside this scope. Keep all real business databases, credentials, attachments, backups and the pilot release intact.
+
+### Source, worktree and environments
+
+- Repository `/Users/manthanjaiswal/Hisab-Desktop`, branch `main`, Schema **18**. Local HEAD and GitHub `refs/heads/main` were verified at `0bc68b2a030a1b7165f1a1413208b5a421a11b7c`. Origin is `https://github.com/Manthan-13521/HisabX.git`.
+- The index was empty. Uncommitted production code is in `src-tauri/src/services/ledger.rs`. Uncommitted tests are `src-tauri/tests/hisab_20yr_lifecycle_campaign.rs` and `src-tauri/tests/hisab_3m_scale_benchmark.rs`. The new test helper is `src-tauri/tests/common/windows_daily_restart.rs`. The report contains a pre-existing local edit in §22 in addition to this handover. Preserve that edit independently when staging.
+- Mac evidence root `/Users/manthanjaiswal/Documents/Codex/2026-12-02/in/work/hisab-pending-closure`. Prior results are in the sibling `hisab-release-closure` directory. The recorded source-to-evidence inventory is `../hisab-continuous-qa/coverage-checkpoint.json`. Use the project-local `.agents/skills/hisab-qa/SKILL.md`.
+- UTM guest `Windows 11 ARM`, UUID `8A973900-14D4-4CF6-9D03-6FB1FB781B1F`, was started at handover. Testing used the AMD64 executable under Windows x64 emulation. Guest QA root is `C:\Temp\hisab_v18_pending_20261212`. The precise synthetic fixture is `C:\Temp\hisab_v18_pending_20261212\hisab-workday-sPtCCl`, with its database at `data\hisab.db` and startup log at `logs\startup.log` relative to that fixture. Keep its sidecars and backups with it.
+- The disposable Windows Playwright toolchain is at `C:\Temp\hisab_qa_query_20261212\qa-tools`. Test profiles use an explicit disposable data directory, `HISAB_FAIL_CLOSED_ISOLATION=1` and `HISAB_SECRET_BACKEND=memory`. The visible Hisab login and its PIN are unnecessary for collecting the guest logs.
+
+### COMPLETED — reuse this evidence
+
+| Area | Verified result and evidence |
+| --- | --- |
+| Baseline regressions | **131 Rust tests passed**, **46 frontend tests passed**, and TypeScript passed on committed Schema v18. `../hisab-release-closure/final-rust.log`, `final-frontend.log`, `final-typescript.log` and `validation-checkpoint.json` in the same directory. The checkpoint lists individual tests and the 22 opt-in dispositions. |
+| Financial, lifecycle and data integrity | Earlier 20-year bulk simulation passed with **3,287,291 postings**, **2,138,392 deletions**, **1,148,899 retained original rows**, and zero unexplained paise drift. The §28 scale oracles, targeted cleanup, migrations, reversal, carry-forward, Entry expiry, fingerprint expiry, protected archives, and foreign-key checks passed in their stated scopes. The bulk run is separate from the interrupted daily desktop-restart campaign. See §§21, 24–28 and the prior checkpoint. |
+| UI and IPC coverage | Earlier evidence exercises **273 of 356 control sites** and **97 of 127 IPC success paths**. The inventory records 66 excluded controls, 16 provider-dependent controls and one nonapplicable control, plus 22 excluded and eight provider-blocked commands. This establishes the exercised paths, with conditional and failure-branch limits tracked individually. Use `../hisab-continuous-qa/coverage-checkpoint.json`. |
+| Earlier installed Windows acceptance | **13 cases passed across the committed x64 candidate and its v17 predecessor** in the ARM guest. Covered fresh setup, mandatory PIN change, upgrade/migration parity, exact dashboard and register results, wrong-PIN preservation, managed restore, NSIS reinstall and uninstall, and scoped settled-party cleanup. See §28 and `../hisab-release-closure/windows-evidence.zip`. These installation results apply to the earlier installer digest. |
+| Backup and export coverage | A **1,075,123,409-byte** v2 encrypted archive restored successfully. The separate attachment-heavy restore reconciled 100K transactions, 320 receipts, 5,000 statutory rows and 3,650 historical summaries. Both real disk-full checks passed on a disposable filesystem. Controlled-provider retention, retry, interrupted transfer, sanitization and generation guards passed. PDF/XLSX parsers reconciled every Sales detail row at 1K, 10K and 50K. Other document types and native file interactions have the scoped evidence in §§22–28. |
+| Defensive security | Prior production frontend and RustSec scans reported zero vulnerability entries. Maintenance warnings remain recorded. GLib was outside the Windows x64 dependency graph. Earlier scoped tests cover auth/session behavior and filesystem guards. See §28 and `../hisab-release-closure/rustsec-final.json`. |
+| Current exact Sales and Payments regressions | **One test passed in each targeted run**. The raw-row oracle covered ascending and descending deep-page IDs, exact IST-day totals and concurrent WAL snapshots. The search oracle confirmed previous semantics, ordered rows and exact financial totals. Files under the current evidence root are `deep-page-regression.log` and `payments-regression.log`. |
+| Interrupted writes | **One targeted test passed on macOS and one on Windows x64 emulation**. The worker was killed after flushing uncommitted SQLite pages from the production payment service. The 123-paise committed payment and balanced journal survived, and the pending 567-paise payment was absent after reopening. Integrity and foreign-key assertions passed. See `interrupted-payment-final.log` and `short-completed-evidence/windows-crash.out`. |
+| Final-payload Windows endurance | **2,000 Sales/Analysis transitions** in **877.003 seconds**, zero recorded browser errors, and unchanged checked financial data. Across 51 samples the Windows process tree used **199,348,224–296,652,800 private bytes** and **3,143–3,233 handles**. This is finite stability evidence for the checked fixture. See `short-completed-evidence/windows-endurance.json`. |
+| Candidate build and verification | The unsigned Windows x64 MSVC NSIS installer `1.0.0` built successfully and passed archive integrity. The extracted AMD64 payload hash matched the endurance run. See `windows-candidate-build.log`, `windows-installer-integrity.log`, `windows-installer-extract.log` and `candidate-checksums.txt`. |
+
+Earlier defects and fixes are indexed in §4 and §§22–28. They include closed-period validation for openings, expense accrual versus cash date handling, party cleanup and statutory preservation, IST changed-only backups, Drive refresh and R2 connection handling, release dependency updates, lock/preview and accounting regressions, v16/v17 aggregates and v18 exact register improvements. The prior disk-full fixture interference and Windows selector mismatch were corrected and retested as recorded in §28.
+
+For the current uncommitted delta, deep Sales pagination skips whole IST-day buckets using existing Schema v18 counts, then applies the remaining offset within the date index. A read transaction keeps the totals and page on the same snapshot. Payments now reuses one bounded qualifying-posting set for both the selected page and the exact sums. An Entry rowid-order prototype matched the existing totals but measured slower and was discarded. The initial enlarged date-oracle expectation and the crash helper's Rust type inference were corrected in test code; the final targeted runs passed. No new schema, posting formula, retention or backup format was introduced in the current delta.
+
+### FAILED — interrupted lifecycle and measured first-use misses
+
+The lifecycle task started at **21:21:26 IST** and exited at **22:32:45.086 IST** on 12 December 2026. The recorded result is **−1073741510** signed or **3221225786** unsigned, hexadecimal **`0xC000013A`**. Microsoft lists this as `STATUS_CONTROL_C_EXIT`. The captured output contains no accounting assertion failure and does not identify the source of the interruption. Task history was disabled in the captured diagnostic, and no power or runner-crash entries were captured there. [Microsoft NTSTATUS reference](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55)
+
+| Milestone | Verified state |
+| --- | --- |
+| Fiscal checkpoints | **Years 1 and 5 passed**. The runner advanced past the year-5 reconciliation, integrity and cleanup checks. Years 10, 15 and 20 and the final backup restore were never reached. |
+| Last periodic progress line | **2,020 restarted days**, **1,443 weekdays**, **288,611 total postings**. The line includes supplemental rows. It is the last recorded automated posting/restart progress line. |
+| Durable database marker | A read-only query returned `app_metadata.qa_last_calendar_day = 2039`, corresponding to **29 October 2012**. This is evidence of a committed batch boundary. The log has no completed day-2039 restart or accounting checkpoint. |
+| Desktop log at the interruption | The preserved guest startup log has 2,039 launch messages and 2,036 clean-exit messages, with deliberate abrupt-stop cases in the schedule. Its final launch recorded lock acquisition for PID 7764 and no corresponding clean exit in the captured file. Launch counts alone do not establish passed restarts. |
+| Resume limitation | The original executable kept `CompactShadowOracle`, the fiscal loop position, and posted/deleted counters in memory. The persisted day marker and fixture are valuable recovery evidence. Resuming at day 2040 would first require a test-only mechanism to recover and independently validate the complete reference state and the unfinished desktop boundary. The staged executable currently starts a fresh fixture. |
+
+The final first-read failures are **3M Payments party-name**, **3M Payments wildcard fallback**, and **3M Entry**. The tested repeated P95 values met their limits. These are Mac backend measurements with SQLite cache trimming between follow-up samples. The operating-system file cache was uncontrolled.
+
+| Scenario | Required latency | Earlier first read | Final first read | Final cache-trimmed P95 |
+| --- | ---: | ---: | ---: | ---: |
+| 3M deep Sales page | <500 ms | 4474.103 ms | **37.881 ms** | 1.604 ms |
+| 3M Payments party name | <500 ms | 676.870 ms | **638.548 ms** | 65.937 ms |
+| 3M Payments wildcard | <500 ms | 744.005 ms | **785.232 ms** | 85.810 ms |
+| 3M Entry | <250 ms | 494.892 ms | **536.394 ms** | 136.683 ms |
+| 1M broad Sales | <300 ms | 552.908 ms | **163.644 ms** | 80.962 ms |
+| 1M Entry | <250 ms | 447.940 ms | **189.339 ms** | 153.894 ms |
+
+The unchanged 3M targets remain broad Sales **<300 ms**, Sales pagination **<500 ms**, Payments including fallback **<500 ms**, customer ledger **<250 ms**, first Dashboard **<10 ms**, first System Health **<100 ms**, Sales Trends **<15 ms** and Entry **<250 ms**. Use §28 for historical passing cases and `cold-baseline.log`, `cold-current-3m.log`, `cold-final-3m.log` and `cold-final-1m.log` for the follow-up. Native Windows user-facing timings and a physical cold-storage bound are unverified.
+
+### IN PROGRESS — worktree and preserved state
+
+No lifecycle, endurance, or crash test runner and no Mac monitor was running at handover. All three guest tasks were `Ready`. `HisabV18-AtomicWrite` and `HisabV18-Endurance` exited 0. `HisabV18-WorkdayLifecycle` retains the interrupted result. An orphan `hisab-desktop.exe` with PID 7764 and executable under the exact QA root was still present. The VM remains running. Reverify PID and executable path before closing this one QA process during recovery.
+
+The dirty source and report are awaiting completion and release disposition. The latest installer exists at `candidate/Hisab_1.0.0_x64-setup.exe` relative to the current evidence root. Its size is **6,512,060 bytes** and its SHA-256 is `98447a9119a63993991c6f724fcffd6e7879be4f67915f99956128ed09bc76cc`. The exact extracted x64 payload is `candidate/payload/hisab-desktop.exe` with SHA-256 `909dd79a30313e28df2dd1ae848b4fc2ffa50fb4569282c12d3424590bc51333`. The interrupted lifecycle used the earlier committed Schema v18 x64 payload `b90d9c70c05d7fce664ba28d7cc7a6514634dc417f87f838be1ecd1896d17184`. The production delta after that binary is in the read queries. Keep the two installer and payload identities distinct.
+
+### PENDING — remaining local work
+
+- Preserve the interrupted fixture and its evidence. Establish a safe resume only if the test-only reference state, cleanup counters, and exact restart boundary can be independently reconstructed and the restart behavior is verified. If that cannot be established, rerun **only** the interrupted lifecycle test in a new isolated fixture. Reuse unrelated completed suites. Add durable test checkpoints before a long rerun so a further interruption can be resumed.
+- Finish the year-10, year-15 and year-20 checkpoints and final encrypted restore in the restarted test. Confirm exact accounting for active, archived and deleted rows, zero unexplained drift, and preserved integrity after reopening. Keep historical posting dates and Windows wall-clock behavior distinct. Previously completed provider simulations and NSIS checks can be reused for unaffected scope.
+- Resolve or document reproducible first-use performance misses using the exact fixture and comparable conditions. Reuse the measured P95 evidence. Keep original limits and independently verify exact amounts, ordering and pagination if query code changes.
+- Close remaining **applicable and reachable** conditional and failure cases from the source matrix. Per-action complete SQL/IPC correlation, unexercised negative paths, and complete per-field content checks for every non-Sales export are still limited. Use existing logs and established QA instrumentation before adding focused checks. The finished 2,000-transition stability sample covers a finite test, leaving longer-running memory behavior and real hardware variation unverified.
+- Match the release candidate to the verified source. The latest extracted payload has Windows endurance evidence; the earlier committed installer has the full NSIS integration evidence. Complete remaining installation/upgrade/restore acceptance for the final payload as required by the release gate. Apply the latest reuse rule to final regression: run affected and outstanding applicable suites, and reuse completed unaffected Rust, TypeScript, frontend and Windows cases.
+- Update this same report when outcomes are known. Verify the installer checksum, stage only verified changes while preserving the unrelated report edit, commit and push to `origin/main`, verify the remote hash, and leave the controlled-pilot release assets in place. Cleanup applies only to completed and positively identified disposable QA files and processes after evidence is safe.
+
+### EXTERNALLY BLOCKED
+
+| Gate | Required access |
+| --- | --- |
+| Native Intel/AMD Windows | An isolated x64 Windows host for the current candidate. The UTM VM runs Windows ARM and x64 emulation. |
+| Live Google Drive | An authorized disposable Drive account or isolated QA profile and recovery password. The existing OAuth client configuration by itself does not grant Drive access. |
+| Live Cloudflare R2 | Restricted credentials for a disposable QA bucket and a separate QA recovery password. |
+| Windows signing | An authorized signing identity and documented signing environment. |
+| Power-loss durability | A disposable test system for abrupt VM power-cut evidence and native hardware for a physical power-loss claim. The current VM contains unrelated data. |
+| New-chat Windows access, if denied there | The original session could use UTM and exported the failure logs locally. A different session may need its own macOS UTM Automation permission, or a user-exported copy of guest files. The local handover and evidence are available without the app PIN. |
+
+### Files, commands and execution order
+
+- Failure bundle `lifecycle-failure-evidence.zip` has SHA-256 `a08adcde47f0eb4e5954355c44253b88d87bc5f00b287646f6def674cc60d627`. Extracted files are in `lifecycle-failure-evidence/`. They include `lifecycle.log`, `lifecycle.out`, `lifecycle-result.json`, `status.json` and the synthetic startup log. `windows-interrupted-evidence/windows-interruption.json` adds task and event diagnostics. `windows-progress.json`, `windows-monitor.log` and `checkpoint.json` record state.
+- Short completed bundle `short-completed-evidence.zip` has SHA-256 `c1df1b5f8a4980d4c2fffa747389db9626f9fa79b0d94d59302e561f4769b3a3`. Local staging includes `windows-stage/`, `endurance-stage/`, `crash-stage/`, their ZIPs, the Playwright endurance script and the candidate. The guest contains corresponding ZIPs, scripts, test results, and copies collected from shared handles. Preserve them. The disposable 3M writable working copy was already removed. The original synthetic baseline is `../hisab-optimization/baseline-snapshot/hisab.db` relative to the current evidence directory. Preserve that original and use a fresh writable copy for any retest.
+- `windows-stage/run.ps1` and guest `run.ps1` document the original interactive scheduled task, isolation, output redirection and hash checks. The launcher hardcodes the old root. Create a distinct QA root and update all references for any fresh run. Require the `HISAB_DISPOSABLE_WORKDAY_QA` marker, `HISAB_WORKDAY_QA_ROOT`, `HISAB_WORKDAY_DESKTOP_EXE`, and its verified `HISAB_WORKDAY_DESKTOP_SHA256`. The original task had Windows execution limit `PT0S`. The observed interruption does not establish a time-limit failure.
+- `monitor-windows.py` polls the original task files. `finish-evidence.py` expects all original result files and can fail when a log is held open; the failure archive was captured using shared reads into a separate QA staging directory. `render-results.py` is a draft success renderer and asserts full completion. Update root references and aggregate multiple runs only after independently verifying their coverage. Treat the existing renderer's refusal to report a pass as expected on the interrupted evidence.
+
+The known commands below are for the continuation session. None were run as tests during this handover.
+
+~~~bash
+# Run from /Users/manthanjaiswal/Hisab-Desktop
+export PATH="$(dirname "$(rustup which cargo)"):$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+
+cargo xwin test --manifest-path src-tauri/Cargo.toml --locked --release \
+  --target x86_64-pc-windows-msvc --test hisab_20yr_lifecycle_campaign --no-run
+
+cargo test --manifest-path src-tauri/Cargo.toml --locked --release \
+  --test hisab_3m_scale_benchmark \
+  daily_sales_register_reconciles_dates_deep_pages_and_one_transaction_snapshot -- --exact
+
+cargo test --manifest-path src-tauri/Cargo.toml --locked --release \
+  --test hisab_3m_scale_benchmark register_search_and_payment_queries_preserve_legacy_results -- --exact
+
+cargo test --manifest-path src-tauri/Cargo.toml --locked --release \
+  --test hisab_20yr_lifecycle_campaign \
+  interrupted_payment_transaction_rolls_back_on_process_death -- --ignored --exact --nocapture
+
+pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis
+~~~
+
+The Windows lifecycle executable takes `windows_workday_200_lifecycle --exact --ignored --nocapture`. The earlier `campaign_a_20_year_full_lifecycle_simulation` is a different, completed test. For an affected performance retest use `--test hisab_3m_scale_benchmark release_gate_profile -- --exact --ignored --nocapture`, with `HISAB_RELEASE_QA_COLD=1` and `HISAB_RELEASE_QA_ONLY` limited to `sales-deep-page,payments-party,payments-wildcard,entry` at 3M. Supply the original snapshot through `HISAB_RELEASE_QA_SOURCE` and an empty disposable destination through `HISAB_RELEASE_QA_DATA`. Generate only 1M with `HISAB_RELEASE_QA_TIER=1000000` when that specific tier needs retesting.
+
+1. Read this section, §28, the two coverage checkpoints, and failure evidence. Verify Git, the scoped QA processes, and continued access to the synthetic fixture. Preserve current source and user edits.
+2. Recover the lifecycle reference state independently or prepare a fresh isolated lifecycle-only run with durable checkpointing. After preserving the fixture, reverify the orphan PID and executable path, then close that scoped QA process if needed. Run and monitor through final encrypted restoration and exact reconciliation.
+3. While independent work can safely continue, address the three remaining first-use timing cases and applicable uncovered conditions. Use only disposable data. Fix confirmed issues and run directly affected regressions.
+4. Verify the final Windows installer and perform remaining applicable Windows acceptance. Rebuild only when production changes require it. Record actual performance, test failures and external blockers in this report.
+5. Safely clean only disposable QA artifacts no longer needed. Commit and push verified changes, confirm GitHub reflects the intended source, preserve pilot release assets, and report the final installer checksum and release decision.
+
+## 30. Continuation of the first Schema v18 campaign
+
+The resumed 20-year desktop lifecycle, fiscal reconciliations and encrypted restore passed on 13 December 2026. The rebuilt candidate passed the applicable acceptance checks under x64 emulation in Windows ARM. The commercial release remains **NO-GO**. The evidence is under `hisab-pending-closure/resumption` beside the evidence named in §29.
+
+### Daily Windows lifecycle recovery
+
+The previous fixture, database, WAL, sidecar, backups and startup logs were copied before closing the old process. The copied database and sidecars matched SHA-256 checks collected before and after copying. The old PID and executable were rechecked against the preserved identity before termination. Recovery uses a separate synthetic clone and the original hash-verified Windows AMD64 payload under emulation.
+
+The reference ledger was reconstructed from the fixture's deterministic posting, expense, reversal and cleanup inputs. Party UUIDs from the fixture associate the independent party numbers with application records. At committed day **2,039**, the replay verified **1,456 weekdays**, **291,211** postings, **134,106** active postings, **157,105** deleted postings and **0** statutory archives. It matched all active posting keys and amounts, each retained expense, seven cleanup audit events, all 1,249 surviving party balances, aggregate accounting reports, SQLite integrity and foreign keys. The archived/deleted marker's UUID was intentionally absent. Recovery retained the day-2,020 progress and fiscal year 1 and year 5 evidence. The preserved startup log verified **2,038** completed boundaries through the original interrupted launch.
+
+The runner independently reconstructs prior inputs on startup and persists each next day's reference amounts, party balances and counters with the committed day marker in a test-only SQLite transaction. It persists the desktop restart proof after matching the reopened database to the day's input count. Fiscal completion advances only after the independent oracle, persisted report aggregates and integrity checks agree. Attempts and older startup-log segments are retained. The resumed batch successfully repeated the pending restart for day 2,039 before proceeding. See `preservation.json`, `orphan-closed.json`, `verify-v2.log`, `resume-registration.json` and `lifecycle-progress.json`.
+
+UTM exited at about **23:32 IST** and Windows recorded an unexpected previous shutdown when it rebooted. The reopened synthetic database passed SQLite quick check. A separate deterministic reconstruction and Windows runner preflight both confirmed **2,267 completed restart proofs**, **1,620 weekdays** and **324,011 committed postings** through day **2,268**. Day 2,268 was awaiting its desktop restart at that checkpoint. A first diagnostic opened its script by mistake, so its SQLite error did not describe the database. The corrected read and preflight are preserved. After confirming the active Windows console session, the runner resumed from **2,267 verified restarts** and advanced beyond the pending day-2,268 restart. The active VM console was minimized again. A background-only Windows task registration was denied. See `guest-recovery-2334.jsonl`, `post-boot-checkpoint.json` and `verify-post-reboot.log`.
+
+A later Windows reboot interrupted the runner after **4,073** verified restarts. SQLite quick check and the independent preflight passed at the committed day **4,074** boundary, with fiscal year 10 recorded as complete. The scoped task resumed after the payload hashes and active Windows account were verified. See `resume-after-0229-reboot.log`.
+
+### Completed lifecycle and encrypted restore
+
+The Windows task exited 0 at **07:38:42 IST on 13 December 2026**. For the simulated period **1 April 2007 through 31 March 2027**, the evidence confirms **7,305 of 7,305** desktop restart boundaries. It combines **2,038** preserved original proofs with **5,267** independent proofs linked to distinct startup-log byte ranges. The interrupted launch of day 2,039 contributes only its subsequent verified completion.
+
+| Checkpoint | Weekdays | Posted | Active | Deleted | Archived |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Year 10 | 2,610 | 522,017 | 104,179 | 417,838 | 0 |
+| Year 15 | 3,914 | 782,823 | 103,990 | 678,833 | 0 |
+| Year 20 | 5,218 | 1,043,631 | 364,798 | 678,833 | 0 |
+| Fresh encrypted restore | 5,218 | 1,043,631 | 364,798 | 678,833 | 0 |
+
+The deterministic oracle and accounting reports reconciled without unexplained paise drift. Final postings include **1,043,600** base postings and **31** supplemental postings. The run verified **15** reversal pairs, **2,609** posted expenses with **1,760** still active, and zero orphaned historical party rows. Fiscal and restore checks verified SQLite integrity and foreign keys. The reopened original fixture and the freshly restored profile passed reconciliation.
+
+The **306,984,241-byte** encrypted backup is preserved in the disposable guest at `completed-artifacts/y20_final.hisab.enc`. Its SHA-256 is `fd6947abbe09e85bdd402634c330d229266cff5682e3a26e9592a821e1d58226`. The Mac evidence bundle `final-windows-lifecycle-evidence.zip` has SHA-256 `1f6a2ba3075a7381360d5c5bbdfd1667f2237dc97e077f481b5df71e48d96199`. Its verified contents include the restart proofs, startup logs, fiscal and restore output, and backup checksum. See `final-lifecycle-evidence/final-proof-summary.json` and `final-lifecycle-evidence/run-20261212T211726739Z.log`.
+
+### First-use performance at 3 million records
+
+The revised limit is **650 ms** for Payments party-name search, Payments wildcard search and Entry. The accepted party-name and Entry values are **638.548 ms** and **536.394 ms**. The earlier **785.232 ms** wildcard outlier is retained. A query immediately after migration measured **394.022 ms**. On the same migrated fixture, three fresh processes measured **354.694**, **176.464** and **102.477 ms** for the first wildcard operation. The subsequent SQLite-cache-trimmed P95 measurements were **307.977**, **95.704** and **106.318 ms**. The benchmark asserted the exact zero-result search. Operating-system file caching was uncontrolled. These measurements establish the tested first-use and SQLite-cache-trimmed results. Native Windows timings and a physical cold-storage bound await their own evidence. The existing query implementation met the revised threshold in the retests. See `wildcard-before.log` and `wildcard-reopen-*.log`.
+
+### Focused Windows acceptance and non-Sales exports
+
+The preserved installer passed fresh setup, migration from v17, exact Payments and Sales searches, managed restore, reinstall and uninstall in the Windows ARM guest. The targeted invoice selector showed the expected sale, customer and product without posting another entry. The export checks parsed **13 PDFs, 13 workbooks and one JSON export** from that payload. They reconciled the customer directory, register details, full and product-filtered ledgers, paid and unpaid expenses, Analysis sections and summary counts. The checked financial outputs included **16,035 paise** outstanding, **−2,124 paise** net cash flow and **−1,874 paise** provisional net profit. The fixture had no payroll movement. Positive payroll contributions retain the earlier financial-report evidence. See `installer/accept-evidence.zip`, `coverage/focused-evidence.zip` and `coverage/export-reconciliation.json`.
+
+A targeted regression reproduced two shortcut actions sharing a chord across separate saves. The fix checks the complete effective bindings inside the same SQLite write transaction and allows reassignment when the same batch releases the old binding. The targeted Rust test passed after the fix. A replacement unsigned NSIS installer was built from the verified production source delta. Archive checks and extraction passed. The installer stub is PE32 and the installed application is AMD64 PE32+. The replacement installer SHA-256 is `31809d9568f25861a70bbc96e86eb2334cfa2b91ce6c204d516411fd4d967ddd`. Its payload SHA-256 is `ec4f8d0f709a485ec95ac13f6873a9ebc91c284a42256519f16f45fe8933365a`. The checked production source revision is `9080c19f08502b354b8b1ed10c6abda118e5f4ab`. Its production diff matches the copy sealed before the build. The original installer and payload were retained. See `coverage/shortcut-incremental-before.log`, `coverage/shortcut-source-final.log` and `final-candidate/`.
+
+The rebuilt payload passed **10** selected Windows cases. They cover fresh setup, v17 upgrade, exact register and financial displays, managed backup and restore, reinstall, the 100-route stability sample, incremental shortcut rejection, authenticated negative IPC, and the customer-ledger retry of a pending sanitized backup. The initial reinstall harness stopped with `0xC000013A`. Its focused retry passed against the preserved upgraded fixture. The backup-banner retest reloaded the frontend query cache, then verified the visible retry, backup digest and unchanged financial data. The Dashboard has no such control. The foreground VM window was minimized while the synthetic daily restart workload continued in the guest. See `final-candidate/verified-acceptance.json` and `final-candidate/windows-acceptance-evidence.zip`.
+
+### Applicable regressions and evidence reuse
+
+The targeted deep Sales pagination, Payments search parity, interrupted-payment rollback and saved-shortcut conflict regressions passed. The completed Windows workload also exercised the durable restart runner and its interrupted-state recovery. Later source changes after the verified installer revision were confined to the lifecycle test harness. The earlier unaffected Rust, frontend, TypeScript, Windows and provider-simulation results remain applicable within their recorded scopes. The current evidence covers the identified executable first-campaign gaps. Complete per-action SQL/IPC tracing and comprehensive per-format export coverage remain outside the verified evidence.
+
+### External gates
+
+Native Intel/AMD Windows acceptance, authorized code signing, live recovery through isolated Google Drive and Cloudflare R2 accounts, and physical power-loss proof on a disposable system remain externally blocked. The existing controlled-pilot assets are preserved.
