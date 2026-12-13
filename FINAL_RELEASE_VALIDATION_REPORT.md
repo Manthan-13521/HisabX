@@ -1094,3 +1094,30 @@ The operator authorized interruption of the existing UTM Windows guest if the wo
 | Abrupt VM power-off and simulated power loss | **BLOCKED.** No cuts or crash-recovery assertions were executed for sale, payment, edits, historical deletion, migration, backup or restore. Prior process-level evidence in §§30–32 and 41 retains its original scope. Physical hardware recovery remains pending. |
 
 The unsigned installer SHA-256 is `ea36d3150b2efd171a0adadb27c38c261ea5580c94e7e0b6934e32d480f1528e`. The extracted payload SHA-256 is `3b0e88ea1deee8d5196ce06497949a06155d37989a5ce7714ccf1196ac827f21`. Evidence is under `resumption/authorized-power-9abb69c.5zTnaW/` in `guest-preflight.json`, `guest-scope.json`, `installer-build.log`, `archive-test.log` and `SHA256SUMS.txt`. The host and guest stayed running. No guest configuration, cloud data or power-controller checks were changed. Commercial release remains **NO-GO**.
+
+## 43. Authorized UTM abrupt power-off and recovery
+
+The owner confirmed the existing guest's HisabX data was synthetic and authorized reuse of that guest. Each case used its own synthetic profile. OneDrive was stopped, the transient WebDAV mapping was disconnected, and outbound traffic was blocked during testing. UTM listed the disk snapshot `HisabX-before-authorized-power-cut` before the first cut. The Mac stayed on throughout.
+
+The Windows 11 ARM guest ran the unsigned Windows x64 installer built from `9abb69c`. The installed smoke passed first-run PIN setup, sale and payment reconciliation, register searches, wrong-PIN rejection, and exact backup restore. The installer and installed payload match the hashes in §42. A separate diagnostic build of the same application source armed cuts inside the normal services. Its test hooks and fixtures were kept outside the release build.
+
+Each accepted checkpoint records the host-forced UTM stop, stopped state, subsequent Windows boot and unclean-shutdown events. The runner resumed from durable checkpoint evidence and skipped completed cases.
+
+| Checkpoint | Result | Recovery evidence |
+| --- | --- | --- |
+| Sale, payment, edit | **PASS**, 6 cuts | Uncommitted writes rolled back. An acknowledged sale and edit each left 1,700 paise due. The 125-paise payment left 875 paise due. Sale and payment retries matched the original posting without duplicating it. |
+| Reversal | **PASS**, 2 cuts | The aborted reversal left 1,000 paise due and the original revision. The acknowledged reversal left zero due and exactly one reversal after a same-key retry. |
+| Historical deletion and carry-forward | **PASS**, 4 cuts | Uncommitted deletion left the original rows and attachment hash. Committed deletion recovered with the attachment removed and reports reconciled. The carry-forward case retained 1,600 paise due, including a 600-paise opening balance after commit. |
+| Schema migration | **PASS**, 2 cuts | The interrupted migration rolled back to schema 17. The acknowledged migration preserved schema 18. Both reopened on schema 18 and reconciled to 1,000 paise due. |
+| Local backup publication | **PASS**, 2 cuts | Before publication, only the previous backup was listed and it restored exactly. After acknowledgement, both backups were listed and restored exactly. Reopening the restored profiles checked ledger rows, journals, invoices and attachment hashes. |
+| Backup rotation | **PASS**, 1 cut | At the post-publication, pre-prune boundary, the prior backup and the new generation were present. Pending maintenance completed and retained a recoverable sanitized generation with 1,000 paise due. |
+| Encrypted backup write | **PASS**, 1 cut | A mid-stream cut left no new published archive. The previous archive retained its SHA-256, decrypted successfully and restored an exact ledger with matching attachment hashes. |
+| Database restore | **PASS**, 2 cuts | The cut before publication preserved the original database and attachments. The cut after database replacement resumed publication and recovered the complete replacement profile. Two reopens confirmed the exact expected rows, journals, attachment hashes and cleared restore journal. |
+
+**Abrupt VM power-off and simulated power-loss recovery both passed for the 20 tested checkpoints.** The recovered fixtures passed SQLite integrity and foreign-key checks. Financial checkpoints also reconciled affected registers, customer dues, Dashboard and profit-and-loss figures. Backup and restore checkpoints compared complete fixture snapshots, including trial balances and attachment hashes. One earlier commissioning cut with incomplete harness evidence was excluded from the result. The standalone WAL-checkpoint interruption was outside the resumed scope. Native Intel/AMD Windows acceptance and physical hardware power loss remain pending.
+
+The guest returned to its original boot recovery policy, Ethernet state, firewall configuration and running WebClient service with manual startup. The original transient SYSTEM WebDAV mapping was restored, and OneDrive was running again under the original account configuration. The guest remained running and the pre-test snapshot remained available.
+
+Evidence is under `resumption/authorized-cut.KnN64d/` in `power-summary.json`, the per-case `cases/*/hypervisor-cut.json` and `power-evidence.zip`, plus `snapshot-list.log`, `install.json`, `ui-result.json`, `environment-restored.json` and `user-restore.json`.
+
+This pass changed only the report. The approved 650 ms limits and dedicated payroll exclusion still apply. Physical hardware recovery, native Windows acceptance, genuine Drive quota rejection, restricted Daybreak checks, code signing and the business pilot remain pending. **Commercial release remains NO-GO.**
