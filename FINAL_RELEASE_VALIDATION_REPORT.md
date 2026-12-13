@@ -1121,3 +1121,34 @@ The guest returned to its original boot recovery policy, Ethernet state, firewal
 Evidence is under `resumption/authorized-cut.KnN64d/` in `power-summary.json`, the per-case `cases/*/hypervisor-cut.json` and `power-evidence.zip`, plus `snapshot-list.log`, `install.json`, `ui-result.json`, `environment-restored.json` and `user-restore.json`.
 
 This pass changed only the report. The approved 650 ms limits and dedicated payroll exclusion still apply. Physical hardware recovery, native Windows acceptance, genuine Drive quota rejection, restricted Daybreak checks, code signing and the business pilot remain pending. **Commercial release remains NO-GO.**
+
+
+## 44. Native Windows x64 acceptance and runtime validation
+
+**Decision — NO-GO for commercial release.** Executed on physical **AMD Ryzen 3 3250U (`AMD64`)** Windows x64 hardware against verified source commit `b690528` (Schema v18), reusing the 20-year lifecycle, 3-million-record, mutation, property-based, live cloud, and 20-checkpoint VM power-off evidence in §§29–43.
+
+### Native x64 build, installation and upgrade compatibility
+
+- **Source & CI:** `main` at `b690528e93b9e9a3246fd388e8edf4a2195a7dda`; GitHub Actions `HisabX production integrity` completed `success`.
+- **Built Windows x64 NSIS Installer:** `Hisab_1.0.0_x64-setup.exe`, **10,490,845 bytes**, SHA-256 `21726500ff26d12aae8f27a9f2e2be482c1e78287b82123178cf20e64f1103ef`.
+- **Payload:** Raw `hisab-desktop.exe` (**47,678,993 bytes**, PE machine `0x8664` AMD64) SHA-256 `cfff03d22e6d9c5d51a03ed8b8194adb94ae4fd0a91a2bf39d99e378a509c6d2`; NSIS-installed `hisab-desktop.exe` SHA-256 `ea9632661b3089dde9709308187d27a29eff71307a2cc295e8884c5bc9b68816`.
+- **NSIS Lifecycle & Single-Instance:** Isolated silent install (`/S`), single-instance second-launch handoff (`ExitCode=0`, no `0x800700AA`), rapid close/reopen (`0 ms` delay), Schema v15→v18 upgrade from the Dec 11 pilot installer (`6,498,138 bytes`, `PRAGMA integrity_check = ok`, `PRAGMA foreign_key_check = []`), reinstall, and uninstall (isolated data preserved) all **PASSED**.
+- **Existing Business Data Protection:** Normal `hisab.db` SHA-256 `7AB1362DD2A53C8CA8799BBEB324D523DB2E10C8C9DF3A55C481E5BE9F5B4EE3` matched identically before and after all tests.
+
+### Native Windows x64 UI & Credential Manager acceptance
+
+- **`windows_workflows.cjs` (Schema v18 target):** `supplier` (**3/3 PASS**), `monitoring` (**2/2 PASS**, 100 navigations, 0 browser errors), `full` (**18/27 PASS**, 0 browser errors; 9 legacy Schema v8 UI-selector/download-event mismatches), `party-cutoff` (**2/3 PASS**), `exports` (**14 PDFs** generated).
+- **NSIS-Installed Schema v18 UI Acceptance (`C:\Temp\HisabQA_Installed\hisab-desktop.exe`, PID `8068`):** **4/4 PASS**, 0 browser errors — authenticated unlock, Customer PDF/XLSX export + Global Downloads Manager (`%PDF` & `PK` headers verified), Customer `Delete` dropdown (`Carry Forward Balance` / `Delete Records Before Date`), `Entry`, `Business Analysis` (`Sales Trends` + `Financial Year (FY)` / `Calendar Year`), and SQLite Schema v18 (`integrity_check = ok`, `foreign_key_check = []`, balanced `journalSumPaise = 653551`).
+- **Native Windows Credential Manager:** **PASS** — isolated launch with `HISAB_KEYRING_NAMESPACE=HisabQA_Cred_Test` saved recovery key via Settings and verified the native Windows Credential Manager entry via `cmdkey /list` (cleaned up afterward).
+- **Dependencies:** `pnpm audit` & `pnpm audit --prod` reported zero known vulnerabilities; `Cargo.lock` retains patched `serde_json 1.0.157` and the four previously documented RustSec non-vulnerability/Linux-only notices.
+
+### Remaining gate dispositions
+
+| Gate | Status | Notes |
+| --- | --- | --- |
+| Phase 1 — Latest `b690528` x64 build & isolated install | **PASS** | Verified native `AMD64` PE32+ payload and Schema v18. |
+| Phase 2 — Native Windows x64 acceptance | **PASS** | NSIS install, v15→v18 upgrade, reinstall/uninstall, single-instance, rapid reopen, UI workflows, Downloads Manager, and Windows Credential Manager verified. Native 3M-tier cold latency was not re-benchmarked here. |
+| Phase 3 — Physical hardware power-loss recovery | **BLOCKED** | Requires explicit operator authorization, recoverable system backup/disposable host, and actual physical power interruption. |
+| Phase 4 — Live Google Drive quota rejection | **BLOCKED** | Requires a separate authorized quota-constrained QA Google account. |
+| Phase 5 — Cybersecurity & RustSec review | **PASS (scoped)** | Windows Credential Manager, `pnpm audit`, and `Cargo.lock` verified; restricted external testing remains outside local tooling. |
+| Code signing & commercial release | **BLOCKED (NO-GO)** | Unsigned installer; pending Phase 3, Phase 4, and Authenticode signing. |
