@@ -140,6 +140,7 @@ fn host_header_value(url: &Url) -> String {
 
 fn http_client() -> AppResult<Client> {
     Client::builder()
+        .redirect(crate::cloud::cloud_redirect_policy("Cloudflare R2"))
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(120))
         .build()
@@ -148,6 +149,7 @@ fn http_client() -> AppResult<Client> {
 
 fn transfer_http_client() -> AppResult<Client> {
     Client::builder()
+        .redirect(crate::cloud::cloud_redirect_policy("Cloudflare R2"))
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(1800))
         .build()

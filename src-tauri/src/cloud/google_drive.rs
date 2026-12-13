@@ -129,6 +129,7 @@ struct DriveStorageQuota {
 
 fn http_client() -> AppResult<Client> {
     Client::builder()
+        .redirect(crate::cloud::cloud_redirect_policy("Google Drive"))
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(120))
         .build()
@@ -137,6 +138,7 @@ fn http_client() -> AppResult<Client> {
 
 fn transfer_http_client() -> AppResult<Client> {
     Client::builder()
+        .redirect(crate::cloud::cloud_redirect_policy("Google Drive"))
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(1800))
         .build()
@@ -768,6 +770,12 @@ pub fn upload_and_verify_backup_with_mode(
             }
         })
         .ok_or_else(|| AppError::Storage("Drive upload response omitted Location header".into()))?;
+    crate::cloud::ensure_isolated_cloud_url_allowed(&session_uri, "Google Drive upload session")?;
+    if Url::parse(&endpoints.api_base).is_ok_and(|url| url.scheme() == "https")
+        && Url::parse(&session_uri).is_ok_and(|url| url.scheme() == "http")
+    {
+        return Err(AppError::Validation("Drive upload session cannot downgrade HTTPS to HTTP".into()));
+    }
 
     let uploaded: DriveFileItem = if expected_size <= DRIVE_RESUMABLE_CHUNK_BYTES as u64 {
         let mut file = File::open(enc_file_path)?;

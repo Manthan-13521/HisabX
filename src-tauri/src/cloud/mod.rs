@@ -20,29 +20,74 @@ use sha2::{Digest, Sha256};
 
 pub const CLOUD_RETENTION_KEEP_COUNT: usize = 2;
 
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn cloud_transport_requires_https_outside_loopback() {
+        for url in ["http://backup.example.invalid", "ftp://127.0.0.1", "https://user@127.0.0.1"] {
+            assert!(
+                matches!(ensure_isolated_cloud_url_allowed(url, "QA"), Err(AppError::Validation(_))),
+                "expected transport validation to reject {url}"
+            );
+        }
+        for url in ["http://127.0.0.1:9000", "http://[::1]:9000", "https://localhost"] {
+            assert!(ensure_isolated_cloud_url_allowed(url, "QA").is_ok());
+        }
+    }
+}
+
 pub(crate) fn ensure_isolated_cloud_url_allowed(
     url_str: &str,
     provider_label: &str,
 ) -> AppResult<()> {
-    if !crate::state::is_fail_closed_isolation_enabled()
-        || crate::state::env_truthy("HISAB_ALLOW_LIVE_CLOUD")
-    {
-        return Ok(());
-    }
     let parsed = url::Url::parse(url_str).map_err(|e| {
         AppError::Validation(format!("Invalid {provider_label} endpoint URL: {e}"))
     })?;
-    let host = parsed.host_str().unwrap_or_default();
-    let is_loopback = host.eq_ignore_ascii_case("localhost")
-        || host == "127.0.0.1"
-        || host == "::1"
-        || host == "[::1]";
-    if !is_loopback {
+    ensure_cloud_url_allowed(&parsed, provider_label)
+}
+
+fn ensure_cloud_url_allowed(parsed: &url::Url, provider_label: &str) -> AppResult<()> {
+    let is_loopback = match parsed.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(host)) => host == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(host)) => host.is_loopback(),
+        None => false,
+    };
+    if parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !(parsed.scheme() == "https" || (parsed.scheme() == "http" && is_loopback))
+    {
+        return Err(AppError::Validation(format!(
+            "{provider_label} requires HTTPS outside loopback and disallows credentials in URLs"
+        )));
+    }
+    if crate::state::is_fail_closed_isolation_enabled()
+        && !crate::state::env_truthy("HISAB_ALLOW_LIVE_CLOUD")
+        && !is_loopback
+    {
         return Err(AppError::PreconditionFailed(format!(
-            "Fail-closed isolation blocked outbound {provider_label} endpoint ({url_str}); set HISAB_ALLOW_LIVE_CLOUD=1 or a loopback mock endpoint"
+            "Fail-closed isolation blocked outbound {provider_label} endpoint; set HISAB_ALLOW_LIVE_CLOUD=1 or use a loopback mock endpoint"
         )));
     }
     Ok(())
+}
+
+pub(crate) fn cloud_redirect_policy(provider_label: &'static str) -> reqwest::redirect::Policy {
+    let default_policy = reqwest::redirect::Policy::default();
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if let Err(err) = ensure_cloud_url_allowed(attempt.url(), provider_label) {
+            return attempt.error(err);
+        }
+        if attempt.url().scheme() == "http"
+            && attempt.previous().iter().any(|previous| previous.scheme() == "https")
+        {
+            return attempt.error("Cloud redirect cannot downgrade HTTPS to HTTP");
+        }
+        default_policy.redirect(attempt)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
