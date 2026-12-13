@@ -1082,3 +1082,15 @@ The completed stress, lifecycle and live-cloud campaigns were carried forward. D
 The final locked Rust run passed 54 checks across the library, cloud recovery, isolation and security suites. All 49 frontend tests passed. The locked Windows x64 release cross-build passed. This build check did not install or exercise the patched app in the shared guest. The local host still emitted its existing debug-symbol stripping warning.
 
 Evidence is under `resumption/reliability-c74a4ff.W8TARU/` in `isolation-preflight.log`, `windows-readonly.json`, `shared-guest-refusal.log`, `rust-interrupted-payment-opt-in.log`, `pnpm-*.json`, `rustsec-*.json`, `transport-before.log`, `final-rust.log`, `final-frontend.log` and `windows-target-build.log`. The 650 ms limits and payroll exclusion remain in force. Large-scale and completed live-provider campaigns were not repeated.
+
+## 42. Authorized existing-guest power-loss preflight
+
+The operator authorized interruption of the existing UTM Windows guest if the workload and recovery checks passed. The read-only preflight confirmed the intended VM identity and found prior HisabX QA processes. It also found a running OneDrive client with a configured account, a mapped WebDAV share, and a default HisabX profile containing a database, WAL, local backups and a managed attachment. The profile's provenance and replaceability could not be established from the prior QA evidence. File metadata was sufficient to identify the blocker. No customer records or attachment contents were inspected.
+
+| Area | Result |
+| --- | --- |
+| Guest isolation and recovery point | **BLOCKED.** The preflight could not establish that unrelated workloads and irreplaceable data were clear. UTM listed no existing snapshot. A new snapshot or guest export was held at the safety gate, with about 11 GiB free on the Mac. The mapped share would fall outside the guest disk snapshot. [UTM snapshot coverage](https://docs.getutm.app/advanced/snapshots/) |
+| Patched Windows x64 candidate | **PASS for build and package verification.** A locked NSIS build from `9abb69c` passed archive testing and extraction. The application payload is AMD64 PE32+. Installation and runtime acceptance are **BLOCKED** by the guest preconditions. |
+| Abrupt VM power-off and simulated power loss | **BLOCKED.** No cuts or crash-recovery assertions were executed for sale, payment, edits, historical deletion, migration, backup or restore. Prior process-level evidence in §§30–32 and 41 retains its original scope. Physical hardware recovery remains pending. |
+
+The unsigned installer SHA-256 is `ea36d3150b2efd171a0adadb27c38c261ea5580c94e7e0b6934e32d480f1528e`. The extracted payload SHA-256 is `3b0e88ea1deee8d5196ce06497949a06155d37989a5ce7714ccf1196ac827f21`. Evidence is under `resumption/authorized-power-9abb69c.5zTnaW/` in `guest-preflight.json`, `guest-scope.json`, `installer-build.log`, `archive-test.log` and `SHA256SUMS.txt`. The host and guest stayed running. No guest configuration, cloud data or power-controller checks were changed. Commercial release remains **NO-GO**.
