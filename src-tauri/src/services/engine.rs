@@ -14,6 +14,7 @@ use crate::services::accounting::{
     ACC_AR, ACC_DIRECT_COST, ACC_FREIGHT_RECOVERED, ACC_OUTPUT_CGST, ACC_OUTPUT_IGST,
     ACC_OUTPUT_SGST, ACC_PRODUCTS_RECEIVED, ACC_SALES,
 };
+use crate::services::customers::{apply_customer_posting_in_tx, replace_customer_posting_in_tx};
 use crate::services::product_catalog::touch_product_usage_in_tx;
 use crate::services::{calc_line_amount_paise, parse_tx_date};
 use chrono::Utc;
@@ -617,16 +618,12 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleInput) -> AppResult<Engin
         params![total_direct_cost, gross_profit, cost_status, now, tx_id],
     )?;
 
-    let (inc_purchase, inc_paid, inc_due) =
-        sale_customer_deltas(prep.tx_type, prep.grand_total, prep.paid_amount_paise);
-    tx.execute(
-        "UPDATE customers
-         SET total_purchase_paise = total_purchase_paise + ?1,
-             total_paid_paise = total_paid_paise + ?2,
-             current_due_paise = current_due_paise + ?3,
-             updated_at = ?4
-         WHERE id = ?5",
-        params![inc_purchase, inc_paid, inc_due, now, input.customer_id],
+    apply_customer_posting_in_tx(
+        tx,
+        &input.customer_id,
+        sale_customer_deltas(prep.tx_type, prep.grand_total, prep.paid_amount_paise),
+        (0, 0, 0),
+        &now,
     )?;
 
     if prep.tx_type == "sent" {
@@ -754,39 +751,14 @@ pub fn update_sale_in_tx(tx: &Connection, input: UpdateSaleInput) -> AppResult<E
     let now = Utc::now().to_rfc3339();
     let old_items_snapshot = crate::services::ledger::load_transaction_items(tx, &tx_id)?;
 
-    // Reverse old customer summary impact, then apply new customer summary impact
-    let (old_pur, old_pd, old_due) = sale_customer_deltas(&old_ttype, old_amount, old_paid);
-    let (new_pur, new_pd, new_due) = sale_customer_deltas(prep.tx_type, prep.grand_total, prep.paid_amount_paise);
-    if old_cust_id == input.customer_id {
-        tx.execute(
-            "UPDATE customers
-             SET total_purchase_paise = total_purchase_paise + ?1,
-                 total_paid_paise = total_paid_paise + ?2,
-                 current_due_paise = current_due_paise + ?3,
-                 updated_at = ?4
-             WHERE id = ?5",
-            params![new_pur - old_pur, new_pd - old_pd, new_due - old_due, now, input.customer_id],
-        )?;
-    } else {
-        tx.execute(
-            "UPDATE customers
-             SET total_purchase_paise = total_purchase_paise - ?1,
-                 total_paid_paise = total_paid_paise - ?2,
-                 current_due_paise = current_due_paise - ?3,
-                 updated_at = ?4
-             WHERE id = ?5",
-            params![old_pur, old_pd, old_due, now, old_cust_id],
-        )?;
-        tx.execute(
-            "UPDATE customers
-             SET total_purchase_paise = total_purchase_paise + ?1,
-                 total_paid_paise = total_paid_paise + ?2,
-                 current_due_paise = current_due_paise + ?3,
-                 updated_at = ?4
-             WHERE id = ?5",
-            params![new_pur, new_pd, new_due, now, input.customer_id],
-        )?;
-    }
+    replace_customer_posting_in_tx(
+        tx,
+        &old_cust_id,
+        &input.customer_id,
+        sale_customer_deltas(&old_ttype, old_amount, old_paid),
+        sale_customer_deltas(prep.tx_type, prep.grand_total, prep.paid_amount_paise),
+        &now,
+    )?;
 
     // Update Sales Trends summary atomically (-old + new)
     if old_ttype == "sent" {
@@ -1005,10 +977,7 @@ pub fn create_adjustment_in_tx(tx: &Connection, input: CreateAdjustmentInput) ->
         ],
     )?;
 
-    tx.execute(
-        "UPDATE customers SET current_due_paise = current_due_paise + ?1, updated_at = ?2 WHERE id = ?3",
-        params![due_delta, now, input.customer_id],
-    )?;
+    apply_customer_posting_in_tx(tx, &input.customer_id, (0, 0, due_delta), (0, 0, 0), &now)?;
 
     let gl_lines = if input.direction == "receivable" {
         vec![
@@ -1165,15 +1134,7 @@ pub fn reverse_transaction_in_tx(tx: &Connection, input: ReverseTransactionInput
         (_, _, "OPENING_PAYABLE") | (_, _, "ADJ_PAYABLE") => (0, 0, amt),
         _ => (0, 0, 0),
     };
-    tx.execute(
-        "UPDATE customers
-         SET total_purchase_paise = total_purchase_paise + ?1,
-             total_paid_paise = total_paid_paise + ?2,
-             current_due_paise = current_due_paise + ?3,
-             updated_at = ?4
-         WHERE id = ?5",
-        params![dec_purchase, dec_paid, due_delta, now, cust_id],
-    )?;
+    apply_customer_posting_in_tx(tx, &cust_id, (dec_purchase, dec_paid, due_delta), (0, 0, 0), &now)?;
 
     if cat == "SALE" && ttype == "sent" {
         apply_sales_daily_delta_in_tx(tx, &orig_date, -orig_subtotal, 0, -1, 0, &now)?;

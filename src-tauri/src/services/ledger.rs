@@ -11,6 +11,7 @@ use crate::services::accounting::{
     cash_or_bank_account, post_journal_entry_in_tx, supersede_and_post_journal_for_edit_in_tx,
     JournalLineInput, PostJournalInput, ACC_AR,
 };
+use crate::services::customers::{apply_customer_posting_in_tx, replace_customer_posting_in_tx};
 use crate::services::engine::{
     ensure_customer_unlocked_in_tx, ensure_no_linked_invoice_in_tx, normalize_payment_method,
     validate_attachment_if_present,
@@ -282,19 +283,8 @@ pub fn create_payment_in_tx(
         ],
     )?;
 
-    let (paid_inc, due_delta) = if input.payment_type == "received" {
-        (input.amount_paise, -input.amount_paise)
-    } else {
-        (0, input.amount_paise)
-    };
-    conn.execute(
-        "UPDATE customers
-         SET total_paid_paise = total_paid_paise + ?1,
-             current_due_paise = current_due_paise + ?2,
-             updated_at = ?3
-         WHERE id = ?4",
-        params![paid_inc, due_delta, now, input.customer_id],
-    )?;
+    let (paid_inc, due_delta) = payment_customer_deltas(&input.payment_type, input.amount_paise);
+    apply_customer_posting_in_tx(conn, &input.customer_id, (0, paid_inc, due_delta), (0, 0, 0), &now)?;
 
     let cash_acc = cash_or_bank_account(Some(&method));
     let gl_lines = if input.payment_type == "received" {
@@ -444,34 +434,14 @@ pub fn update_payment_in_tx(
 
     let (old_paid_inc, old_due_delta) = payment_customer_deltas(&old_ttype, old_amount);
     let (new_paid_inc, new_due_delta) = payment_customer_deltas(&input.payment_type, input.amount_paise);
-
-    if old_cust_id == input.customer_id {
-        tx.execute(
-            "UPDATE customers
-             SET total_paid_paise = total_paid_paise + ?1,
-                 current_due_paise = current_due_paise + ?2,
-                 updated_at = ?3
-             WHERE id = ?4",
-            params![new_paid_inc - old_paid_inc, new_due_delta - old_due_delta, now, input.customer_id],
-        )?;
-    } else {
-        tx.execute(
-            "UPDATE customers
-             SET total_paid_paise = total_paid_paise - ?1,
-                 current_due_paise = current_due_paise - ?2,
-                 updated_at = ?3
-             WHERE id = ?4",
-            params![old_paid_inc, old_due_delta, now, old_cust_id],
-        )?;
-        tx.execute(
-            "UPDATE customers
-             SET total_paid_paise = total_paid_paise + ?1,
-                 current_due_paise = current_due_paise + ?2,
-                 updated_at = ?3
-             WHERE id = ?4",
-            params![new_paid_inc, new_due_delta, now, input.customer_id],
-        )?;
-    }
+    replace_customer_posting_in_tx(
+        tx,
+        &old_cust_id,
+        &input.customer_id,
+        (0, old_paid_inc, old_due_delta),
+        (0, new_paid_inc, new_due_delta),
+        &now,
+    )?;
 
     let updated = tx.execute(
         "UPDATE transactions

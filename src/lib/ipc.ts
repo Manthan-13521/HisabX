@@ -1824,14 +1824,23 @@ export function formatMilli(milli: number): string {
   return val.toFixed(3).replace(/\.?0+$/, "");
 }
 
+function roundPaiseProduct(value: number, multiplier: number, divisor: number): number {
+  const half = divisor / 2;
+  const adjusted = value * multiplier + half;
+  if (!Number.isSafeInteger(adjusted) && Number.isSafeInteger(value) && Number.isSafeInteger(multiplier)) {
+    return Number((BigInt(value) * BigInt(multiplier) + BigInt(half)) / BigInt(divisor));
+  }
+  return Math.floor(adjusted / divisor);
+}
+
 export function calcLineAmountPaise(qtyMilli: number, pricePaise: number): number {
   if (qtyMilli <= 0 || pricePaise <= 0) return 0;
-  return Math.floor((qtyMilli * pricePaise + 500) / 1000);
+  return roundPaiseProduct(qtyMilli, pricePaise, 1000);
 }
 
 export function calcTaxPaise(subtotalPaise: number, rateBps: number): number {
   if (subtotalPaise <= 0 || rateBps <= 0) return 0;
-  return Math.floor((subtotalPaise * rateBps + 5000) / 10000);
+  return roundPaiseProduct(subtotalPaise, rateBps, 10000);
 }
 
 export function numberToWordsIndian(paiseTotal: number): string {

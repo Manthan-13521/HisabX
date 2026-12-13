@@ -1,0 +1,8 @@
+/target/
+/artifacts/
+/coverage/
+/corpus/*
+!/corpus/backup_header/
+/corpus/backup_header/*
+!/corpus/backup_header/seed-v1
+!/corpus/backup_header/seed-v2

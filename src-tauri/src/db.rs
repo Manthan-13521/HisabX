@@ -681,18 +681,19 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                     rusqlite::params!["018_hisab_register_performance", Utc::now().to_rfc3339()],
                 )?;
             }
+            if !verify_foreign_keys(&tx)? {
+                return Err(AppError::DatabaseCorrupted(
+                    "Foreign key integrity verification failed during schema migration".into(),
+                ));
+            }
             #[cfg(test)]
             crate::crash_recovery_tests::before_commit("migration-before-commit", &tx)?;
             tx.commit()?;
             Ok(())
         })();
-        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        let restore_fk_enforcement = conn.execute_batch("PRAGMA foreign_keys = ON;");
         mig_res?;
-        if !verify_foreign_keys(conn)? {
-            return Err(AppError::DatabaseCorrupted(
-                "Foreign key integrity verification failed after schema migration".into(),
-            ));
-        }
+        restore_fk_enforcement?;
     }
 
     let final_version: i64 = conn.query_row(

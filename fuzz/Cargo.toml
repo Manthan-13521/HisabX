@@ -1,0 +1,20 @@
+[package]
+name = "hisab-integrity-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+hisab-desktop = { path = "../src-tauri" }
+libfuzzer-sys = "0.4"
+tempfile = "3"
+
+[[bin]]
+name = "backup_header"
+path = "fuzz_targets/backup_header.rs"
+test = false
+doc = false
+bench = false

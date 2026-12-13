@@ -65,7 +65,7 @@ fn ten_consecutive_same_day_backups_retain_strictly_latest_three_and_stay_restor
                 )?;
                 let entry = backup::create_backup(conn, &state.paths, None, &format!("manual_{i}"))?;
                 created_ids.push(entry.backup_id);
-                backup::apply_backup_retention(&state.paths)?;
+                assert_eq!(backup::apply_backup_retention(&state.paths)?, usize::from(i > 3));
                 Ok(())
             })
             .unwrap();
@@ -95,6 +95,35 @@ fn ten_consecutive_same_day_backups_retain_strictly_latest_three_and_stay_restor
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn combined_retention_reports_each_type_of_removed_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+    let backups: Vec<_> = (0..4).map(|_| state.with_conn(|conn| {
+        backup::create_backup(conn, &state.paths, None, "combined-counts")
+    }).unwrap()).collect();
+    let snapshot = state.paths.backups_dir.join("pre_restore_20000101T000000Z_qa");
+    fs::create_dir(&snapshot).unwrap();
+    fs::copy(Path::new(&backups[0].path).join("hisab.db"), snapshot.join("hisab.db")).unwrap();
+
+    assert_eq!(backup::enforce_managed_retention(&state.paths).unwrap(), (1, 1));
+    assert!(!snapshot.exists());
+    let regular = count_managed_dirs(&state.paths.backups_dir, "hisab_backup_");
+    assert_eq!(regular.len(), 3);
+
+    let source = state.paths.backups_dir.join(&regular[0]).join("hisab.db");
+    let snapshots: Vec<_> = (1..=4).map(|day| {
+        let path = state.paths.backups_dir.join(format!("pre_restore_2000010{day}T000000Z_qa"));
+        fs::create_dir(&path).unwrap();
+        fs::copy(&source, path.join("hisab.db")).unwrap();
+        path
+    }).collect();
+    assert_eq!(backup::apply_pre_restore_retention(&state.paths).unwrap(), 1);
+    assert!(!snapshots[0].exists());
+    assert!(snapshots[1..].iter().all(|snapshot| snapshot.is_dir()));
+    assert_eq!(count_managed_dirs(&state.paths.backups_dir, "hisab_backup_"), regular);
 }
 
 #[test]

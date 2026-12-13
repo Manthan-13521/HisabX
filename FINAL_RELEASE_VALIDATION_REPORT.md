@@ -972,3 +972,89 @@ The scoped test ran in **1.31 seconds** in a separate QA checkout. No production
 | Code signing | Remains a separate commercial requirement. |
 
 The existing kit archive matched its recorded SHA-256. The hardware checks produced no new acceptance or power-loss evidence.
+
+## 36. Step 3 property-based financial testing
+
+**Passed on the synthetic macOS QA profile. Commercial release remains NO-GO.** An independent integer-paise oracle checked **10,000 Proptest ledger scenarios with 160,000 generated business actions**. Ten 1,000-scenario shards used seeds `318100` through `318109`. The tests used the application services and SQLite schema v18. Each scenario started from a clean in-memory copy of the migrated fixture.
+
+| Check | Verified result |
+| --- | --- |
+| Ledger and financial reporting | Dashboard, customer detail, customer ledger, Sales and Payments registers, and Analysis agreed with the oracle on both sides of the March 31–April 1 IST fiscal-year boundary. The scenarios covered sales, purchases, returns, line and bill discounts, CGST/SGST and IGST, upfront and standalone payments, accrued and paid expenses, edits, reversals, direct costs and profit. All checked trial balances, SQLite integrity and foreign keys passed. |
+| Transaction identity and duplicates | Active register and ledger row IDs exactly matched expected postings. Replayed sale, payment, reversal and expense requests returned the original record. Stale edits were rejected. Two shards initially hit the expected confirmation for distinct payments with the same party, amount and date. The oracle was updated to require rejection before testing the explicit confirmation path. Both shards passed on rerun and the eight passing shards were reused. No unexplained discrepancies or duplicate postings remained. |
+| Customer resets and historical deletion | 96 additional randomized on-disk scenarios, seed `31812`, checked cutoff deletion and complete resets, including zero, receivable and payable carry-forward outcomes. The April 1 boundary record was preserved by the cutoff. The unrelated party stayed intact, and historical Dashboard, register, cash-flow and profit totals remained exact after deletion and reset. |
+| Rounding, input parsing and dates | Proptest passed 4,096 monetary cases with seed `31809`. fast-check passed 4,096 cases each for line and tax rounding, currency and quantity parsing, and Gregorian date handling with the same seed. These primitive cases are additional to the 10,000 ledger scenarios. |
+
+Step 3 extended the existing regression suite. The duplicate-confirmation result required a test correction. Step 3 introduced no new production changes. The checks used synthetic data and excluded dedicated payroll testing. No mutation campaign, security audit or completed stress campaign was run in Step 3. Previously deferred hardware and commercial gates remain pending.
+
+Execution logs and shard checkpoints are in `resumption/advanced-integrity`, including `step3-campaign.log`, `step3-retry.log` and `step3-fast-check.log`. The property sources are `src-tauri/tests/production_integrity.rs` and `tests/production-integrity.test.ts`.
+
+## 37. Step 4 mutation testing
+
+**Commercial release remains NO-GO.** Cargo Mutants 27.1.0 ran against the Schema v18 working revision in disposable source copies. The campaign selected 56 new mutations across financial calculations, posting validation, balance updates, reversals, historical cleanup, carry-forward, local and R2 retention, and migration rollback. The tests used synthetic SQLite fixtures and loopback provider mocks. Three initial runs used independent build targets in parallel. The financial reruns used a reduced case count for the property suite.
+
+| Scope | Selected | Detected after retest | Equivalent | Surviving | Timed out | Unviable |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Financial formulas, validation, posting, payments and reversals | 35 | 35 | 0 | 0 | 0 | 0 |
+| Historical cleanup, carry-forward, local retention and migration rollback | 17 | 13 | 4 | 0 | 0 | 0 |
+| Cloudflare R2 verified-list and retention outcomes | 4 | 4 | 0 | 0 | 0 | 0 |
+| **Total** | **56** | **52** | **4** | **0** | **0** | **0** |
+
+The initial tests caught 22 mutations. Regression checks caught 30 more after investigation. The detection rate was **100% of the 52 selected non-equivalent mutations**, meeting the 95% target for this sample. The raw detection share was 52 of 56, or 92.86%. The eight-file candidate inventory contained 7,544 candidates. The other 7,488 were untested in Step 4, including eight already exercised in the earlier pilot. This score applies to the selected behavior changes.
+
+The new checks cover exact discount and payment limits, invalid GST combinations, negative values, journal balance and sequence preservation, zero-revenue margins, incomplete historical costing, signed reversal amounts and lifetime counters, payment transfers between parties, and rejection of edits after reversal. Cleanup checks reconcile both sides of the cutoff, preserve split reversal pairs, and verify audit scope. Backup checks cover returned deletion counts for regular and pre-restore generations, and preservation of old R2 backups when a new upload has not appeared in the verified listing.
+
+Four mutations were equivalent for valid datasets. Two early retention filters still exclude symlinks, and candidate verification independently rejects any extra non-directory entries. The cutoff guard can cause an extra scan whose results cannot split a reversal pair when all eligible entries are in scope or when the scope is empty. An inclusive opening-sign comparison is equivalent once zero is excluded by the surrounding guard.
+
+One concurrent baseline run hit a dataset-lock conflict in the pre-restore test. The same test passed alone, and the scored local runs used serial tests and a direct pre-restore retention fixture. Step 4 changed regression tests only. Completed stress and live-cloud campaigns, dedicated payroll, and external release gates remained outside this stage.
+
+Use `resumption/advanced-integrity/step4/summary.json` for per-mutant outcomes, `equivalent.txt` for the equivalence decisions, `unselected.txt` for untested candidates and the `mutants.out` directories for baseline, build and test logs.
+
+## 38. Step 5 accounting and software reliability
+
+**Commercial release remains NO-GO.** The audit used the current Schema v18 working revision and synthetic data. It reused the completed fiscal, property, mutation, stress, restart and live cloud evidence. Dedicated Payroll and attendance testing remained excluded. Cybersecurity auditing and restricted testing were deferred.
+
+| Scope | Evidence |
+| --- | --- |
+| Accounting and financial reports | Traced sale, purchase, return, payment, expense and reversal posting through customer balances, journals, Sales, Payments, Dashboard and Analysis. The targeted post-fix suite compared customer balances, registers and report totals with the existing integer-paise oracle. Historical cutoff, carry-forward, and exact GST, discount and rounding evidence remained in §§36–37. |
+| Atomicity, concurrency and duplicates | The existing injected item failure and eight-connection same-key retry were rerun because the write path changed. Two independent SQLite writers editing one payment revision produced one commit and one stale-revision conflict. A separate WAL interleaving committed a writer between snapshot reads and confirmed that the report cache discarded the stale snapshot and returned the new amount. |
+| Migration and restore | Reviewed the pre-migration snapshot, parity checks, foreign-key validation before schema commit, restore ownership and resumable publication, and cleanup-generation checks. Existing migration rollback and process-crash evidence was reused. The edit integration regression passed. A new local backup and fresh restore preserved the exact pre-rejection balance and passed SQLite integrity and foreign-key checks. |
+| IPC boundary | Refreshed the source inventory for 127 registered commands, 18 migrations, 48 table definitions and 44 Rust files. Followed the affected write commands from session validation through transaction execution and error serialization. The customer command returned `VALIDATION_ERROR` for an out-of-range opening and wrote no customer row. Earlier evidence covers 97 IPC success paths. Individual conditional branches remain limited to their recorded coverage. |
+| Archive fuzz and synchronization tools | Prior evidence for the unchanged encrypted archive-header parser includes a Cargo Fuzz run of 100,000 inputs with zero crashes. Its bounded coverage run completed in 51 seconds. AddressSanitizer linking or startup failed on this Apple Silicon toolchain, so that run used coverage instrumentation without AddressSanitizer. Loom was inapplicable to the tested SQLite WAL transactions and OS file locks. The new interleaving checks used real SQLite connections. |
+
+Three baseline reproductions failed and passed after the fixes. SQLite promoted an overflowing customer balance to `REAL` and committed the sale. A large payment-direction edit overflowed while calculating the difference, despite the correct resulting balance fitting in a signed integer. A minimum signed opening balance failed during storage rather than returning validation. Customer posting changes now compute and range-check the final amounts in wider integers within the existing write transaction. Unrepresentable changes roll back, and the opening-balance path rejects an unrepresentable magnitude up front. The new guard applies to sale and payment posting and edits, adjustments and reversals. It uses a primary-key lookup inside each existing write transaction. No schema or report-query changes were needed. [SQLite arithmetic rules](https://sqlite.org/lang_expr.html#operators_and_parse_affecting_attributes)
+
+The aggregate limits of very large multi-party datasets and automatic recovery of previously rounded values remain outside the verified per-customer boundary. The accepted Payments and Entry limit remains **650 ms**. These tests did not remeasure the performance limit. Deferred gates remain native Windows x64 acceptance, abrupt disposable VM power-off, physical power-loss recovery, live Drive quota rejection, code signing and the business pilot.
+
+See `resumption/advanced-integrity/step5-source-inventory.json`, `step5-baseline-repro.log`, `step5-fixed-boundaries.log`, `step5-command-cache.log`, `step5-correctness-final.log`, `step5-entry-edit-existing.log` `step5-boundary-restore.log`, `step5-revision-race.log` and `fuzz-coverage.log`.
+
+## 39. Step 6 permanent integrity skill and regression gates
+
+The repository-local [HisabX production integrity skill](.agents/skills/hisabx-production-integrity/SKILL.md) is required by [AGENTS.md](AGENTS.md) for changes to financial logic, postings, reports, cleanup, migrations, backup and restore. It requires an affected baseline and verified post-change results, exact integer-paise oracles, relevant property, mutation and regression checks, and evidence in this report. It preserves atomicity, historical balances, deletion and retention rules, the approved 650 ms limits, and Windows 10/11 x64 deployment.
+
+The [GitHub Actions workflow](.github/workflows/production-integrity.yml) configures a bounded gate for pull requests and pushes to main. It builds the frontend and runs the existing fast-check, Playwright, Rust integrity, migration rollback and local-retention checks. The Rust lane uses 64 configurable property cases and serial execution for the local restore tests. The workflow has read-only repository permission and contains no packaging or publishing steps. Step 6 added no dependencies or application runtime work.
+
+Local verification passed skill metadata and repository links, workflow linting, the frontend build, three fast-check properties, one Playwright workflow, and 25 Rust tests. GitHub-hosted execution awaits the Step 7 push. The full stress, mutation, cloud and lifecycle campaigns were reused. See `resumption/advanced-integrity/step6-integrity-gate.log`, `step6-skill-lint.log` and `step6-workflow-lint.log`.
+
+**Commercial release remains NO-GO.** Cybersecurity auditing, native Intel/AMD Windows acceptance, disposable VM power-off, and authorized physical power-loss recovery remain deferred. Live Drive quota rejection, code signing, and the controlled business pilot remain pending.
+
+## 40. Step 7 final validation
+
+**Commercial release remains NO-GO.** This pass covers the scope of the advanced integrity campaign against the Schema v18 changes based on `60f9f44`.
+
+| Check | Fresh evidence |
+| --- | --- |
+| Three amount-boundary fixes | An out-of-range sale returned validation and preserved the integer balance, original transaction and journal through a fresh backup restore. Editing a receipt of 5,000,000,000,000,000,000 paise into a disbursement preserved the exact positive due and zero paid total. A minimum signed opening balance returned validation through both the service and the authorized command, with no new customer row. |
+| Rust and financial regressions | The bounded gate passed 18 integrity tests and seven retention tests. A seeded integrity recheck with `PROPTEST_CASES=128` and `PROPTEST_RNG_SEED=318109` passed all 18 again. The monetary and cutoff properties retain their own configurations. Two targeted unit tests covered the opening-balance IPC error and WAL cache retry. Seven additional checks covered Entry edit parity, four transaction regressions, mocked remote retention and register-search parity. |
+| Frontend | Production build passed. Vitest passed 49 tests across four files, including three fast-check properties at 4,096 runs each with seed 31809. The Chromium Playwright regression checked the displayed total for a large fractional sale. |
+| Permanent integrity skill and workflow | Skill metadata and relative file links passed. Actionlint passed. The gate applies to pull requests and pushes to main, with read-only permissions and pinned action revisions. The frontend gate also passed locally on Node 22. Development dependencies and the separate fuzz crate stay outside release dependencies. The hosted result is recorded under [GitHub Actions for main](https://github.com/Manthan-13521/HisabX/actions/workflows/production-integrity.yml?query=branch%3Amain). |
+| Performance and storage | A 10,000-record macOS ARM64 synthetic first-read smoke measured 3.815 ms for Payments party search, 8.168 ms for Payments wildcard and 40.549 ms for Entry. This small fixture used the existing timed queries, whose 650 ms limits and earlier 3-million-record evidence are retained. Source review found no new schema objects, persisted columns or extra committed posting rows. The amount guard adds one primary-key lookup per affected customer per write transaction. The frontend uses BigInt for unsafe intermediate products. The migration moves the existing foreign-key check before commit. Full write cost and long-run database growth were beyond the measurements of this pass. |
+
+The locked cross-build produced `Hisab_1.0.0_x64-setup.exe`. The NSIS archive passed its integrity check and its payload is AMD64 PE32+. Installer SHA-256 is `66f041e1922ffad415d7ae448817a83fab0cfcf2c65ddd0a7113cdc8fd14aa4e`. Extracted and installed payload SHA-256 is `15d4fba51420efce609d0dccc397c84b3dad2e4689d60e3128377fe857912cfd`. The first build used a stale QA-manifest cache entry. Refreshing the build-script cache resolved the link error without source edits. The initial Windows hash check referenced the raw Cargo binary. The repeat used the independently extracted payload to account for the NSIS bundle marker.
+
+The installed payload passed three focused UI cases in the Windows 11 ARM guest under x64 emulation. Fresh Schema v18 setup and PIN replacement passed. The synthetic opening and sale produced 18,590 paise due. A 2,555-paise receipt left 16,035 paise due. Six register queries preserved the ledger. The wrong restore PIN preserved the later state, and the correct PIN restored the saved ledger exactly. The final fixture contained one customer, three transactions and six journal lines, with SQLite integrity and foreign-key checks passing and zero browser errors.
+
+Cargo Mutants 27.1.0 rechecked 15 changes in a disposable source copy after a passing unmutated baseline. All seven compilable mutations of the arithmetic, range guard, party branch and opening-balance branch were caught. Eight generated return replacements failed to compile. No survivors or timeouts were recorded. The earlier red/green evidence covers the three original defects, including the checked absolute-value path. The wider Step 4 score remains scoped to its original sample. See `step7-mutation-results.log` and `step7-mutation-results/mutants.out/outcomes.json`.
+
+Local evidence is under `resumption/advanced-integrity` in `step7-affected-regressions.log`, `step7-read-performance-smoke.log`, `step7-windows-build-retry.log`, `step7-install-result.json`, `step7-windows-fresh.json` and `step7-windows-query.json`.
+
+The completed stress, lifecycle and live-cloud campaigns were carried forward. Dedicated payroll and attendance remained excluded. Cybersecurity auditing, native Intel/AMD Windows acceptance, abrupt disposable VM power-off, physical power-loss recovery, live Drive quota rejection, code signing and the business pilot remain pending.

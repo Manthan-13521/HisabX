@@ -18,6 +18,53 @@ use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension, 
 use std::collections::HashMap;
 use uuid::Uuid;
 
+pub(crate) fn apply_customer_posting_in_tx(
+    conn: &Connection,
+    customer_id: &str,
+    posting: (i64, i64, i64),
+    previous: (i64, i64, i64),
+    now: &str,
+) -> AppResult<()> {
+    let (purchase, paid, due): (i64, i64, i64) = conn.query_row(
+        "SELECT total_purchase_paise, total_paid_paise, current_due_paise FROM customers WHERE id = ?1",
+        [customer_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let checked_amount = |balance: i64, added: i64, removed: i64| {
+        let total = i128::from(balance) + i128::from(added) - i128::from(removed);
+        i64::try_from(total).ok().filter(|amount| *amount != i64::MIN)
+            .ok_or_else(|| AppError::Validation("Customer balance or posting total is out of range".into()))
+    };
+    conn.execute(
+        "UPDATE customers
+         SET total_purchase_paise = ?1, total_paid_paise = ?2, current_due_paise = ?3, updated_at = ?4
+         WHERE id = ?5",
+        params![
+            checked_amount(purchase, posting.0, previous.0)?,
+            checked_amount(paid, posting.1, previous.1)?,
+            checked_amount(due, posting.2, previous.2)?,
+            now,
+            customer_id,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn replace_customer_posting_in_tx(
+    conn: &Connection,
+    old_customer: &str,
+    new_customer: &str,
+    old_posting: (i64, i64, i64),
+    new_posting: (i64, i64, i64),
+    now: &str,
+) -> AppResult<()> {
+    if old_customer == new_customer {
+        return apply_customer_posting_in_tx(conn, new_customer, new_posting, old_posting, now);
+    }
+    apply_customer_posting_in_tx(conn, old_customer, (0, 0, 0), old_posting, now)?;
+    apply_customer_posting_in_tx(conn, new_customer, new_posting, (0, 0, 0), now)
+}
+
 pub fn build_customer_where_clause(
     filter: &CustomerListFilter,
 ) -> AppResult<(String, Vec<SqlValue>)> {
@@ -329,6 +376,8 @@ pub fn create_customer_in_tx(conn: &Connection, input: CreateCustomerInput) -> A
     let address: String = input.address.unwrap_or_default().trim().chars().take(500).collect();
     let notes: String = input.notes.unwrap_or_default().trim().chars().take(500).collect();
     let opening_balance_paise = input.opening_balance_paise.unwrap_or(0);
+    let opening_magnitude = opening_balance_paise.checked_abs()
+        .ok_or_else(|| AppError::Validation("Opening balance is out of range".into()))?;
 
     let dup: Option<String> = conn
         .query_row(
@@ -376,7 +425,7 @@ pub fn create_customer_in_tx(conn: &Connection, input: CreateCustomerInput) -> A
         let (op_date, op_epoch) = parse_tx_date(input.opening_date.as_deref())?;
         crate::services::ensure_date_not_in_closed_period(conn, &op_date)?;
         let tx_id = Uuid::new_v4().to_string();
-        let abs_amt = opening_balance_paise.abs();
+        let abs_amt = opening_magnitude;
         let doc_kind = if opening_balance_paise > 0 {
             "OPENING_RECEIVABLE"
         } else {

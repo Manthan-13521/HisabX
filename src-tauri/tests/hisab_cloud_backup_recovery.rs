@@ -66,6 +66,8 @@ struct MockCloudServerState {
     // Failure injection controls
     drive_fail_mode: Option<String>, // "quota", "auth_expired", "corrupt_sha", "network_500"
     r2_fail_mode: Option<String>,    // "auth_expired", "network_500", "corrupt_size"
+    r2_hide_next_upload_from_listing: bool,
+    r2_hidden_list_key: Option<String>,
     drive_refresh_should_fail: bool,
     r2_require_sigv4: bool,
     list_page_size: Option<usize>,
@@ -489,7 +491,9 @@ fn handle_http_connection(
 
     if method == "GET" && key_part.is_empty() && query.get("list-type").map(String::as_str) == Some("2") {
         let prefix = query.get("prefix").cloned().unwrap_or_default();
-        let objects: Vec<_> = st.r2_objects.values().filter(|obj| obj.key.starts_with(&prefix)).collect();
+        let objects: Vec<_> = st.r2_objects.values().filter(|obj| {
+            obj.key.starts_with(&prefix) && Some(obj.key.as_str()) != st.r2_hidden_list_key.as_deref()
+        }).collect();
         let offset = query.get("continuation-token")
             .and_then(|value| value.strip_prefix("page+"))
             .and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
@@ -519,6 +523,10 @@ fn handle_http_connection(
                 if k.starts_with("x-amz-meta-") {
                     meta.insert(k.clone(), v.clone());
                 }
+            }
+            if st.r2_hide_next_upload_from_listing && key_part.ends_with(".hisab.enc") {
+                st.r2_hidden_list_key = Some(key_part.to_string());
+                st.r2_hide_next_upload_from_listing = false;
             }
             st.r2_objects.insert(
                 key_part.to_string(),
@@ -744,6 +752,7 @@ fn ten_consecutive_dual_cloud_backups_keep_strictly_two_per_provider_and_preserv
         assert!(res.r2_result.as_ref().unwrap().success);
         assert_eq!(res.google_result.as_ref().unwrap().active_count, (i as usize).min(2));
         assert_eq!(res.r2_result.as_ref().unwrap().active_count, (i as usize).min(2));
+        assert_eq!(res.r2_result.as_ref().unwrap().rotated_deleted_count, usize::from(i > 2));
         uploaded_ids.push(res.backup_id.unwrap());
         thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -792,6 +801,31 @@ fn ten_consecutive_dual_cloud_backups_keep_strictly_two_per_provider_and_preserv
         })
         .count();
     assert_eq!(local_count, 3, "Local retention must stay 3");
+
+    assert_r2_upload_missing_from_listing_does_not_rotate_prior_verified_backups();
+}
+
+fn assert_r2_upload_missing_from_listing_does_not_rotate_prior_verified_backups() {
+    let mock = MockCloudServer::start(MockCloudServerState::default());
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) = setup_connected_state(dir.path(), &mock.base_url, "SyntheticPortableQA#2030");
+    for _ in 0..2 {
+        let result = sync::run_cloud_sync(&state, true, None, "manual").unwrap();
+        assert!(result.r2_result.unwrap().success);
+    }
+    let before = mock.state.lock().unwrap().r2_objects.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(before.len(), 2);
+    mock.state.lock().unwrap().r2_hide_next_upload_from_listing = true;
+
+    let result = sync::run_cloud_sync(&state, true, None, "manual").unwrap().r2_result.unwrap();
+    assert!(!result.success);
+    assert_eq!(result.rotated_deleted_count, 0);
+    let provider = mock.state.lock().unwrap();
+    for key in &before {
+        assert!(provider.r2_objects.contains_key(key));
+    }
+    let hidden = provider.r2_hidden_list_key.as_ref().unwrap();
+    assert!(provider.r2_objects.contains_key(hidden));
 }
 
 #[test]

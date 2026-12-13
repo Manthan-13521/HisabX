@@ -64,4 +64,5 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 tauri = { version = "2", features = ["test"] }

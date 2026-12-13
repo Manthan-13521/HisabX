@@ -1,0 +1,40 @@
+name: HisabX production integrity
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  integrity:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      HISAB_FAIL_CLOSED_ISOLATION: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+      - name: Install frontend test dependencies
+        run: |
+          npm install --global pnpm@11.10.0
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install chromium
+      - name: Build frontend and check accounting UI
+        run: |
+          pnpm build
+          pnpm test:integrity
+      - name: Check ledger, migration rollback and local retention
+        env:
+          HISAB_SECRET_BACKEND: memory
+          PROPTEST_CASES: "64"
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 test --manifest-path src-tauri/Cargo.toml --release --locked \
+            --test production_integrity --test hisab_backup_retention -- --test-threads=1

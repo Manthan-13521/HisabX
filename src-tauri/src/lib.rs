@@ -2442,6 +2442,41 @@ mod privileged_command_tests {
     use std::sync::Arc;
 
     #[test]
+    fn authorized_customer_command_returns_validation_for_out_of_range_opening() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = AppState::initialize_with_secrets(
+            temp.path().to_owned(),
+            Arc::new(MemorySecretStore::new()),
+        ).unwrap();
+        let password = "synthetic-ipc-fixture";
+        let token = state.with_conn(|conn| {
+            conn.execute(
+                "UPDATE auth_account SET password_hash = ?1, must_change_password = 0 WHERE username = 'business'",
+                [auth::hash_password(password)?],
+            )?;
+            Ok(auth::login(conn, "business", password.into())?.token)
+        }).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let error = cmd_create_customer(token, CreateCustomerInput {
+            name: "Synthetic IPC party".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+            notes: None,
+            opening_balance_paise: Some(i64::MIN),
+            opening_date: Some("2026-04-01".into()),
+        }, app.state()).unwrap_err();
+        let error: serde_json::Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(error["code"], "VALIDATION_ERROR");
+        let count = app.state::<AppState>().with_conn(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM customers", [], |row| row.get::<_, i64>(0))?)
+        }).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
     fn command_handlers_reject_unauthenticated_cleanup_and_payment_confirmation() {
         let temp = tempfile::tempdir().unwrap();
         let state = AppState::initialize_with_secrets(

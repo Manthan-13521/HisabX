@@ -783,6 +783,33 @@ mod read_cache_tests {
     use super::*;
 
     #[test]
+    fn report_cache_retries_when_another_connection_commits_during_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache-fixture.db");
+        let reader = crate::db::open_connection(&path).unwrap();
+        let writer = crate::db::open_existing_connection(&path).unwrap();
+        reader.execute_batch("CREATE TABLE totals (paise INTEGER); INSERT INTO totals VALUES (700);").unwrap();
+        let mut cache = SnapshotCache::<Option<i64>>::default();
+        let mut reads = 0;
+        let current = cache.read(&reader, reader.total_changes(), |snapshot, cached| {
+            let value = snapshot.query_row("SELECT paise FROM totals", [], |row| row.get::<_, i64>(0))?;
+            reads += 1;
+            if reads == 1 {
+                assert_eq!(value, 700);
+                writer.execute("UPDATE totals SET paise = 925", [])?;
+                let same_snapshot: i64 = snapshot.query_row("SELECT paise FROM totals", [], |row| row.get(0))?;
+                assert_eq!(same_snapshot, 700);
+            }
+            *cached = Some(value);
+            Ok(value)
+        }).unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(current, 925);
+        assert!(cache.revision.is_none());
+        assert!(cache.data.is_none());
+    }
+
+    #[test]
     fn cached_payment_totals_and_health_counts_follow_writes_and_restore() {
         let root = tempfile::tempdir().unwrap();
         let state = AppState::initialize_with_secrets(
