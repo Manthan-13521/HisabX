@@ -10,7 +10,7 @@ use crate::models::{
     BusinessProfile, CustomerFinancials, CustomerHistoryExportFilter, CustomerRecord, ExportResult,
 };
 use crate::services::business::get_business_profile;
-use crate::services::customers::get_customer_detail;
+use crate::services::customers::get_customer_workspace_detail;
 use crate::services::exports::friendly_tx_label_ext;
 use crate::services::pdf::{wrap_text, PdfFont};
 use crate::services::report_layout::{ReportPdf, LEFT};
@@ -350,7 +350,7 @@ pub(crate) fn build_customer_history_report(
         return Err(AppError::Validation("Customer ID is required".into()));
     }
 
-    let detail = get_customer_detail(conn, cid)?;
+    let (detail, active_posting_count) = get_customer_workspace_detail(conn, cid)?;
     let business = get_business_profile(conn)?;
     let all_time_financials = detail.financials;
 
@@ -426,20 +426,27 @@ pub(crate) fn build_customer_history_report(
     }
     let where_sql = format!("WHERE {}", clauses.join(" AND "));
 
-    let rev_count_sql = format!(
-        "SELECT COUNT(*) FROM transactions t WHERE t.customer_id = ?1 AND (t.is_reversed = 1 OR t.doc_kind = 'REVERSAL'){}{}",
-        if start_ms.is_some() { " AND t.tx_date_epoch_ms >= ?2" } else { "" },
-        match (start_ms, end_ms) {
-            (Some(_), Some(_)) => " AND t.tx_date_epoch_ms < ?3",
-            (None, Some(_)) => " AND t.tx_date_epoch_ms < ?2",
-            _ => "",
-        }
-    );
-    let excluded_reversed_count: i64 = conn.query_row(
-        &rev_count_sql,
-        rusqlite::params_from_iter(bind_vals.iter()),
-        |r| r.get(0),
-    )?;
+    let excluded_reversed_count = if start_ms.is_none() && end_ms.is_none() {
+        // The chronological index covers the all-time count. The projection
+        // and ledger rows come from the same report snapshot.
+        let all_postings: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM transactions INDEXED BY idx_tx_cust_date WHERE customer_id = ?1",
+            [cid],
+            |r| r.get(0),
+        )?;
+        all_postings - active_posting_count
+    } else {
+        let rev_count_sql = format!(
+            "SELECT COUNT(*) FROM transactions t WHERE t.customer_id = ?1 AND (t.is_reversed = 1 OR t.doc_kind = 'REVERSAL'){}{}",
+            if start_ms.is_some() { " AND t.tx_date_epoch_ms >= ?2" } else { "" },
+            match (start_ms, end_ms) {
+                (Some(_), Some(_)) => " AND t.tx_date_epoch_ms < ?3",
+                (None, Some(_)) => " AND t.tx_date_epoch_ms < ?2",
+                _ => "",
+            }
+        );
+        conn.query_row(&rev_count_sql, rusqlite::params_from_iter(bind_vals.iter()), |r| r.get(0))?
+    };
 
     let ledger_sql = format!(
         "SELECT t.id, t.tx_date, t.category, t.transaction_type, t.doc_kind,
@@ -1833,7 +1840,46 @@ pub(crate) fn build_customer_history_workbook(
 
 #[cfg(test)]
 mod tests {
-    use super::build_balance_settlement_note;
+    use super::*;
+
+    #[test]
+    fn customer_export_counts_reversals_in_full_and_dated_statements() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::db::DbPaths::from_data_dir(temp.path().join("profile")).unwrap();
+        let mut conn = crate::db::open_connection(&paths.db_path).unwrap();
+        crate::db::run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
+        crate::db::seed_defaults(&conn, "unused").unwrap();
+        conn.execute(
+            "INSERT INTO customers(id,name,name_lower,created_at,created_at_epoch_ms,updated_at)
+             VALUES('party','Statement Party','statement party','2026-04-01',0,'2026-04-01')",
+            [],
+        ).unwrap();
+        for (id, date, doc, reversed) in [
+            ("active", "2026-04-01", "SALE", false),
+            ("original", "2026-04-01", "SALE", true),
+            ("correction", "2026-04-02", "REVERSAL", false),
+        ] {
+            conn.execute(
+                "INSERT INTO transactions(id,customer_id,tx_date,tx_date_epoch_ms,category,transaction_type,
+                    amount_paise,doc_kind,is_reversed,created_at,updated_at)
+                 VALUES (?1,'party',?2,?3,'SALE','sent',1001,?4,?5,?2,?2)",
+                params![id, date, ist_start_of_day_epoch_ms(date).unwrap(), doc, reversed],
+            ).unwrap();
+        }
+        let filter = CustomerHistoryExportFilter { customer_id: "party".into(), ..Default::default() };
+        let full = build_customer_history_report(&conn, &filter).unwrap();
+        assert_eq!(full.excluded_reversed_count, 2);
+        assert_eq!(full.ledger_entries.len(), 1);
+        assert_eq!(full.all_time_financials.product_sent_paise, 1001);
+        assert_eq!(full.closing_balance_paise, 1001);
+        let dated = build_customer_history_report(&conn, &CustomerHistoryExportFilter {
+            start_date: Some("2026-04-01".into()),
+            end_date: Some("2026-04-01".into()),
+            ..filter
+        }).unwrap();
+        assert_eq!(dated.excluded_reversed_count, 1);
+        assert_eq!(dated.closing_balance_paise, full.closing_balance_paise);
+    }
 
     #[test]
     fn settlement_note_formats_receivable_payable_and_zero() {
