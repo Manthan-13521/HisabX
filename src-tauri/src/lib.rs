@@ -4,6 +4,7 @@
 pub mod qa_trace;
 
 mod attachment_compression;
+mod command_dispatch;
 pub mod auth;
 pub mod backup;
 pub mod cloud;
@@ -11,6 +12,7 @@ pub mod dataset_lock;
 pub mod db;
 pub mod error;
 pub mod models;
+mod search_projection;
 pub mod services;
 pub mod shortcuts;
 pub mod single_instance;
@@ -26,7 +28,7 @@ use crate::services::{
 };
 use crate::state::AppState;
 use std::path::PathBuf;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // HEALTH & AUTH
@@ -181,10 +183,7 @@ fn cmd_list_customers(
     state: tauri::State<AppState>,
 ) -> Result<PaginatedResponse<CustomerRecord>, String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            customers::list_customers(conn, &filter)
-        })
+        .with_authorized_reader(&token, |conn| customers::list_customers(conn, &filter))
         .map_err(|e| e.to_ipc_string())
 }
 
@@ -223,9 +222,21 @@ fn cmd_get_customer_detail(
     state: tauri::State<AppState>,
 ) -> Result<CustomerDetailResponse, String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            customers::get_customer_detail(conn, &customer_id)
+        .with_authorized_reader(&token, |conn| customers::get_customer_detail(conn, &customer_id))
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_customer_workspace(
+    token: String,
+    customer_id: String,
+    state: tauri::State<AppState>,
+) -> Result<CustomerWorkspace, String> {
+    state
+        .with_authorized_reader(&token, |conn| {
+            let (detail, active_count) = customers::get_customer_workspace_detail(conn, &customer_id)?;
+            let ledger = ledger::first_customer_workspace_page(conn, customer_id, active_count)?;
+            Ok(CustomerWorkspace { detail, ledger })
         })
         .map_err(|e| e.to_ipc_string())
 }
@@ -329,10 +340,7 @@ fn cmd_get_entry_activity(
     state: tauri::State<AppState>,
 ) -> Result<EntryActivityResponse, String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            ledger::get_entry_activity(conn, &filter.unwrap_or_default())
-        })
+        .with_authorized_reader(&token, |conn| ledger::read_entry_activity(conn, &filter.unwrap_or_default()))
         .map_err(|e| e.to_ipc_string())
 }
 
@@ -343,10 +351,7 @@ fn cmd_list_transactions(
     state: tauri::State<AppState>,
 ) -> Result<PaginatedResponse<TransactionRecord>, String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            ledger::list_transactions(conn, &filter)
-        })
+        .with_ledger_reader(&token, |conn| ledger::list_transactions(conn, &filter))
         .map_err(|e| e.to_ipc_string())
 }
 
@@ -357,10 +362,7 @@ fn cmd_list_sales_register(
     state: tauri::State<AppState>,
 ) -> Result<SalesRegisterResponse, String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            ledger::list_sales_register(conn, &filter)
-        })
+        .with_sales_reader(&token, |conn| ledger::list_sales_register_in_authorized_snapshot(conn, &filter))
         .map_err(|e| e.to_ipc_string())
 }
 
@@ -371,7 +373,7 @@ fn cmd_list_payments(
     state: tauri::State<AppState>,
 ) -> Result<PaymentsPageResponse, String> {
     state
-        .read_payments(&token, &filter)
+        .with_register_reader(&token, |conn| ledger::list_payments_in_authorized_snapshot(conn, &filter))
         .map_err(|e| e.to_ipc_string())
 }
 
@@ -755,10 +757,7 @@ fn cmd_get_analysis(
     state: tauri::State<AppState>,
 ) -> Result<AnalysisResponse, String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            analytics::get_analysis(conn, &filter.unwrap_or_default())
-        })
+        .with_report_reader(&token, |conn| analytics::get_analysis(conn, &filter.unwrap_or_default()))
         .map_err(|e| e.to_ipc_string())
 }
 
@@ -769,10 +768,7 @@ fn cmd_get_sales_trends(
     state: tauri::State<AppState>,
 ) -> Result<SalesTrendsResponse, String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            analytics::get_sales_trends(conn, &granularity)
-        })
+        .with_report_reader(&token, |conn| analytics::get_sales_trends(conn, &granularity))
         .map_err(|e| e.to_ipc_string())
 }
 
@@ -783,10 +779,7 @@ fn cmd_get_trial_balance(
     state: tauri::State<AppState>,
 ) -> Result<accounting::TrialBalanceResponse, String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            accounting::get_trial_balance(conn, as_of_date.as_deref())
-        })
+        .with_report_reader(&token, |conn| accounting::get_trial_balance(conn, as_of_date.as_deref()))
         .map_err(|e| e.to_ipc_string())
 }
 
@@ -795,23 +788,19 @@ fn cmd_get_trial_balance(
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tauri::command]
-async fn cmd_store_attachment_base64(
+fn cmd_store_attachment_base64(
     token: String,
     filename: String,
     base64_data: String,
     keep_original: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<AttachmentInfo, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        state.with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            storage::store_attachment_from_base64(conn, &state.paths, &filename, &base64_data, keep_original.unwrap_or(false))
-        })
-        .map_err(|e| e.to_ipc_string())
+    let state = app.state::<AppState>();
+    state.with_conn(|conn| {
+        auth::require_session(conn, &token)?;
+        storage::store_attachment_from_base64(conn, &state.paths, &filename, &base64_data, keep_original.unwrap_or(false))
     })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    .map_err(|e| e.to_ipc_string())
 }
 
 #[tauri::command]
@@ -853,44 +842,57 @@ fn cmd_resolve_attachment_path(
 // BACKUP, RESTORE, DIAGNOSTICS & SHORTCUTS
 // ═══════════════════════════════════════════════════════════════════════════
 
+fn report_backup_phase(
+    app: &tauri::AppHandle,
+    operation: &'static str,
+    started: std::time::Instant,
+    phase: &'static str,
+) {
+    if let Err(error) = app.emit("hisab-backup-progress", serde_json::json!({
+        "operation": operation, "phase": phase, "elapsedMs": started.elapsed().as_millis()
+    })) {
+        tracing::debug!(%error, "Backup phase could not be delivered to the window");
+    }
+}
+
 #[tauri::command]
 fn cmd_create_backup(
     token: String,
     custom_dir: Option<String>,
     label: Option<String>,
     state: tauri::State<AppState>,
+    app: tauri::AppHandle,
 ) -> Result<BackupEntry, String> {
-    let _bkp_guard = state
-        .backup_lock
-        .lock()
-        .map_err(|_| error::AppError::Internal("Backup lock poisoned".into()).to_ipc_string())?;
-    state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            let dir_path = custom_dir
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
-            let entry = backup::create_backup(
-                conn,
-                &state.paths,
-                dir_path.as_deref(),
-                label.as_deref().unwrap_or("manual"),
-            )?;
-            let is_managed_dir = dir_path
-                .as_deref()
-                .map(|p| {
-                    std::fs::canonicalize(p).ok()
-                        == std::fs::canonicalize(&state.paths.backups_dir).ok()
-                })
-                .unwrap_or(true);
-            if is_managed_dir {
-                let _ = backup::enforce_managed_retention(&state.paths);
-            }
-            Ok(entry)
-        })
-        .map_err(|e| e.to_ipc_string())
+    let started = std::time::Instant::now();
+    let phase = |stage| report_backup_phase(&app, "backup", started, stage);
+    phase("Waiting for backup access");
+    let _maintenance = state.maintenance_lock.lock()
+        .map_err(|_| AppError::Internal("Maintenance lock poisoned".into()).to_ipc_string())?;
+    let _backup = state.backup_lock.lock()
+        .map_err(|_| AppError::Internal("Backup lock poisoned".into()).to_ipc_string())?;
+    state.with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    let dir_path = custom_dir.as_deref().map(str::trim)
+        .filter(|s| !s.is_empty()).map(PathBuf::from);
+    let source = state.open_snapshot_source().map_err(|e| e.to_ipc_string())?;
+    let entry = backup::create_backup_with_progress(
+        &source,
+        &state.paths,
+        dir_path.as_deref(),
+        label.as_deref().unwrap_or("manual"),
+        true,
+        &phase,
+    ).map_err(|e| e.to_ipc_string())?;
+    let is_managed_dir = dir_path.as_deref().map(|p|
+        std::fs::canonicalize(p).ok() == std::fs::canonicalize(&state.paths.backups_dir).ok()
+    ).unwrap_or(true);
+    if is_managed_dir {
+        phase("Checking backup retention");
+        if let Err(error) = backup::enforce_managed_retention(&state.paths) {
+            tracing::warn!(%error, "Backup was published but retention could not complete");
+        }
+    }
+    Ok(entry)
 }
 
 #[tauri::command]
@@ -934,7 +936,11 @@ fn cmd_validate_and_restore_backup(
     confirm_text: Option<String>,
     allow_pre_cleanup_restore: Option<bool>,
     state: tauri::State<AppState>,
+    app: tauri::AppHandle,
 ) -> Result<String, String> {
+    let started = std::time::Instant::now();
+    let phase = |stage| report_backup_phase(&app, "restore", started, stage);
+    phase("Authorizing restore");
     if confirm_text.as_deref().map(str::trim) != Some("RESTORE") {
         return Err(error::AppError::Validation(
             "Type RESTORE in uppercase to confirm restoring this backup".into(),
@@ -993,7 +999,7 @@ fn cmd_validate_and_restore_backup(
                     }
                 }
             }
-            state.restore_from_backup_folder(&verified)
+            state.restore_local_backup_with_progress(&verified, &phase)
         })();
         let _ = std::fs::remove_dir_all(&stage_dir);
         let pre = res.map_err(|e| e.to_ipc_string())?;
@@ -1003,7 +1009,7 @@ fn cmd_validate_and_restore_backup(
         pre
     } else {
         state
-            .restore_from_backup_folder(&folder)
+            .restore_local_backup_with_progress(&folder, &phase)
             .map_err(|e| e.to_ipc_string())?
     };
     Ok(pre_dir.to_string_lossy().to_string())
@@ -1235,8 +1241,7 @@ macro_rules! report_export_cmd {
                 .to_ipc_string());
             };
             state
-                .with_conn(|conn| {
-                    auth::require_session(conn, &token)?;
+                .with_report_reader(&token, |conn| {
                     housekeeping::ensure_disk_space(
                         &state.paths.data_dir,
                         8 * 1024 * 1024,
@@ -1365,6 +1370,54 @@ fn resolve_app_downloads_dir(
 }
 
 #[tauri::command]
+fn cmd_export_customer_history_download(
+    token: String,
+    filter: CustomerHistoryExportFilter,
+    kind: String,
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+) -> Result<SaveDownloadResult, String> {
+    let export = || -> error::AppResult<SaveDownloadResult> {
+        use std::io::Write;
+        let _export_guard = state.export_lock.try_lock().map_err(|_| AppError::RateLimited)?;
+        let data = state.with_report_reader(&token, |conn| {
+            customer_export::build_customer_history_report(conn, &filter)
+        })?;
+        let dir = resolve_app_downloads_dir(&app, &state)?;
+        std::fs::create_dir_all(&dir)?;
+        housekeeping::ensure_disk_space(&dir, 8 * 1024 * 1024, "generating customer statement")?;
+        let mut staged = tempfile::Builder::new().prefix(".hisab-report-").tempfile_in(&dir)?;
+        let (filename, mime, signature): (_, _, &[u8]) = match kind.as_str() {
+            "pdf" => {
+                let (filename, bytes) = customer_export::render_customer_history_pdf(&data);
+                staged.as_file_mut().write_all(&bytes)?;
+                (filename, "application/pdf", b"%PDF-")
+            }
+            "xlsx" => {
+                let (filename, mut workbook) = customer_export::build_customer_history_workbook(&data)?;
+                workbook.save_to_writer(staged.as_file_mut())
+                    .map_err(|e| AppError::Storage(format!("XLSX generation failed: {e}")))?;
+                (filename, customer_export::XLSX_MIME, b"PK\x03\x04")
+            }
+            _ => return Err(AppError::Validation("Unsupported customer statement format".into())),
+        };
+        let size = downloads::seal_staged_download(&mut staged, signature)?;
+        // Only the final atomic publication and history update use the writer.
+        // Reauthorize here to avoid publishing a pre-restore snapshot afterward.
+        state.with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let (actual, path) = downloads::publish_staged_download(staged, &dir, &filename)?;
+            let result = downloads::register_published_download(conn, actual, &path, mime, size);
+            if result.is_err() {
+                let _ = std::fs::remove_file(&path);
+            }
+            result
+        })
+    };
+    export().map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
 fn cmd_save_and_register_download(
     token: String,
     filename: String,
@@ -1373,13 +1426,22 @@ fn cmd_save_and_register_download(
     app: tauri::AppHandle,
     state: tauri::State<AppState>,
 ) -> Result<SaveDownloadResult, String> {
-    state
-        .with_conn(|conn| {
+    let save = || -> error::AppResult<SaveDownloadResult> {
+        state.with_report_reader(&token, |_| Ok(()))?;
+        let dir = resolve_app_downloads_dir(&app, &state)?;
+        let filename = downloads::sanitize_export_filename(&filename)?;
+        let (staged, size) = downloads::stage_encoded_download(&dir, &data_b64)?;
+        state.with_conn(|conn| {
             auth::require_session(conn, &token)?;
-            let dir = resolve_app_downloads_dir(&app, &state)?;
-            downloads::save_and_register_download(conn, &dir, &filename, &mime_type, &data_b64)
+            let (actual, path) = downloads::publish_staged_download(staged, &dir, &filename)?;
+            let result = downloads::register_published_download(conn, actual, &path, &mime_type, size);
+            if result.is_err() {
+                let _ = std::fs::remove_file(&path);
+            }
+            result
         })
-        .map_err(|e| e.to_ipc_string())
+    };
+    save().map_err(|e| e.to_ipc_string())
 }
 
 #[tauri::command]
@@ -1416,8 +1478,7 @@ fn cmd_open_downloaded_file(
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
+        .with_report_reader(&token, |conn| {
             let dir = resolve_app_downloads_dir(&app, &state)?;
             downloads::open_downloaded_file(conn, &dir, &id)
         })
@@ -1432,8 +1493,7 @@ fn cmd_show_downloaded_file_in_folder(
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
+        .with_report_reader(&token, |conn| {
             let dir = resolve_app_downloads_dir(&app, &state)?;
             downloads::show_downloaded_file_in_folder(conn, &dir, &id)
         })
@@ -1463,8 +1523,7 @@ fn cmd_copy_downloaded_file_to_clipboard(
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
+        .with_report_reader(&token, |conn| {
             let dir = resolve_app_downloads_dir(&app, &state)?;
             downloads::copy_downloaded_file_to_clipboard(conn, &dir, &id)
         })
@@ -1487,20 +1546,16 @@ fn cmd_get_cloud_overview(
 }
 
 #[tauri::command]
-async fn cmd_get_cloud_storage_usage(
+fn cmd_get_cloud_storage_usage(
     token: String,
     refresh_remote: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<cloud::CloudStorageUsageView, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        st.with_conn(|conn| auth::require_session(conn, &token))
-            .map_err(|e| e.to_ipc_string())?;
-        cloud::sync::get_cloud_storage_usage(&st, refresh_remote.unwrap_or(false))
-            .map_err(|e| e.to_ipc_string())
-    })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    let st = app.state::<AppState>();
+    st.with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    cloud::sync::get_cloud_storage_usage(&st, refresh_remote.unwrap_or(false))
+        .map_err(|e| e.to_ipc_string())
 }
 
 #[tauri::command]
@@ -1542,22 +1597,18 @@ fn cmd_verify_cloud_recovery_password(
 }
 
 #[tauri::command]
-async fn cmd_connect_google_drive(
+fn cmd_connect_google_drive(
     token: String,
     client_id: String,
     client_secret: Option<String>,
     endpoint_override: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<cloud::CloudBackupOverview, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        st.with_conn(|conn| auth::require_session(conn, &token))
-            .map_err(|e| e.to_ipc_string())?;
-        cloud::sync::connect_google_drive_oauth(&st, client_id, client_secret, endpoint_override)
-            .map_err(|e| e.to_ipc_string())
-    })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    let st = app.state::<AppState>();
+    st.with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    cloud::sync::connect_google_drive_oauth(&st, client_id, client_secret, endpoint_override)
+        .map_err(|e| e.to_ipc_string())
 }
 
 #[tauri::command]
@@ -1572,19 +1623,15 @@ fn cmd_disconnect_google_drive(
 }
 
 #[tauri::command]
-async fn cmd_save_and_test_r2(
+fn cmd_save_and_test_r2(
     token: String,
     input: cloud::SaveR2ConfigInput,
     app: tauri::AppHandle,
 ) -> Result<cloud::CloudBackupOverview, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        st.with_conn(|conn| auth::require_session(conn, &token))
-            .map_err(|e| e.to_ipc_string())?;
-        cloud::sync::save_and_test_r2_config(&st, input).map_err(|e| e.to_ipc_string())
-    })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    let st = app.state::<AppState>();
+    st.with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    cloud::sync::save_and_test_r2_config(&st, input).map_err(|e| e.to_ipc_string())
 }
 
 #[tauri::command]
@@ -1599,43 +1646,35 @@ fn cmd_disconnect_r2(
 }
 
 #[tauri::command]
-async fn cmd_run_cloud_backup_now(
+fn cmd_run_cloud_backup_now(
     token: String,
     providers: Option<Vec<cloud::CloudProviderKind>>,
     app: tauri::AppHandle,
 ) -> Result<cloud::CloudSyncRunResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        st.with_conn(|conn| auth::require_session(conn, &token))
-            .map_err(|e| e.to_ipc_string())?;
-        cloud::sync::run_cloud_sync(&st, true, providers, "manual")
-            .map_err(|e| e.to_ipc_string())
-    })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    let st = app.state::<AppState>();
+    st.with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    cloud::sync::run_cloud_sync(&st, true, providers, "manual")
+        .map_err(|e| e.to_ipc_string())
 }
 
 #[tauri::command]
-async fn cmd_discover_cloud_backups(
+fn cmd_discover_cloud_backups(
     token: String,
     provider: cloud::CloudProviderKind,
     r2_override: Option<cloud::SaveR2ConfigInput>,
     all_businesses: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<Vec<cloud::CloudRemoteBackup>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        st.with_conn(|conn| auth::require_session(conn, &token))
-            .map_err(|e| e.to_ipc_string())?;
-        cloud::sync::discover_cloud_backups(&st, provider, r2_override, all_businesses.unwrap_or(false))
-            .map_err(|e| e.to_ipc_string())
-    })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    let st = app.state::<AppState>();
+    st.with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    cloud::sync::discover_cloud_backups(&st, provider, r2_override, all_businesses.unwrap_or(false))
+        .map_err(|e| e.to_ipc_string())
 }
 
 #[tauri::command]
-async fn cmd_restore_from_cloud(
+fn cmd_restore_from_cloud(
     token: String,
     provider: cloud::CloudProviderKind,
     backup: cloud::CloudRemoteBackup,
@@ -1645,86 +1684,74 @@ async fn cmd_restore_from_cloud(
     r2_override: Option<cloud::SaveR2ConfigInput>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        st.with_conn(|conn| {
-            let account_id = auth::require_session(conn, &token)?;
-            auth::verify_account_password(conn, &account_id, pin)
-        })
-        .map_err(|e| e.to_ipc_string())?;
-        cloud::sync::restore_from_cloud_backup(
-            &st,
-            provider,
-            backup,
-            &recovery_password,
-            &confirm_text,
-            r2_override,
-        )
-        .map_err(|e| e.to_ipc_string())
+    let st = app.state::<AppState>();
+    st.with_conn(|conn| {
+        let account_id = auth::require_session(conn, &token)?;
+        auth::verify_account_password(conn, &account_id, pin)
     })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    .map_err(|e| e.to_ipc_string())?;
+    cloud::sync::restore_from_cloud_backup(
+        &st,
+        provider,
+        backup,
+        &recovery_password,
+        &confirm_text,
+        r2_override,
+    )
+    .map_err(|e| e.to_ipc_string())
 }
 
 #[tauri::command]
-async fn cmd_login_connect_google_drive(
+fn cmd_login_connect_google_drive(
     client_id: String,
     client_secret: Option<String>,
     endpoint_override: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<cloud::google_drive::GoogleQuotaInfoSer, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        if !cloud::sync::is_fresh_or_damaged_for_login_recovery(&st) {
-            return Err(error::AppError::Unauthorized.to_ipc_string());
-        }
-        let info = cloud::google_drive::run_oauth_pkce_flow(
-            st.secrets.as_ref(),
-            &client_id,
-            client_secret.as_deref(),
-            &endpoint_override.unwrap_or_default(),
-        )
-        .map_err(|e| e.to_ipc_string())?;
-        Ok(cloud::google_drive::GoogleQuotaInfoSer { email: info.email })
-    })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    let st = app.state::<AppState>();
+    if !cloud::sync::is_fresh_or_damaged_for_login_recovery(&st) {
+        return Err(error::AppError::Unauthorized.to_ipc_string());
+    }
+    let info = cloud::google_drive::run_oauth_pkce_flow(
+        st.secrets.as_ref(),
+        &client_id,
+        client_secret.as_deref(),
+        &endpoint_override.unwrap_or_default(),
+    )
+    .map_err(|e| e.to_ipc_string())?;
+    Ok(cloud::google_drive::GoogleQuotaInfoSer { email: info.email })
 }
 
 #[tauri::command]
-async fn cmd_login_discover_cloud_backups(
+fn cmd_login_discover_cloud_backups(
     provider: cloud::CloudProviderKind,
     google_client_id: Option<String>,
     google_endpoint_override: Option<String>,
     r2_config: Option<cloud::SaveR2ConfigInput>,
     app: tauri::AppHandle,
 ) -> Result<Vec<cloud::CloudRemoteBackup>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        if !cloud::sync::is_fresh_or_damaged_for_login_recovery(&st) {
-            return Err(error::AppError::Unauthorized.to_ipc_string());
+    let st = app.state::<AppState>();
+    if !cloud::sync::is_fresh_or_damaged_for_login_recovery(&st) {
+        return Err(error::AppError::Unauthorized.to_ipc_string());
+    }
+    match provider {
+        cloud::CloudProviderKind::GoogleDrive => cloud::google_drive::list_managed_backups(
+            st.secrets.as_ref(),
+            &google_client_id.unwrap_or_default(),
+            &google_endpoint_override.unwrap_or_default(),
+            None,
+            None,
+        )
+        .map_err(|e| e.to_ipc_string()),
+        cloud::CloudProviderKind::CloudflareR2 => {
+            cloud::sync::discover_cloud_backups(&st, provider, r2_config, true)
+                .map_err(|e| e.to_ipc_string())
         }
-        match provider {
-            cloud::CloudProviderKind::GoogleDrive => cloud::google_drive::list_managed_backups(
-                st.secrets.as_ref(),
-                &google_client_id.unwrap_or_default(),
-                &google_endpoint_override.unwrap_or_default(),
-                None,
-                None,
-            )
-            .map_err(|e| e.to_ipc_string()),
-            cloud::CloudProviderKind::CloudflareR2 => {
-                cloud::sync::discover_cloud_backups(&st, provider, r2_config, true)
-                    .map_err(|e| e.to_ipc_string())
-            }
-        }
-    })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    }
 }
 
 #[tauri::command]
-async fn cmd_login_restore_from_cloud(
+fn cmd_login_restore_from_cloud(
     provider: cloud::CloudProviderKind,
     backup: cloud::CloudRemoteBackup,
     recovery_password: String,
@@ -1734,34 +1761,30 @@ async fn cmd_login_restore_from_cloud(
     r2_config: Option<cloud::SaveR2ConfigInput>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        if !cloud::sync::is_fresh_or_damaged_for_login_recovery(&st) {
-            return Err(error::AppError::Unauthorized.to_ipc_string());
+    let st = app.state::<AppState>();
+    if !cloud::sync::is_fresh_or_damaged_for_login_recovery(&st) {
+        return Err(error::AppError::Unauthorized.to_ipc_string());
+    }
+    if matches!(provider, cloud::CloudProviderKind::GoogleDrive) {
+        if let Some(cid) = google_client_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let _ = st.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE cloud_backup_settings SET google_client_id = ?1, google_endpoint_override = ?2 WHERE id = 1",
+                    rusqlite::params![cid.trim(), google_endpoint_override.as_deref().unwrap_or("")],
+                )?;
+                Ok(())
+            });
         }
-        if matches!(provider, cloud::CloudProviderKind::GoogleDrive) {
-            if let Some(cid) = google_client_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                let _ = st.with_conn(|conn| {
-                    conn.execute(
-                        "UPDATE cloud_backup_settings SET google_client_id = ?1, google_endpoint_override = ?2 WHERE id = 1",
-                        rusqlite::params![cid.trim(), google_endpoint_override.as_deref().unwrap_or("")],
-                    )?;
-                    Ok(())
-                });
-            }
-        }
-        cloud::sync::restore_from_cloud_backup(
-            &st,
-            provider,
-            backup,
-            &recovery_password,
-            &confirm_text,
-            r2_config,
-        )
-        .map_err(|e| e.to_ipc_string())
-    })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    }
+    cloud::sync::restore_from_cloud_backup(
+        &st,
+        provider,
+        backup,
+        &recovery_password,
+        &confirm_text,
+        r2_config,
+    )
+    .map_err(|e| e.to_ipc_string())
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1825,12 +1848,14 @@ fn cmd_preview_data_cleanup(
     request: services::data_management::CleanupPreviewRequest,
     state: tauri::State<AppState>,
 ) -> Result<services::data_management::CleanupPreviewResult, String> {
-    state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            services::data_management::preview_cleanup(conn, request)
-        })
-        .map_err(|e| e.to_ipc_string())
+    let preview = state.with_report_reader(&token, |conn| {
+        services::data_management::prepare_cleanup_preview(conn, &request)
+    }).map_err(|e| e.to_ipc_string())?;
+    state.with_conn(|conn| {
+        auth::require_session(conn, &token)?;
+        services::data_management::persist_cleanup_preview(conn, &request, &preview)
+    }).map_err(|e| e.to_ipc_string())?;
+    Ok(preview)
 }
 
 fn execute_data_cleanup_inner(
@@ -1838,6 +1863,9 @@ fn execute_data_cleanup_inner(
     token: &str,
     request: services::data_management::CleanupExecuteRequest,
 ) -> Result<services::data_management::CleanupExecuteResult, String> {
+    // Keep irreversible deletion serialized with snapshot backup and restore.
+    let _maintenance = state.maintenance_lock.lock()
+        .map_err(|_| AppError::Internal("Maintenance lock poisoned".into()).to_ipc_string())?;
     state
         .with_conn(|conn| {
             let account_id = auth::require_session(conn, token)?;
@@ -1870,26 +1898,19 @@ fn cmd_get_maintenance_status(
     state: tauri::State<AppState>,
 ) -> Result<services::maintenance::MaintenanceStatusView, String> {
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
-            services::maintenance::get_maintenance_status(conn)
-        })
+        .with_authorized_reader(&token, services::maintenance::get_maintenance_status)
         .map_err(|e| e.to_ipc_string())
 }
 
 #[tauri::command]
-async fn cmd_retry_maintenance(
+fn cmd_retry_maintenance(
     token: String,
     app: tauri::AppHandle,
 ) -> Result<services::maintenance::MaintenanceStatusView, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let st = app.state::<AppState>();
-        st.with_conn(|conn| auth::require_session(conn, &token))
-            .map_err(|e| e.to_ipc_string())?;
-        services::maintenance::run_pending_maintenance(&st).map_err(|e| e.to_ipc_string())
-    })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    let st = app.state::<AppState>();
+    st.with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    services::maintenance::run_pending_maintenance(&st).map_err(|e| e.to_ipc_string())
 }
 
 #[tauri::command]
@@ -1920,35 +1941,31 @@ fn cmd_optimize_database(
 }
 
 #[tauri::command]
-async fn cmd_replace_backups_with_sanitized(
+fn cmd_replace_backups_with_sanitized(
     token: String,
     pin: String,
     include_cloud: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<ReplaceSanitizedBackupsResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        use tauri::Manager;
-        let st = app.state::<AppState>();
-        let local = st
-            .with_conn(|conn| {
-                let account_id = auth::require_session(conn, &token)?;
-                auth::verify_account_password(conn, &account_id, pin)?;
-                backup::replace_local_backups_with_sanitized(conn, &st.paths)
-            })
+    use tauri::Manager;
+    let st = app.state::<AppState>();
+    let local = st
+        .with_conn(|conn| {
+            let account_id = auth::require_session(conn, &token)?;
+            auth::verify_account_password(conn, &account_id, pin)?;
+            backup::replace_local_backups_with_sanitized(conn, &st.paths)
+        })
+        .map_err(|e| e.to_ipc_string())?;
+
+    let cloud = if include_cloud.unwrap_or(true) {
+        let res = cloud::sync::replace_cloud_backups_with_sanitized(&st)
             .map_err(|e| e.to_ipc_string())?;
+        Some(res)
+    } else {
+        None
+    };
 
-        let cloud = if include_cloud.unwrap_or(true) {
-            let res = cloud::sync::replace_cloud_backups_with_sanitized(&st)
-                .map_err(|e| e.to_ipc_string())?;
-            Some(res)
-        } else {
-            None
-        };
-
-        Ok(ReplaceSanitizedBackupsResult { local, cloud })
-    })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    Ok(ReplaceSanitizedBackupsResult { local, cloud })
 }
 
 #[tauri::command]
@@ -2143,7 +2160,7 @@ pub fn run() {
                 .map_err(|e| format!("Failed isolation check: {e}"))?;
             #[cfg(feature = "qa-instrumentation")]
             qa_trace::initialize(&data_dir)?;
-            let state = AppState::initialize(data_dir.clone()).map_err(|e| {
+            let state = AppState::initialize_for_desktop(data_dir.clone()).map_err(|e| {
                 single_instance::append_startup_log(
                     Some(&data_dir),
                     &format!("AppState::initialize failed: {e}"),
@@ -2151,6 +2168,7 @@ pub fn run() {
                 format!("Failed to initialize backend state: {e}")
             })?;
             app.manage(state);
+            app.manage(command_dispatch::CommandDispatch::new()?);
 
             // Wire window focus handler for secondary single-instance launches
             if let Ok(slot) = setup_guard_slot.lock() {
@@ -2222,6 +2240,9 @@ pub fn run() {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 use tauri::Manager;
                 let st = maint_handle.state::<AppState>();
+                if let Err(error) = st.run_startup_backup_maintenance() {
+                    tracing::warn!(%error, "Startup backup maintenance could not finish");
+                }
                 if let Err(err) = services::maintenance::run_pending_maintenance(&st) {
                     tracing::warn!("Startup resumable maintenance warning: {err}");
                 }
@@ -2230,11 +2251,17 @@ pub fn run() {
             let app_handle = app.handle().clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(3));
+                let mut last_optimize: Option<std::time::Instant> = None;
                 loop {
                     use tauri::Manager;
                     let st = app_handle.state::<AppState>();
                     st.run_payroll_retention_if_due();
                     st.run_auto_backup_if_due();
+                    if last_optimize.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(86400))
+                        && st.optimize_query_planner()
+                    {
+                        last_optimize = Some(std::time::Instant::now());
+                    }
                     std::thread::sleep(std::time::Duration::from_secs(3600));
                 }
             });
@@ -2259,136 +2286,152 @@ pub fn run() {
         .invoke_handler(move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
             #[cfg(feature = "qa-instrumentation")]
             qa_trace::event(serde_json::json!({"kind":"ipc_received","command":invoke.message.command()}));
-            let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
-            cmd_health_check,
-            cmd_login,
-            cmd_logout,
-            cmd_auth_status,
-            cmd_change_password,
-            cmd_get_business_profile,
-            cmd_update_business_profile,
-            cmd_list_product_catalog,
-            cmd_upsert_product_catalog,
-            cmd_list_customers,
-            cmd_create_customer,
-            cmd_update_customer,
-            cmd_get_customer_detail,
-            cmd_post_sale,
-            cmd_update_sale,
-            cmd_create_adjustment,
-            cmd_reverse_transaction,
-            cmd_create_payment,
-            cmd_update_payment,
-            cmd_get_entry_activity,
-            cmd_list_transactions,
-            cmd_list_sales_register,
-            cmd_list_payments,
-            cmd_attach_receipt,
-            cmd_list_expense_categories,
-            cmd_create_expense_category,
-            cmd_create_expense,
-            cmd_mark_expense_paid,
-            cmd_list_expenses,
-            cmd_reverse_expense,
-            cmd_get_labour_list,
-            cmd_get_labour_summary,
-            cmd_mark_attendance,
-            cmd_create_labour_staff,
-            cmd_update_labour_staff,
-            cmd_archive_labour_staff,
-            cmd_pay_labour,
-            cmd_list_labour_payments,
-            cmd_add_labour_advance_entry,
-            cmd_list_labour_advance_entries,
-            cmd_get_payroll_register,
-            cmd_get_attendance_for_date,
-            cmd_set_worker_wage_rate,
-            cmd_get_worker_payroll_detail,
-            cmd_reverse_labour_payment,
-            cmd_reverse_labour_advance,
-            cmd_get_dashboard_stats,
-            cmd_get_analysis,
-            cmd_get_sales_trends,
-            cmd_get_trial_balance,
-            cmd_store_attachment_base64,
-            cmd_get_attachment_preview,
-            cmd_resolve_attachment_path,
-            cmd_create_backup,
-            cmd_list_backups,
-            cmd_list_pre_restores,
-            cmd_validate_and_restore_backup,
-            cmd_get_diagnostics,
-            cmd_get_system_health_summary,
-            cmd_run_system_integrity_check,
-            cmd_get_shortcuts,
-            cmd_save_shortcuts,
-            cmd_reset_shortcuts,
-            cmd_get_db_instance_info,
-            cmd_get_next_invoice_number,
-            cmd_generate_invoice_pdf,
-            cmd_generate_linked_invoice_pdf,
-            cmd_list_invoices,
-            cmd_list_invoices_paginated,
-            cmd_get_invoice_pdf,
-            cmd_export_full_json,
-            cmd_export_customers_xlsx,
-            cmd_export_customers_pdf,
-            cmd_export_transactions_xlsx,
-            cmd_export_transactions_pdf,
-            cmd_export_customer_history_xlsx,
-            cmd_export_customer_history_pdf,
-            cmd_export_sales_register_xlsx,
-            cmd_export_sales_register_pdf,
-            cmd_export_payments_register_xlsx,
-            cmd_export_payments_register_pdf,
-            cmd_export_expenses_register_xlsx,
-            cmd_export_expenses_register_pdf,
-            cmd_export_payroll_register_xlsx,
-            cmd_export_payroll_register_pdf,
-            cmd_export_worker_statement_xlsx,
-            cmd_export_worker_statement_pdf,
-            cmd_export_analysis_xlsx,
-            cmd_export_analysis_pdf,
-            cmd_get_cloud_overview,
-            cmd_get_cloud_storage_usage,
-            cmd_update_cloud_settings,
-            cmd_set_cloud_recovery_password,
-            cmd_verify_cloud_recovery_password,
-            cmd_connect_google_drive,
-            cmd_disconnect_google_drive,
-            cmd_save_and_test_r2,
-            cmd_disconnect_r2,
-            cmd_run_cloud_backup_now,
-            cmd_discover_cloud_backups,
-            cmd_restore_from_cloud,
-            cmd_login_connect_google_drive,
-            cmd_login_discover_cloud_backups,
-            cmd_login_restore_from_cloud,
-            cmd_get_data_management_overview,
-            cmd_get_customer_data_status,
-            cmd_toggle_customer_legal_hold,
-            cmd_preview_data_cleanup,
-            cmd_execute_data_cleanup,
-            cmd_clean_unnecessary_files,
-            cmd_optimize_database,
-            cmd_replace_backups_with_sanitized,
-            cmd_get_retention_policy,
-            cmd_get_worker_data_status,
-            cmd_toggle_worker_legal_hold,
-            cmd_check_attachment_duplicates,
-            cmd_check_duplicate_payment,
-            cmd_run_maintenance_scheduler,
-            cmd_get_maintenance_status,
-            cmd_retry_maintenance,
-            cmd_save_and_register_download,
-            cmd_list_recent_downloads,
-            cmd_clear_download_history,
-            cmd_open_downloaded_file,
-            cmd_show_downloaded_file_in_folder,
-            cmd_open_downloads_folder,
-            cmd_copy_downloaded_file_to_clipboard,
-            ];
-            handler(invoke)
+            macro_rules! dispatch_hisab_commands {
+                ($($command:ident),+ $(,)?) => {{
+                    let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool =
+                        tauri::generate_handler![$($command),+];
+                    match invoke.message.command() {
+                        "cmd_health_check" => handler(invoke),
+                        $(stringify!($command))|+ => {
+                            let app = invoke.message.webview().app_handle().clone();
+                            app.state::<command_dispatch::CommandDispatch>().enqueue(invoke, handler);
+                            true
+                        }
+                        _ => false,
+                    }
+                }};
+            }
+            dispatch_hisab_commands![
+                cmd_health_check,
+                cmd_login,
+                cmd_logout,
+                cmd_auth_status,
+                cmd_change_password,
+                cmd_get_business_profile,
+                cmd_update_business_profile,
+                cmd_list_product_catalog,
+                cmd_upsert_product_catalog,
+                cmd_list_customers,
+                cmd_create_customer,
+                cmd_update_customer,
+                cmd_get_customer_detail,
+                cmd_get_customer_workspace,
+                cmd_post_sale,
+                cmd_update_sale,
+                cmd_create_adjustment,
+                cmd_reverse_transaction,
+                cmd_create_payment,
+                cmd_update_payment,
+                cmd_get_entry_activity,
+                cmd_list_transactions,
+                cmd_list_sales_register,
+                cmd_list_payments,
+                cmd_attach_receipt,
+                cmd_list_expense_categories,
+                cmd_create_expense_category,
+                cmd_create_expense,
+                cmd_mark_expense_paid,
+                cmd_list_expenses,
+                cmd_reverse_expense,
+                cmd_get_labour_list,
+                cmd_get_labour_summary,
+                cmd_mark_attendance,
+                cmd_create_labour_staff,
+                cmd_update_labour_staff,
+                cmd_archive_labour_staff,
+                cmd_pay_labour,
+                cmd_list_labour_payments,
+                cmd_add_labour_advance_entry,
+                cmd_list_labour_advance_entries,
+                cmd_get_payroll_register,
+                cmd_get_attendance_for_date,
+                cmd_set_worker_wage_rate,
+                cmd_get_worker_payroll_detail,
+                cmd_reverse_labour_payment,
+                cmd_reverse_labour_advance,
+                cmd_get_dashboard_stats,
+                cmd_get_analysis,
+                cmd_get_sales_trends,
+                cmd_get_trial_balance,
+                cmd_store_attachment_base64,
+                cmd_get_attachment_preview,
+                cmd_resolve_attachment_path,
+                cmd_create_backup,
+                cmd_list_backups,
+                cmd_list_pre_restores,
+                cmd_validate_and_restore_backup,
+                cmd_get_diagnostics,
+                cmd_get_system_health_summary,
+                cmd_run_system_integrity_check,
+                cmd_get_shortcuts,
+                cmd_save_shortcuts,
+                cmd_reset_shortcuts,
+                cmd_get_db_instance_info,
+                cmd_get_next_invoice_number,
+                cmd_generate_invoice_pdf,
+                cmd_generate_linked_invoice_pdf,
+                cmd_list_invoices,
+                cmd_list_invoices_paginated,
+                cmd_get_invoice_pdf,
+                cmd_export_full_json,
+                cmd_export_customers_xlsx,
+                cmd_export_customers_pdf,
+                cmd_export_transactions_xlsx,
+                cmd_export_transactions_pdf,
+                cmd_export_customer_history_xlsx,
+                cmd_export_customer_history_pdf,
+                cmd_export_customer_history_download,
+                cmd_export_sales_register_xlsx,
+                cmd_export_sales_register_pdf,
+                cmd_export_payments_register_xlsx,
+                cmd_export_payments_register_pdf,
+                cmd_export_expenses_register_xlsx,
+                cmd_export_expenses_register_pdf,
+                cmd_export_payroll_register_xlsx,
+                cmd_export_payroll_register_pdf,
+                cmd_export_worker_statement_xlsx,
+                cmd_export_worker_statement_pdf,
+                cmd_export_analysis_xlsx,
+                cmd_export_analysis_pdf,
+                cmd_get_cloud_overview,
+                cmd_get_cloud_storage_usage,
+                cmd_update_cloud_settings,
+                cmd_set_cloud_recovery_password,
+                cmd_verify_cloud_recovery_password,
+                cmd_connect_google_drive,
+                cmd_disconnect_google_drive,
+                cmd_save_and_test_r2,
+                cmd_disconnect_r2,
+                cmd_run_cloud_backup_now,
+                cmd_discover_cloud_backups,
+                cmd_restore_from_cloud,
+                cmd_login_connect_google_drive,
+                cmd_login_discover_cloud_backups,
+                cmd_login_restore_from_cloud,
+                cmd_get_data_management_overview,
+                cmd_get_customer_data_status,
+                cmd_toggle_customer_legal_hold,
+                cmd_preview_data_cleanup,
+                cmd_execute_data_cleanup,
+                cmd_clean_unnecessary_files,
+                cmd_optimize_database,
+                cmd_replace_backups_with_sanitized,
+                cmd_get_retention_policy,
+                cmd_get_worker_data_status,
+                cmd_toggle_worker_legal_hold,
+                cmd_check_attachment_duplicates,
+                cmd_check_duplicate_payment,
+                cmd_run_maintenance_scheduler,
+                cmd_get_maintenance_status,
+                cmd_retry_maintenance,
+                cmd_save_and_register_download,
+                cmd_list_recent_downloads,
+                cmd_clear_download_history,
+                cmd_open_downloaded_file,
+                cmd_show_downloaded_file_in_folder,
+                cmd_open_downloads_folder,
+                cmd_copy_downloaded_file_to_clipboard,
+            ]
         })
         .build(tauri::generate_context!());
 
@@ -2411,19 +2454,38 @@ pub fn run() {
     };
 
     let exit_guard_slot = std::sync::Arc::clone(&guard_slot);
+    let shutting_down = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     app.run(move |app_handle, event| {
-        if let tauri::RunEvent::Exit = event {
-            use tauri::Manager;
-            if let Some(st) = app_handle.try_state::<AppState>() {
-                cloud::sync::run_scheduled_cloud_sync_if_due(&st.paths, &st, "shutdown");
-                st.checkpoint_wal_truncate();
-            }
-            single_instance::append_startup_log(Some(&exit_data_dir), "Clean application exit");
-            if let Ok(mut slot) = exit_guard_slot.lock() {
-                if let Some(mut g) = slot.take() {
-                    g.shutdown();
+        use std::sync::atomic::Ordering;
+        match event {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                if shutting_down.load(Ordering::Acquire) == 2 {
+                    return;
+                }
+                api.prevent_exit();
+                if shutting_down.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    let handle = app_handle.clone();
+                    let status = shutting_down.clone();
+                    std::thread::spawn(move || {
+                        handle.state::<command_dispatch::CommandDispatch>().drain();
+                        if let Some(st) = handle.try_state::<AppState>() {
+                            cloud::sync::run_scheduled_cloud_sync_if_due(&st.paths, &st, "shutdown");
+                            st.checkpoint_wal_truncate();
+                        }
+                        status.store(2, Ordering::Release);
+                        handle.exit(code.unwrap_or(0));
+                    });
                 }
             }
+            tauri::RunEvent::Exit => {
+                single_instance::append_startup_log(Some(&exit_data_dir), "Clean application exit");
+                if let Ok(mut slot) = exit_guard_slot.lock() {
+                    if let Some(mut g) = slot.take() {
+                        g.shutdown();
+                    }
+                }
+            }
+            _ => {}
         }
     });
 }

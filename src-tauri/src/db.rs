@@ -38,7 +38,9 @@ const HISAB_MIGRATION_017_SQL: &str =
     include_str!("../migrations/017_hisab_dashboard_daily_totals.sql");
 const HISAB_MIGRATION_018_SQL: &str =
     include_str!("../migrations/018_hisab_register_performance.sql");
-pub const SCHEMA_VERSION: i64 = 18;
+const HISAB_MIGRATION_019_SQL: &str =
+    include_str!("../migrations/019_hisab_cleanup_revision.sql");
+pub const SCHEMA_VERSION: i64 = 20;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -679,6 +681,41 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (18, ?1, ?2)",
                     rusqlite::params!["018_hisab_register_performance", Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current_version < 19 {
+                tx.execute_batch(HISAB_MIGRATION_019_SQL)?;
+                // Track base inputs and the durable summaries used to authorize
+                // cleanup. Session, preview, backup and maintenance bookkeeping
+                // must not invalidate approvals.
+                for table in [
+                    "accounts", "attachments", "attachment_upload_fingerprints",
+                    "closed_financial_periods", "customers", "expenses", "expense_categories",
+                    "historical_expense_daily_summaries", "historical_party_daily_summaries",
+                    "historical_payment_fingerprints", "historical_payroll_daily_summaries",
+                    "historical_tx_daily_summaries", "invoice_items", "invoices", "journal_entries",
+                    "journal_lines", "labour_advance_entries", "labour_attendance",
+                    "labour_monthly_summaries", "labour_payments", "labour_staff", "labour_wage_history",
+                    "pending_file_deletions", "statutory_archived_transactions",
+                    "statutory_archived_transaction_items", "transaction_items", "transactions",
+                ] {
+                    for (suffix, event) in [("ins", "INSERT"), ("upd", "UPDATE"), ("del", "DELETE")] {
+                        tx.execute_batch(&format!(
+                            "CREATE TRIGGER IF NOT EXISTS cleanup_revision_{table}_{suffix} AFTER {event} ON {table}
+                             BEGIN UPDATE cleanup_data_revision SET revision = revision + 1 WHERE id = 1; END;"
+                        ))?;
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (19, ?1, ?2)",
+                    rusqlite::params!["019_hisab_cleanup_revision", Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current_version < 20 {
+                crate::search_projection::install(&tx)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (20, ?1, ?2)",
+                    rusqlite::params!["020_hisab_customer_and_search_projections", Utc::now().to_rfc3339()],
                 )?;
             }
             if !verify_foreign_keys(&tx)? {

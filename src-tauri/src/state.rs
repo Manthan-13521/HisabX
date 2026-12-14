@@ -7,10 +7,10 @@ use crate::error::{AppError, AppResult};
 use crate::storage::reconcile_attachments;
 use chrono::{DateTime, Utc};
 use chrono_tz::Asia::Kolkata;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex};
 
 pub(crate) fn env_truthy(name: &str) -> bool {
     std::env::var(name)
@@ -220,9 +220,23 @@ impl<T: Default> SnapshotCache<T> {
     }
 }
 
+struct PendingWriter<'a>(&'a AtomicUsize);
+
+impl Drop for PendingWriter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct AppState {
     pub paths: DbPaths,
     pub conn: Mutex<Option<Connection>>,
+    pending_writers: Arc<AtomicUsize>,
+    read_conn: Mutex<Option<Connection>>,
+    register_conn: Mutex<Option<Connection>>,
+    sales_conn: Mutex<Option<Connection>>,
+    ledger_conn: Mutex<Option<Connection>>,
+    report_conn: Mutex<Option<Connection>>,
     pub backup_lock: Mutex<()>,
     pub cloud_sync_lock: Mutex<()>,
     pub maintenance_lock: Mutex<()>,
@@ -246,10 +260,28 @@ impl AppState {
         Self::initialize_with_secrets(data_dir, secrets)
     }
 
+    pub(crate) fn initialize_for_desktop(data_dir: PathBuf) -> AppResult<Self> {
+        ensure_isolated_data_dir(&data_dir, None)?;
+        let secrets = build_isolated_secret_store(&data_dir)?;
+        Self::initialize_core(data_dir, secrets)
+    }
+
     pub fn initialize_with_secrets(
         data_dir: PathBuf,
         secrets: Arc<dyn SecretStore>,
     ) -> AppResult<Self> {
+        let state = Self::initialize_core(data_dir, secrets)?;
+        if state.db_integrity_ok.lock().is_ok_and(|valid| *valid) {
+            if let Err(error) = state.run_startup_backup_maintenance() {
+                if let Ok(mut warnings) = state.startup_warnings.lock() {
+                    warnings.push(format!("Startup backup maintenance could not finish: {error}"));
+                }
+            }
+        }
+        Ok(state)
+    }
+
+    fn initialize_core(data_dir: PathBuf, secrets: Arc<dyn SecretStore>) -> AppResult<Self> {
         ensure_isolated_data_dir(&data_dir, None)?;
         let mut dataset_lock = DatasetLock::shared(&data_dir)?;
         if backup::restore_pending(&data_dir)? {
@@ -304,11 +336,6 @@ impl AppState {
                     startup_warnings.push(format!("Entry metadata cleanup warning: {err}"));
                 }
 
-                if let Err(err) = backup::cleanup_finished_restores(&paths.data_dir) {
-                    startup_warnings.push(format!("Restore staging cleanup could not finish: {err}"));
-                } else if let Err(err) = backup::enforce_managed_retention(&paths) {
-                    startup_warnings.push(format!("Backup retention cleanup warning: {err}"));
-                }
                 active_conn = Some(conn);
             }
             Err(AppError::DatabaseCorrupted(msg)) => {
@@ -361,6 +388,12 @@ impl AppState {
         Ok(Self {
             paths,
             conn: Mutex::new(active_conn),
+            pending_writers: Arc::default(),
+            read_conn: Mutex::new(None),
+            register_conn: Mutex::new(None),
+            sales_conn: Mutex::new(None),
+            ledger_conn: Mutex::new(None),
+            report_conn: Mutex::new(None),
             backup_lock: Mutex::new(()),
             cloud_sync_lock: Mutex::new(()),
             maintenance_lock: Mutex::new(()),
@@ -376,7 +409,156 @@ impl AppState {
         })
     }
 
-    /// Runs automatic daily backup off the UI startup path so multi-GB databases launch instantaneously.
+    /// Verifies recovery points after the desktop has started.
+    pub fn run_startup_backup_maintenance(&self) -> AppResult<()> {
+        let _backup = self.backup_lock.lock()
+            .map_err(|_| AppError::Internal("Backup lock poisoned".into()))?;
+        backup::cleanup_finished_restores(&self.paths.data_dir)?;
+        backup::enforce_managed_retention(&self.paths)?;
+        Ok(())
+    }
+
+    pub(crate) fn optimize_query_planner(&self) -> bool {
+        let Ok(_maintenance) = self.maintenance_lock.try_lock() else { return false };
+        if self.pending_writers.load(Ordering::Relaxed) != 0
+            || !self.db_integrity_ok.lock().is_ok_and(|ok| *ok)
+        {
+            return false;
+        }
+        let optimize = || -> AppResult<()> {
+            let mut conn = Connection::open_with_flags(
+                &self.paths.db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+            let pending_writers = self.pending_writers.clone();
+            conn.progress_handler(1_000, Some(move || pending_writers.load(Ordering::Relaxed) != 0))?;
+            // SQLite chooses which indexes merit bounded analysis. A foreground
+            // command can interrupt that analysis before waiting on SQLite.
+            conn.execute_batch("PRAGMA analysis_limit = 800; PRAGMA optimize = 0x10002;")?;
+            Ok(())
+        };
+        match optimize() {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!(%error, "Query statistics maintenance deferred");
+                false
+            }
+        }
+    }
+
+    pub(crate) fn open_snapshot_source(&self) -> AppResult<Connection> {
+        let conn = Connection::open_with_flags(
+            &self.paths.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -32768;")?;
+        #[cfg(feature = "qa-instrumentation")]
+        {
+            let mut conn = conn;
+            crate::qa_trace::attach(&mut conn)?;
+            Ok(conn)
+        }
+        #[cfg(not(feature = "qa-instrumentation"))]
+        Ok(conn)
+    }
+
+    pub(crate) fn compute_cloud_backup_fingerprint(&self) -> AppResult<String> {
+        // The restore path holds this same gate while replacing the files.
+        let _reader = self.report_conn.lock()
+            .map_err(|_| AppError::Internal("Report connection lock poisoned".into()))?;
+        let source = self.open_snapshot_source()?;
+        crate::cloud::compute_dataset_fingerprint(&source)
+    }
+
+    /// A bounded, reusable WAL reader. Restore drains and closes it before replacing the file.
+    pub(crate) fn with_authorized_reader<T>(
+        &self,
+        token: &str,
+        query: impl FnOnce(&Connection) -> AppResult<T>,
+    ) -> AppResult<T> {
+        self.with_reader(&self.read_conn, token, query)
+    }
+
+    pub(crate) fn with_register_reader<T>(
+        &self,
+        token: &str,
+        query: impl FnOnce(&Connection) -> AppResult<T>,
+    ) -> AppResult<T> {
+        self.with_reader(&self.register_conn, token, query)
+    }
+
+    pub(crate) fn with_sales_reader<T>(
+        &self,
+        token: &str,
+        query: impl FnOnce(&Connection) -> AppResult<T>,
+    ) -> AppResult<T> {
+        self.with_reader(&self.sales_conn, token, query)
+    }
+
+    pub(crate) fn with_ledger_reader<T>(
+        &self,
+        token: &str,
+        query: impl FnOnce(&Connection) -> AppResult<T>,
+    ) -> AppResult<T> {
+        self.with_reader(&self.ledger_conn, token, query)
+    }
+
+    pub(crate) fn with_report_reader<T>(
+        &self,
+        token: &str,
+        query: impl FnOnce(&Connection) -> AppResult<T>,
+    ) -> AppResult<T> {
+        self.with_reader(&self.report_conn, token, query)
+    }
+
+    fn with_reader<T>(
+        &self,
+        slot: &Mutex<Option<Connection>>,
+        token: &str,
+        query: impl FnOnce(&Connection) -> AppResult<T>,
+    ) -> AppResult<T> {
+        let mut reader = slot.lock()
+            .map_err(|_| AppError::Internal("Read connection lock poisoned".into()))?;
+        if !*self.db_integrity_ok.lock()
+            .map_err(|_| AppError::Internal("Integrity lock poisoned".into()))? {
+            return Err(AppError::DatabaseCorrupted("The active workspace is unavailable".into()));
+        }
+        if reader.is_none() {
+            *reader = Some(self.open_snapshot_source()?);
+        }
+        let reader = reader.as_mut().expect("reader opened while holding the read lock");
+        let authorized_query = |conn: &Connection| {
+            let snapshot = conn.unchecked_transaction()?;
+            crate::auth::require_read_session(&snapshot, token)?;
+            let result = query(&snapshot)?;
+            snapshot.commit()?;
+            Ok(result)
+        };
+        if let Some(canceled) = crate::command_dispatch::read_cancellation() {
+            use std::sync::atomic::Ordering;
+            if canceled.load(Ordering::Relaxed) {
+                return Err(AppError::Conflict("Search replaced by a newer request.".into()));
+            }
+            let flag = canceled.clone();
+            reader.progress_handler(1_000, Some(move || flag.load(Ordering::Relaxed)))?;
+            struct ResetProgress<'a>(&'a mut Connection);
+            impl Drop for ResetProgress<'_> {
+                fn drop(&mut self) {
+                    let _ = self.0.progress_handler(0, None::<fn() -> bool>);
+                }
+            }
+            let read = ResetProgress(reader);
+            let result = authorized_query(read.0);
+            if canceled.load(Ordering::Relaxed) {
+                return Err(AppError::Conflict("Search replaced by a newer request.".into()));
+            }
+            return result;
+        }
+        authorized_query(reader)
+    }
+
     pub fn run_auto_backup_if_due(&self) {
         self.run_auto_backup_if_due_with_clock(Utc::now);
     }
@@ -392,41 +574,41 @@ impl AppState {
             return;
         }
         let cfg = self.with_conn(|conn| {
-            let row: Option<(i64, String, Option<String>)> = conn
-                .query_row(
-                    "SELECT auto_backup_enabled, backup_dir, last_auto_backup_at
-                     FROM business_profile WHERE id = 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .ok();
-            let last_fp: Option<String> = conn
-                .query_row(
-                    "SELECT value FROM app_metadata WHERE key = 'last_local_auto_backup_fingerprint'",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok();
-            let cur_fp = crate::cloud::compute_dataset_fingerprint(conn).ok();
-            Ok((row, last_fp, cur_fp))
+            Ok(conn.query_row(
+                "SELECT auto_backup_enabled, backup_dir, last_auto_backup_at
+                 FROM business_profile WHERE id = 1",
+                [],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
+            ).optional()?)
         });
-        let Ok((Some((enabled, dir_str, last_at)), last_fp, cur_fp)) = cfg else {
+        let Ok(Some((true, dir_str, last_at))) = cfg else {
             return;
         };
-        if enabled == 0 {
-            return;
-        }
-        let due = match last_at {
-            None => true,
-            Some(ref s) => DateTime::parse_from_rfc3339(s)
-                .map(|dt| {
-                    dt.with_timezone(&Kolkata).date_naive() < clock().with_timezone(&Kolkata).date_naive()
-                })
-                .unwrap_or(true),
-        };
+        let due = last_at.as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_none_or(|last| last.with_timezone(&Kolkata).date_naive() < clock().with_timezone(&Kolkata).date_naive());
         if !due {
             return;
         }
+        let src_conn = match self.open_snapshot_source() {
+            Ok(conn) => conn,
+            Err(e) => {
+                tracing::warn!("Automatic backup source could not open: {e}");
+                return;
+            }
+        };
+        let last_fp: Option<String> = src_conn.query_row(
+            "SELECT value FROM app_metadata WHERE key = 'last_local_auto_backup_fingerprint'",
+            [],
+            |row| row.get(0),
+        ).optional().ok().flatten();
+        let cur_fp = match crate::cloud::compute_dataset_fingerprint(&src_conn) {
+            Ok(fingerprint) => Some(fingerprint),
+            Err(e) => {
+                tracing::warn!("Automatic backup fingerprint failed; retaining changed data in a backup: {e}");
+                None
+            }
+        };
         let custom = if dir_str.trim().is_empty() {
             None
         } else {
@@ -442,16 +624,6 @@ impl AppState {
                 }
             }
         }
-        let src_conn = match rusqlite::Connection::open_with_flags(
-            &self.paths.db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(c) => {
-                let _ = c.busy_timeout(std::time::Duration::from_millis(5000));
-                c
-            }
-            Err(_) => return,
-        };
         let bkp_res = backup::create_backup(&src_conn, &self.paths, custom.as_deref(), "daily");
         drop(src_conn);
         match bkp_res {
@@ -516,10 +688,18 @@ impl AppState {
     where
         F: FnOnce(&mut Connection) -> AppResult<T>,
     {
+        self.pending_writers.fetch_add(1, Ordering::Relaxed);
+        let _pending = PendingWriter(&self.pending_writers);
+        #[cfg(feature = "qa-instrumentation")]
+        let wait_started = std::time::Instant::now();
         let mut guard = self
             .conn
             .lock()
             .map_err(|_| AppError::Internal("Database lock poisoned".into()))?;
+        #[cfg(feature = "qa-instrumentation")]
+        crate::qa_trace::event(serde_json::json!({
+            "kind":"writer_lock_acquired", "wait_us":wait_started.elapsed().as_micros()
+        }));
         let Some(ref mut conn) = *guard else {
             let err_msg = self
                 .db_integrity_error
@@ -582,7 +762,15 @@ impl AppState {
     }
 
     pub fn restore_from_backup_folder(&self, backup_folder: &std::path::Path) -> AppResult<PathBuf> {
-        self.restore_backup_folder(backup_folder, None)
+        self.restore_local_backup_with_progress(backup_folder, &|_| {})
+    }
+
+    pub(crate) fn restore_local_backup_with_progress(
+        &self,
+        backup_folder: &Path,
+        phase: &dyn Fn(&'static str),
+    ) -> AppResult<PathBuf> {
+        self.restore_backup_folder(backup_folder, None, phase)
     }
 
     pub(crate) fn restore_from_cloud_backup_folder(
@@ -590,13 +778,14 @@ impl AppState {
         backup_folder: &Path,
         business_id: &str,
     ) -> AppResult<PathBuf> {
-        self.restore_backup_folder(backup_folder, Some(business_id))
+        self.restore_backup_folder(backup_folder, Some(business_id), &|_| {})
     }
 
     fn restore_backup_folder(
         &self,
         backup_folder: &Path,
         cloud_business_id: Option<&str>,
+        phase: &dyn Fn(&'static str),
     ) -> AppResult<PathBuf> {
         let _maint_guard = self
             .maintenance_lock
@@ -606,6 +795,16 @@ impl AppState {
             .backup_lock
             .lock()
             .map_err(|_| AppError::Internal("Backup lock poisoned".into()))?;
+        // Stage and verify the selected snapshot while ordinary reads and writes
+        // remain available. The cleanup and backup gates serialize its lineage.
+        let staged = backup::prepare_restore(&self.paths, backup_folder, cloud_business_id, phase)?;
+        let mut readers = [&self.read_conn, &self.register_conn, &self.report_conn, &self.sales_conn, &self.ledger_conn]
+            .into_iter()
+            .map(|slot| slot.lock().map_err(|_| AppError::Internal("Read connection lock poisoned".into())))
+            .collect::<AppResult<Vec<_>>>()?;
+        for reader in &mut readers {
+            **reader = None;
+        }
         let mut guard = self
             .conn
             .lock()
@@ -626,15 +825,11 @@ impl AppState {
             shared.release()?;
         }
 
-        let restored = match cloud_business_id {
-            Some(business_id) => {
-                let check_local_generation = *self.db_integrity_ok.lock().unwrap_or_else(|e| e.into_inner());
-                backup::validate_and_restore_cloud_backup(
-                    &self.paths, backup_folder, business_id, check_local_generation,
-                )
-            }
-            None => backup::validate_and_restore_backup(&self.paths, backup_folder),
-        };
+        let cloud_source = cloud_business_id.map(|business_id| {
+            let check_local_generation = *self.db_integrity_ok.lock().unwrap_or_else(|e| e.into_inner());
+            (business_id, check_local_generation)
+        });
+        let restored = backup::publish_restore(&self.paths, staged, cloud_source, phase);
         // A published snapshot must be replayed before any connection can see the dataset.
         match DatasetLock::for_cli(&self.paths.data_dir) {
             Ok(shared) => {
@@ -673,6 +868,7 @@ impl AppState {
         // Drop DB/lease borrows before retention (still serialized under _bkp_guard).
         drop(guard);
         drop(lease);
+        drop(readers);
         let _ = backup::enforce_managed_retention(&self.paths);
         Ok(pre_dir)
     }
@@ -698,6 +894,28 @@ mod daily_backup_tests {
     use super::*;
     use crate::models::CreateCustomerInput;
     use crate::services::customers::create_customer;
+
+    #[test]
+    fn startup_defers_retention_until_window_maintenance() {
+        let workspace = tempfile::tempdir().unwrap();
+        let initialize = || AppState::initialize_core(
+            workspace.path().to_path_buf(),
+            Arc::new(MemorySecretStore::new()),
+        ).unwrap();
+        let state = initialize();
+        state.with_conn(|conn| {
+            for index in 0..4 {
+                backup::create_backup(conn, &state.paths, None, &format!("startup-{index}"))?;
+            }
+            Ok(())
+        }).unwrap();
+        drop(state);
+
+        let reopened = initialize();
+        assert_eq!(backup::list_backups(&reopened.paths, None).unwrap().len(), 4);
+        reopened.run_startup_backup_maintenance().unwrap();
+        assert_eq!(backup::list_backups(&reopened.paths, None).unwrap().len(), 3);
+    }
 
     #[test]
     fn scheduled_local_backup_follows_ist_midnight_and_skips_idle_days() {

@@ -191,7 +191,15 @@ pub fn login(
 }
 
 pub fn require_session(conn: &Connection, token: &str) -> AppResult<String> {
-    let session = validate_session(conn, token)?;
+    require_session_with_activity(conn, token, true)
+}
+
+pub(crate) fn require_read_session(conn: &Connection, token: &str) -> AppResult<String> {
+    require_session_with_activity(conn, token, false)
+}
+
+fn require_session_with_activity(conn: &Connection, token: &str, touch: bool) -> AppResult<String> {
+    let session = validate_session_with_activity(conn, token, touch)?;
     if session.must_change_password {
         return Err(AppError::Forbidden("Replace the default PIN before continuing".into()));
     }
@@ -206,6 +214,14 @@ struct ValidatedSession {
 
 // Limited sessions can inspect their status and change the initial credential only.
 fn validate_session(conn: &Connection, token: &str) -> AppResult<ValidatedSession> {
+    validate_session_with_activity(conn, token, true)
+}
+
+fn validate_session_with_activity(
+    conn: &Connection,
+    token: &str,
+    touch: bool,
+) -> AppResult<ValidatedSession> {
     if token.trim().is_empty() {
         return Err(AppError::Unauthorized);
     }
@@ -236,14 +252,18 @@ fn validate_session(conn: &Connection, token: &str) -> AppResult<ValidatedSessio
         .map_err(|_| AppError::Unauthorized)?
         .with_timezone(&Utc);
     if exp_dt <= now {
-        conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?1", [&token_hash])?;
+        if touch {
+            conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?1", [&token_hash])?;
+        }
         return Err(AppError::Unauthorized);
     }
 
-    conn.execute(
-        "UPDATE auth_sessions SET last_seen_at = ?1 WHERE token_hash = ?2",
-        params![now_str, token_hash],
-    )?;
+    if touch {
+        conn.execute(
+            "UPDATE auth_sessions SET last_seen_at = ?1 WHERE token_hash = ?2",
+            params![now_str, token_hash],
+        )?;
+    }
 
     Ok(session)
 }

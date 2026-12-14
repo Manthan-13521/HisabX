@@ -1137,6 +1137,7 @@ fn rejected_migration_keeps_legacy_schema_and_allows_a_repaired_retry() {
     )
     .unwrap()
     .tx_id;
+    conn.execute_batch(include_str!("fixtures/drop_v20_search_projections.sql")).unwrap();
     conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql"))
         .unwrap();
     conn.execute_batch(
@@ -1380,4 +1381,98 @@ fn audit_simultaneous_payment_edits_commit_only_one_revision() {
     );
     assert_eq!(count_balance_mismatches(&conn).unwrap(), 0);
     assert!(get_trial_balance(&conn, Some(DATE)).unwrap().is_balanced);
+}
+
+#[test]
+fn sales_search_uses_the_replacement_database_even_when_connection_counters_repeat() {
+    use hisab_desktop_lib::services::ledger::list_sales_register;
+    use std::fs;
+    let (dir_a, paths_a, mut a, party_a) = isolated_db();
+    let (dir_b, paths_b, mut b, party_b) = isolated_db();
+    let first = post_sale(&mut a, sale(&party_a, "cache-audit-first", 1_000, 359, 25)).unwrap();
+    let second = post_sale(&mut b, sale(&party_b, "cache-audit-second", 1_000, 492, 25)).unwrap();
+    assert_ne!(first.tx_id, second.tx_id);
+    a.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    b.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    drop(a);
+    drop(b);
+    let active = dir_a.path().join("audit-active.db");
+    fs::copy(&paths_a.db_path, &active).unwrap();
+    let filter = TransactionFilter { search: Some("Synthetic QA Party".into()), include_reversed: Some(false), ..Default::default() };
+    let db_a = db::open_existing_connection(&active).unwrap();
+    let read_version = |db: &Connection| db.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0)).unwrap();
+    let version_a = read_version(&db_a);
+    let changes_a = db_a.total_changes();
+    let prior = list_sales_register(&db_a, &filter).unwrap();
+    assert_eq!(prior.sent_total_paise, 359);
+    assert_eq!(prior.data[0].id, first.tx_id);
+    drop(db_a);
+    fs::copy(&paths_b.db_path, &active).unwrap();
+    let db_b = db::open_existing_connection(&active).unwrap();
+    assert_eq!((read_version(&db_b), db_b.total_changes()), (version_a, changes_a));
+    let exact = list_sales_register(&db_b, &TransactionFilter::default()).unwrap();
+    assert_eq!(exact.sent_total_paise, 492);
+    let actual = list_sales_register(&db_b, &filter).unwrap();
+    assert_eq!((actual.sent_total_paise, actual.data.first().map(|r| r.id.as_str())), (492, Some(second.tx_id.as_str())));
+    drop(dir_b);
+}
+
+#[test]
+fn customer_directory_preserves_activity_and_balances_across_reversals() {
+    use hisab_desktop_lib::models::CustomerListFilter;
+    use hisab_desktop_lib::services::customers::list_customers;
+
+    let (_dir, _paths, mut conn, party) = isolated_db();
+    let other = synthetic_party(&mut conn, "Secondary QA Party");
+    post_sale(&mut conn, sale(&party, "first-active", 1_000, 900, 25)).unwrap();
+    let mut upcoming = sale(&party, "later-reversed", 1_000, 4_000, 25);
+    upcoming.date = Some("2026-04-03".into());
+    let reversed = post_sale(&mut conn, upcoming).unwrap();
+    let args = ReverseTransactionInput {
+        original_tx_id: reversed.tx_id,
+        reason: "Synthetic return to verified balance".into(),
+        date: Some("2026-04-03".into()),
+        idempotency_key: "directory-reversal".into(),
+    };
+    reverse_transaction(&mut conn, args).unwrap();
+    create_payment(&mut conn, payment(&party, "directory-receipt", 300, true)).unwrap();
+    post_sale(&mut conn, sale(&other, "different-party", 1_000, 87, 25)).unwrap();
+
+    let response = list_customers(&conn, &CustomerListFilter::default()).unwrap();
+    assert_eq!(response.total, 2);
+    let entry = response.data.iter().find(|row| row.id == party).unwrap();
+    assert_eq!(entry.current_due_paise, 600);
+    assert_eq!(entry.last_sale.as_ref().unwrap().amount_paise, 900);
+    assert_eq!(entry.last_sale.as_ref().unwrap().date, DATE);
+    assert_eq!(entry.last_payment.as_ref().unwrap().amount_paise, 300);
+    assert_eq!(get_customer_detail(&conn, &party).unwrap().financials.current_balance_paise, 600);
+}
+
+#[test]
+fn cleanup_revision_tracks_committed_item_changes_without_count_or_balance_changes() {
+    let (_dir, _paths, mut conn, party) = isolated_db();
+    let posted = post_sale(&mut conn, sale(&party, "snapshot-revision-sale", 1_000, 359, 25)).unwrap();
+    let request = CleanupPreviewRequest {
+        operation: "RESET_CUSTOMER_WITH_BALANCE".into(),
+        customer_id: Some(party.clone()),
+        cutoff_date: None,
+        period_key: None,
+        period_label: None,
+        start_date: None,
+        end_date: None,
+        notes: None,
+    };
+    let original = preview_cleanup(&conn, request.clone()).unwrap();
+    {
+        let tx = conn.transaction().unwrap();
+        tx.execute("UPDATE transaction_items SET name = 'Uncommitted label' WHERE transaction_id = ?1", [&posted.tx_id]).unwrap();
+        tx.rollback().unwrap();
+    }
+    let after_rollback = preview_cleanup(&conn, request.clone()).unwrap();
+    assert_eq!(original.snapshot_hash, after_rollback.snapshot_hash);
+    conn.execute("UPDATE transaction_items SET name = 'Committed label' WHERE transaction_id = ?1", [&posted.tx_id]).unwrap();
+    let after_commit = preview_cleanup(&conn, request).unwrap();
+    assert_ne!(original.snapshot_hash, after_commit.snapshot_hash);
+    assert_eq!(original.transactions_to_delete, after_commit.transactions_to_delete);
+    assert_eq!(original.before_balance_paise, after_commit.before_balance_paise);
 }

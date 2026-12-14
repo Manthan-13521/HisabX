@@ -746,8 +746,8 @@ pub fn find_duplicate_payment_candidates_excluding(
     if !ref_trimmed.is_empty() {
         let mut st = conn.prepare(
             "SELECT t.id, t.customer_id, c.name, t.tx_date, t.amount_paise, t.payment_method, t.reference_no
-             FROM transactions t
-             JOIN customers c ON c.id = t.customer_id
+             FROM transactions t INDEXED BY idx_tx_duplicate_reference
+             CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
              WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
                AND t.reference_no != '' AND LOWER(t.reference_no) = LOWER(?1)
              LIMIT 6",
@@ -777,8 +777,8 @@ pub fn find_duplicate_payment_candidates_excluding(
 
     let mut st2 = conn.prepare(
         "SELECT t.id, t.customer_id, c.name, t.tx_date, t.amount_paise, t.payment_method, t.reference_no
-         FROM transactions t
-         JOIN customers c ON c.id = t.customer_id
+         FROM transactions t INDEXED BY idx_tx_duplicate_party_date_amount
+         CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
          WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
            AND t.customer_id = ?1 AND t.amount_paise = ?2 AND t.tx_date = ?3
          LIMIT 6",
@@ -808,16 +808,20 @@ pub fn find_duplicate_payment_candidates_excluding(
 
     if let Some(aid) = attachment_id.filter(|s| !s.trim().is_empty()) {
         let mut st3 = conn.prepare(
-            "SELECT t.id, t.customer_id, c.name, t.tx_date, t.amount_paise, t.payment_method, t.reference_no
-             FROM transactions t
-             JOIN customers c ON c.id = t.customer_id
-             WHERE t.is_reversed = 0 AND (
-                 t.receipt_attachment_id = ?1 OR t.receipt_attachment_id IN (
-                     SELECT b.attachment_id FROM attachment_upload_fingerprints a
-                     JOIN attachment_upload_fingerprints b USING (original_sha256)
-                     WHERE a.attachment_id = ?1
-                 )
+            "WITH receipts(attachment_id) AS MATERIALIZED (
+                 SELECT ?1
+                 UNION
+                 SELECT b.attachment_id
+                 FROM attachment_upload_fingerprints a
+                 JOIN attachment_upload_fingerprints b USING (original_sha256)
+                 WHERE a.attachment_id = ?1
              )
+             SELECT t.id, t.customer_id, c.name, t.tx_date, t.amount_paise, t.payment_method, t.reference_no
+             FROM receipts r
+             CROSS JOIN transactions t INDEXED BY idx_tx_receipt_attachment
+                 ON t.receipt_attachment_id = r.attachment_id
+             CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
+             WHERE t.is_reversed = 0 AND t.receipt_attachment_id IS NOT NULL
              LIMIT 6",
         )?;
         for r in st3

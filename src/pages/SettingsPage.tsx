@@ -16,6 +16,8 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import toast from "react-hot-toast";
+import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { CloudBackupSection } from "../components/backup/CloudBackupSection";
 import { Modal } from "../components/common/Modal";
 import {
@@ -192,7 +194,27 @@ export function SettingsPage() {
     onError: (err) => toast.error(parseIpcError(err)),
   });
 
+  const [backupProgress, setBackupProgress] = useState<{
+    operation: "backup" | "restore";
+    phase: string;
+    elapsedMs: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const listener = listen<NonNullable<typeof backupProgress>>("hisab-backup-progress", ({ payload }) => {
+      if (active) setBackupProgress(payload);
+    });
+    void listener.catch((error: unknown) => console.error("Backup progress unavailable", error));
+    return () => {
+      active = false;
+      void listener.then((unlisten) => unlisten(), () => undefined);
+    };
+  }, []);
+
   const createBackupMut = useMutation({
+    onMutate: () => setBackupProgress(null),
     mutationFn: () => ipc.createBackup(backupDir.trim() || undefined, "manual"),
     onSuccess: (b) => {
       toast.success(`Backup created: ${b.backupId}`);
@@ -205,6 +227,7 @@ export function SettingsPage() {
   });
 
   const restoreMut = useMutation({
+    onMutate: () => setBackupProgress(null),
     mutationFn: (vars: { path: string; password: string; confirmText: string }) =>
       ipc.restoreBackup(vars.path, {
         password: vars.password,
@@ -561,6 +584,12 @@ export function SettingsPage() {
             >
               <DatabaseBackup className="w-3.5 h-3.5" /> Create Backup Now
             </button>
+            {createBackupMut.isPending && (
+              <span role="status" className="self-center text-xs text-muted">
+                {backupProgress?.operation === "backup" ? backupProgress.phase : "Waiting for backup access"}
+                {backupProgress?.operation === "backup" && ` · ${Math.floor(backupProgress.elapsedMs / 1000)}s elapsed`}
+              </span>
+            )}
             <button
               type="button"
               onClick={async () => {
@@ -967,9 +996,15 @@ export function SettingsPage() {
               }
               className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold disabled:opacity-50"
             >
-              {restoreMut.isPending ? "Verifying & Restoring..." : "Confirm Restore"}
+              {restoreMut.isPending ? "Restoring…" : "Confirm Restore"}
             </button>
           </div>
+          {restoreMut.isPending && (
+            <p role="status" className="text-xs text-muted">
+              {backupProgress?.operation === "restore" ? backupProgress.phase : "Waiting for restore access"}
+              {backupProgress?.operation === "restore" && ` · ${Math.floor(backupProgress.elapsedMs / 1000)}s elapsed`}
+            </p>
+          )}
         </form>
       </Modal>
     </div>

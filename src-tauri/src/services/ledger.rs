@@ -623,10 +623,16 @@ pub fn build_transaction_where_clause(
         if !trimmed.is_empty() {
             let pat = format!("%{}%", trimmed.to_lowercase());
             let idx = bind_vals.len() + 1;
+            let item_match = if filter.customer_id.as_deref().is_some_and(|id| !id.trim().is_empty()) {
+                format!("EXISTS (SELECT 1 FROM transaction_items ti INDEXED BY idx_tx_items_tx
+                                  WHERE ti.transaction_id = t.id AND LOWER(ti.name) LIKE ?{idx})")
+            } else {
+                format!("t.id IN (SELECT transaction_id FROM transaction_items WHERE LOWER(name) LIKE ?{idx})")
+            };
             clauses.push(format!(
                 "(t.customer_id IN (SELECT id FROM customers WHERE name_lower LIKE ?{idx})
                   OR LOWER(t.notes) LIKE ?{idx} OR LOWER(t.reference_no) LIKE ?{idx}
-                  OR t.id IN (SELECT transaction_id FROM transaction_items WHERE LOWER(name) LIKE ?{idx}))"
+                  OR {item_match})"
             ));
             bind_vals.push(SqlValue::Text(pat));
         }
@@ -716,6 +722,8 @@ fn transaction_from(filter: &TransactionFilter) -> &'static str {
         && filter.customer_id.as_deref().is_none_or(|id| id.trim().is_empty())
     {
         "FROM transactions t INDEXED BY idx_tx_active_payments_view"
+    } else if filter.customer_id.as_deref().is_some_and(|id| !id.trim().is_empty()) {
+        "FROM transactions t INDEXED BY idx_tx_cust_date"
     } else {
         "FROM transactions t"
     }
@@ -789,12 +797,34 @@ pub fn list_transactions(
     query_transactions(conn, filter, false, None, None)
 }
 
+pub(crate) fn first_customer_workspace_page(
+    conn: &Connection,
+    customer_id: String,
+    active_count: i64,
+) -> AppResult<PaginatedResponse<TransactionRecord>> {
+    query_transactions(conn, &TransactionFilter {
+        customer_id: Some(customer_id),
+        include_reversed: Some(false),
+        ..Default::default()
+    }, false, Some(active_count), None)
+}
+
 /// The dashboard only displays the newest ten rows and never uses pagination metadata.
 pub(super) fn recent_transactions(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<Vec<TransactionRecord>> {
     Ok(query_transactions(conn, filter, false, Some(0), None)?.data)
+}
+
+fn posting_ids_from_sql(parameter_index: usize) -> String {
+    // This path has the posting IDs already. A scan of transactions for every
+    // json_each row is catastrophic on a populated ledger.
+    format!(
+        "FROM json_each(?{parameter_index}) matches
+         CROSS JOIN transactions t INDEXED BY sqlite_autoindex_transactions_1
+           ON t.id = matches.value"
+    )
 }
 
 fn query_transactions(
@@ -818,10 +848,7 @@ fn query_transactions(
     let (from_sql, where_sql, bind_vals) = if let Some(ids) = matching_ids {
         let (where_sql, mut binds) = build_transaction_where_clause(filter)?;
         binds.push(SqlValue::Text(ids.to_owned()));
-        let from_sql = format!(
-            "FROM json_each(?{}) matches CROSS JOIN transactions t ON t.id = matches.value",
-            binds.len()
-        );
+        let from_sql = posting_ids_from_sql(binds.len());
         (from_sql, where_sql, binds)
     } else {
         transaction_input(filter, prefer_sales_order)?
@@ -977,15 +1004,23 @@ fn query_transactions(
                 LIMIT ?{lim_idx} OFFSET ?{off_idx}
              )
              SELECT {TX_SELECT_COLS}
-             FROM page_ids p CROSS JOIN transactions t ON t.id = p.id
-             JOIN customers c ON c.id = t.customer_id
+             FROM page_ids p CROSS JOIN transactions t INDEXED BY sqlite_autoindex_transactions_1
+               ON t.id = p.id
+             CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
              ORDER BY {order_sql}"
         )
     } else {
+        let customer_join = if matching_ids.is_some()
+            || filter.customer_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+        {
+            "CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id"
+        } else {
+            "JOIN customers c ON c.id = t.customer_id"
+        };
         format!(
             "SELECT {TX_SELECT_COLS}
              {from_sql}
-             JOIN customers c ON c.id = t.customer_id
+             {customer_join}
              {query_where}
              ORDER BY {order_sql}
              LIMIT ?{lim_idx} OFFSET ?{off_idx}"
@@ -1066,19 +1101,26 @@ pub fn list_sales_register(
 ) -> AppResult<SalesRegisterResponse> {
     if conn.is_autocommit() {
         let snapshot = conn.unchecked_transaction()?;
-        let result = sales_register(&snapshot, filter, false)?;
+        let result = sales_register(&snapshot, filter, false, true)?;
         snapshot.commit()?;
         Ok(result)
     } else {
-        sales_register(conn, filter, false)
+        sales_register(conn, filter, false, false)
     }
+}
+
+pub(crate) fn list_sales_register_in_authorized_snapshot(
+    conn: &Connection,
+    filter: &TransactionFilter,
+) -> AppResult<SalesRegisterResponse> {
+    sales_register(conn, filter, false, true)
 }
 
 pub(crate) fn sales_register_for_export(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<SalesRegisterResponse> {
-    sales_register(conn, filter, true)
+    sales_register(conn, filter, true, false)
 }
 
 enum ActiveRegister {
@@ -1096,12 +1138,39 @@ struct ActiveSearchPage {
     second_count: i64,
 }
 
-type ActiveSearchCacheKey = (String, i64, u64, u8, String, String, i64);
+type ActiveSearchCacheKey = (i64, u64, u8, String, String, i64);
+type ActiveSearchCache = (ActiveSearchCacheKey, Option<ActiveSearchPage>);
+const ACTIVE_SEARCH_CACHE: &std::ffi::CStr = c"hisab.active_register_search";
 
-fn active_search_cache() -> &'static std::sync::Mutex<Option<(ActiveSearchCacheKey, Option<ActiveSearchPage>)>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(ActiveSearchCacheKey, Option<ActiveSearchPage>)>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+fn cached_active_search(
+    conn: &Connection,
+    key: &ActiveSearchCacheKey,
+) -> Option<Option<ActiveSearchPage>> {
+    // The entry is immutable and its lifetime is owned by this SQLite connection.
+    // Connection is not Sync, so access cannot race replacement or destruction.
+    unsafe {
+        let entry = rusqlite::ffi::sqlite3_get_clientdata(conn.handle(), ACTIVE_SEARCH_CACHE.as_ptr())
+            .cast::<ActiveSearchCache>();
+        entry.as_ref().filter(|(previous, _)| previous == key).map(|(_, value)| value.clone())
+    }
+}
+
+fn cache_active_search(conn: &Connection, entry: ActiveSearchCache) {
+    unsafe extern "C" fn drop_entry(entry: *mut std::ffi::c_void) {
+        // SQLite calls this once, including when allocating its client-data slot fails.
+        drop(unsafe { Box::from_raw(entry.cast::<ActiveSearchCache>()) });
+    }
+
+    // The SQLite handle owns the box after this call, including on allocation failure.
+    // Reopening or restoring a database necessarily creates a fresh, empty cache.
+    unsafe {
+        rusqlite::ffi::sqlite3_set_clientdata(
+            conn.handle(),
+            ACTIVE_SEARCH_CACHE.as_ptr(),
+            Box::into_raw(Box::new(entry)).cast(),
+            Some(drop_entry),
+        );
+    }
 }
 
 /// Look up the first chronological page and totals in a single SQLite snapshot.
@@ -1111,6 +1180,7 @@ fn active_search_page(
     filter: &TransactionFilter,
     all_matches: bool,
     register: ActiveRegister,
+    cache_allowed: bool,
 ) -> AppResult<Option<ActiveSearchPage>> {
     let Some(term) = filter.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -1137,43 +1207,28 @@ fn active_search_page(
         return Ok(None);
     }
 
-    let (predicate, total_source, page_source, totals) = match register {
-        ActiveRegister::Sales => (
-            "t.category = 'SALE'",
-            "transactions t INDEXED BY idx_tx_active_sale_search_total",
-            "transactions t INDEXED BY idx_tx_active_cat_sort",
-            "COALESCE(SUM(t.amount_paise) FILTER (WHERE t.transaction_type = 'sent'), 0),
-             COALESCE(SUM(t.amount_paise) FILTER (WHERE t.transaction_type = 'received'), 0),
-             COUNT(*) FILTER (WHERE t.transaction_type = 'sent'),
-             COUNT(*) FILTER (WHERE t.transaction_type = 'received')",
-        ),
-        ActiveRegister::Payments => (
-            "(t.category = 'PAYMENT' OR (t.category = 'SALE' AND t.paid_amount_paise > 0))",
-            "transactions t INDEXED BY idx_tx_active_payment_id",
-            "transactions t INDEXED BY idx_tx_active_payments_view",
-            "COALESCE(SUM(CASE
-                 WHEN t.category = 'PAYMENT' AND t.transaction_type = 'received' THEN t.amount_paise
-                 WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.paid_amount_paise
-                 ELSE 0 END), 0),
-             COALESCE(SUM(CASE
-                 WHEN t.category = 'PAYMENT' AND t.transaction_type IN ('paid','sent') THEN t.amount_paise
-                 WHEN t.category = 'SALE' AND t.transaction_type = 'received' THEN t.paid_amount_paise
-                 ELSE 0 END), 0), 0, 0",
-        ),
-    };
     let dir = if filter.sort_dir.as_deref() == Some("asc") { "ASC" } else { "DESC" };
-    let where_sql = format!("t.is_reversed = 0 AND t.doc_kind != 'REVERSAL' AND {predicate}");
     let ctes = include_str!("active_register_search.sql");
     let sql = match register {
+        ActiveRegister::Sales => include_str!("indexed_sales_search.sql").replace("{dir}", dir),
         ActiveRegister::Payments => format!(
             "{ctes}, postings AS MATERIALIZED (
                  SELECT t.id, t.tx_date_epoch_ms, t.created_at, t.category,
                         t.transaction_type, t.amount_paise, t.paid_amount_paise
-                 FROM bounded CROSS JOIN matches m CROSS JOIN {total_source} ON t.id = m.id
-                 WHERE {where_sql}
+                 FROM bounded CROSS JOIN matches m
+                 CROSS JOIN transactions t INDEXED BY idx_tx_active_payment_id ON t.id = m.id
+                 WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
+                   AND (t.category = 'PAYMENT' OR (t.category = 'SALE' AND t.paid_amount_paise > 0))
              ), totals AS (
-                 SELECT COUNT(*) AS match_count, {totals}
-                 FROM postings t
+                 SELECT COUNT(*) AS match_count,
+                    COALESCE(SUM(CASE
+                        WHEN category = 'PAYMENT' AND transaction_type = 'received' THEN amount_paise
+                        WHEN category = 'SALE' AND transaction_type = 'sent' THEN paid_amount_paise ELSE 0 END), 0),
+                    COALESCE(SUM(CASE
+                        WHEN category = 'PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise
+                        WHEN category = 'SALE' AND transaction_type = 'received' THEN paid_amount_paise ELSE 0 END), 0),
+                    0, 0
+                 FROM postings
              )
              SELECT (
                  SELECT json_group_array(id) FROM (
@@ -1182,33 +1237,6 @@ fn active_search_page(
                      LIMIT ?2
                  )
              ), totals.*
-             FROM bounded CROSS JOIN totals"
-        ),
-        ActiveRegister::Sales => format!(
-            "{ctes}, totals AS (
-                 SELECT COUNT(*) AS match_count, {totals}
-                 FROM bounded CROSS JOIN matches m CROSS JOIN {total_source} ON t.id = m.id
-                 WHERE {where_sql}
-             )
-             SELECT CASE
-                 WHEN totals.match_count = 0 THEN '[]'
-                 WHEN totals.match_count <= 4096 THEN (
-                     SELECT json_group_array(id) FROM (
-                         SELECT t.id FROM matches m CROSS JOIN {total_source} ON t.id = m.id
-                         WHERE {where_sql}
-                         ORDER BY t.tx_date_epoch_ms {dir}, t.created_at {dir}, t.id {dir}
-                         LIMIT ?2
-                     )
-                 )
-                 ELSE (
-                     SELECT json_group_array(id) FROM (
-                         SELECT t.id FROM {page_source}
-                         WHERE {where_sql} AND t.id IN (SELECT id FROM matches)
-                         ORDER BY t.tx_date_epoch_ms {dir}, t.created_at {dir}, t.id {dir}
-                         LIMIT ?2
-                     )
-                 )
-             END, totals.*
              FROM bounded CROSS JOIN totals"
         ),
     };
@@ -1221,29 +1249,20 @@ fn active_search_page(
         ActiveRegister::Sales => 1,
         ActiveRegister::Payments => 2,
     };
-    let conn_path = conn.path().unwrap_or_default().to_string();
-    let data_version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap_or(0);
-    let total_changes = conn.total_changes();
-    let cache_key: ActiveSearchCacheKey = (
-        conn_path,
-        data_version,
-        total_changes,
-        reg_kind,
-        pattern.clone(),
-        dir.to_string(),
-        limit,
-    );
-    if !cache_key.0.is_empty() {
-        if let Ok(guard) = active_search_cache().lock() {
-            if let Some((k, cached)) = guard.as_ref() {
-                if k == &cache_key {
-                    return Ok(cached.clone());
-                }
-            }
-        }
+    let data_version = || conn.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0));
+    let cache_key = if cache_allowed {
+        Some((data_version()?, conn.total_changes(), reg_kind, pattern.clone(), dir.to_string(), limit))
+    } else {
+        None
+    };
+    if let Some(cached) = cache_key.as_ref().and_then(|key| cached_active_search(conn, key)) {
+        return Ok(cached);
     }
 
-    let result = conn.query_row(&sql, params![pattern, limit, narrow_reference], |r| {
+    let mut statement = conn.prepare(&sql)?;
+    let binds = [SqlValue::Text(pattern), SqlValue::Integer(limit), SqlValue::Integer(i64::from(narrow_reference))];
+    let parameter_count = statement.parameter_count();
+    let result = statement.query_row(rusqlite::params_from_iter(binds.iter().take(parameter_count)), |r| {
         Ok(ActiveSearchPage {
             ids: r.get(0)?,
             count: r.get(1)?,
@@ -1253,9 +1272,9 @@ fn active_search_page(
             second_count: r.get(5)?,
         })
     }).optional()?;
-    if !cache_key.0.is_empty() {
-        if let Ok(mut guard) = active_search_cache().lock() {
-            *guard = Some((cache_key, result.clone()));
+    if let Some(key) = cache_key {
+        if data_version()? == key.0 {
+            cache_active_search(conn, (key, result.clone()));
         }
     }
     Ok(result)
@@ -1321,6 +1340,7 @@ fn sales_register(
     conn: &Connection,
     filter: &TransactionFilter,
     all_matches: bool,
+    cache_allowed: bool,
 ) -> AppResult<SalesRegisterResponse> {
     let mut sale_filter = filter.clone();
     sale_filter.category = Some("SALE".to_string());
@@ -1330,7 +1350,7 @@ fn sales_register(
 
     let include_reversed = sale_filter.include_reversed.unwrap_or(true);
     let (known_total, sent_total_paise, received_total_paise, sent_count, received_count, matching_ids) =
-        if let Some(page) = active_search_page(conn, &sale_filter, all_matches, ActiveRegister::Sales)? {
+        if let Some(page) = active_search_page(conn, &sale_filter, all_matches, ActiveRegister::Sales, cache_allowed)? {
             sale_filter.search = None;
             (Some(page.count), page.first_total, page.second_total, page.first_count, page.second_count, Some(page.ids))
         } else if !all_matches && sale_filter.search.as_deref().is_some_and(|s| !s.trim().is_empty()) {
@@ -1465,14 +1485,28 @@ pub fn list_payments_with_summary(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<PaymentsPageResponse> {
-    payments_register(conn, filter, false, None)
+    if conn.is_autocommit() {
+        let snapshot = conn.unchecked_transaction()?;
+        let result = payments_register(&snapshot, filter, false, None, true)?;
+        snapshot.commit()?;
+        Ok(result)
+    } else {
+        payments_register(conn, filter, false, None, false)
+    }
+}
+
+pub(crate) fn list_payments_in_authorized_snapshot(
+    conn: &Connection,
+    filter: &TransactionFilter,
+) -> AppResult<PaymentsPageResponse> {
+    payments_register(conn, filter, false, None, true)
 }
 
 pub(crate) fn payments_register_for_export(
     conn: &Connection,
     filter: &TransactionFilter,
 ) -> AppResult<PaymentsPageResponse> {
-    payments_register(conn, filter, true, None)
+    payments_register(conn, filter, true, None, false)
 }
 
 #[derive(Default)]
@@ -1485,7 +1519,7 @@ pub(crate) fn list_payments_cached(
     filter: &TransactionFilter,
     cache: &mut PaymentTotalsCache,
 ) -> AppResult<PaymentsPageResponse> {
-    payments_register(conn, filter, false, Some(cache))
+    payments_register(conn, filter, false, Some(cache), true)
 }
 
 fn payment_rollup_supports(filter: &TransactionFilter) -> AppResult<bool> {
@@ -1509,6 +1543,7 @@ fn payments_register(
     filter: &TransactionFilter,
     all_matches: bool,
     cache: Option<&mut PaymentTotalsCache>,
+    cache_allowed: bool,
 ) -> AppResult<PaymentsPageResponse> {
     let mut pay_filter = filter.clone();
     pay_filter.only_payments = Some(false);
@@ -1517,7 +1552,7 @@ fn payments_register(
         pay_filter.search = None;
     }
 
-    let search_page = active_search_page(conn, &pay_filter, all_matches, ActiveRegister::Payments)?;
+    let search_page = active_search_page(conn, &pay_filter, all_matches, ActiveRegister::Payments, cache_allowed)?;
     let include_reversed = pay_filter.include_reversed.unwrap_or(true);
     let mut sum_filter = pay_filter.clone();
     sum_filter.include_reversed = Some(false);
@@ -1683,15 +1718,19 @@ pub fn attach_receipt_to_transaction(
     Ok(())
 }
 
+fn transaction_by_id_sql() -> String {
+    format!(
+        "SELECT {TX_SELECT_COLS}
+                 FROM transactions t INDEXED BY sqlite_autoindex_transactions_1
+                 CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
+                 WHERE t.id = ?1"
+    )
+}
+
 pub fn get_transaction_by_id(conn: &Connection, id: &str) -> AppResult<TransactionRecord> {
     let mut rec = conn
         .query_row(
-            &format!(
-                "SELECT {TX_SELECT_COLS}
-                 FROM transactions t
-                 JOIN customers c ON c.id = t.customer_id
-                 WHERE t.id = ?1"
-            ),
+            &transaction_by_id_sql(),
             [id],
             map_tx_row,
         )
@@ -1728,9 +1767,50 @@ pub fn get_entry_activity_as_of(
     filter: &EntryActivityFilter,
     today_ist: NaiveDate,
 ) -> AppResult<EntryActivityResponse> {
-    let t0 = Instant::now();
     purge_expired_entry_activity_at(conn, today_ist)?;
+    read_entry_activity_as_of(conn, filter, today_ist)
+}
 
+pub(crate) fn read_entry_activity(
+    conn: &Connection,
+    filter: &EntryActivityFilter,
+) -> AppResult<EntryActivityResponse> {
+    read_entry_activity_as_of(conn, filter, Utc::now().with_timezone(&Kolkata).date_naive())
+}
+
+const ENTRY_DAILY_TOTALS_SQL: &str = "WITH daily AS MATERIALIZED (
+                 SELECT e.entry_date_ist AS day, COUNT(*) AS entries,
+                     COALESCE(SUM(CASE WHEN t.category = 'SALE' AND t.transaction_type = 'sent'
+                         THEN t.amount_paise END) FILTER (WHERE e.entry_date_ist BETWEEN ?3 AND ?4), 0) AS sold,
+                     COALESCE(SUM(CASE
+                         WHEN t.category = 'PAYMENT' AND t.transaction_type = 'received' THEN t.amount_paise
+                         WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.paid_amount_paise
+                     END) FILTER (WHERE e.entry_date_ist BETWEEN ?3 AND ?4), 0) AS paid_in,
+                     COALESCE(SUM(CASE WHEN t.category = 'SALE' AND t.transaction_type = 'received'
+                         THEN t.amount_paise END) FILTER (WHERE e.entry_date_ist BETWEEN ?3 AND ?4), 0) AS purchased,
+                     COALESCE(SUM(CASE
+                         WHEN t.category = 'PAYMENT' AND t.transaction_type IN ('paid', 'sent') THEN t.amount_paise
+                         WHEN t.category = 'SALE' AND t.transaction_type = 'received' THEN t.paid_amount_paise
+                     END) FILTER (WHERE e.entry_date_ist BETWEEN ?3 AND ?4), 0) AS paid_out
+                 FROM entry_activity_log e INDEXED BY idx_entry_activity_date_seq
+                 CROSS JOIN transactions t INDEXED BY sqlite_autoindex_transactions_1 ON t.id = e.tx_id
+                 WHERE e.entry_date_ist BETWEEN ?1 AND ?2 AND t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
+                 GROUP BY e.entry_date_ist
+             ), summary AS (
+                 SELECT COALESCE(SUM(sold), 0), COALESCE(SUM(paid_in), 0),
+                        COALESCE(SUM(purchased), 0), COALESCE(SUM(paid_out), 0),
+                        COALESCE(SUM(entries), 0)
+                 FROM daily WHERE day BETWEEN ?3 AND ?4
+             )
+             SELECT daily.day, daily.entries, summary.*
+             FROM summary LEFT JOIN daily ON TRUE";
+
+fn read_entry_activity_as_of(
+    conn: &Connection,
+    filter: &EntryActivityFilter,
+    today_ist: NaiveDate,
+) -> AppResult<EntryActivityResponse> {
+    let t0 = Instant::now();
     let window_start = today_ist - Duration::days(6);
     let window_start_ist = window_start.format("%Y-%m-%d").to_string();
     let window_end_ist = today_ist.format("%Y-%m-%d").to_string();
@@ -1776,33 +1856,7 @@ pub fn get_entry_activity_as_of(
     // posting in the window, while amounts cover the selected day or week.
     let mut day_counts: HashMap<String, i64> = HashMap::with_capacity(7);
     let (product_sent_paise, payment_received_paise, product_received_paise, payment_given_paise, total) = {
-        let mut stmt = conn.prepare(
-            "WITH daily AS MATERIALIZED (
-                 SELECT e.entry_date_ist AS day, COUNT(*) AS entries,
-                     COALESCE(SUM(CASE WHEN t.category = 'SALE' AND t.transaction_type = 'sent'
-                         THEN t.amount_paise END) FILTER (WHERE e.entry_date_ist BETWEEN ?3 AND ?4), 0) AS sold,
-                     COALESCE(SUM(CASE
-                         WHEN t.category = 'PAYMENT' AND t.transaction_type = 'received' THEN t.amount_paise
-                         WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.paid_amount_paise
-                     END) FILTER (WHERE e.entry_date_ist BETWEEN ?3 AND ?4), 0) AS paid_in,
-                     COALESCE(SUM(CASE WHEN t.category = 'SALE' AND t.transaction_type = 'received'
-                         THEN t.amount_paise END) FILTER (WHERE e.entry_date_ist BETWEEN ?3 AND ?4), 0) AS purchased,
-                     COALESCE(SUM(CASE
-                         WHEN t.category = 'PAYMENT' AND t.transaction_type IN ('paid', 'sent') THEN t.amount_paise
-                         WHEN t.category = 'SALE' AND t.transaction_type = 'received' THEN t.paid_amount_paise
-                     END) FILTER (WHERE e.entry_date_ist BETWEEN ?3 AND ?4), 0) AS paid_out
-                 FROM entry_activity_log e JOIN transactions t ON t.id = e.tx_id
-                 WHERE e.entry_date_ist BETWEEN ?1 AND ?2 AND t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
-                 GROUP BY e.entry_date_ist
-             ), summary AS (
-                 SELECT COALESCE(SUM(sold), 0), COALESCE(SUM(paid_in), 0),
-                        COALESCE(SUM(purchased), 0), COALESCE(SUM(paid_out), 0),
-                        COALESCE(SUM(entries), 0)
-                 FROM daily WHERE day BETWEEN ?3 AND ?4
-             )
-             SELECT daily.day, daily.entries, summary.*
-             FROM summary LEFT JOIN daily ON TRUE",
-        )?;
+        let mut stmt = conn.prepare(ENTRY_DAILY_TOTALS_SQL)?;
         let mut rows = stmt.query(params![&window_start_ist, &window_end_ist, query_start, query_end])?;
         let mut totals = (0, 0, 0, 0, 0);
         while let Some(row) = rows.next()? {
@@ -1903,9 +1957,9 @@ pub fn get_entry_activity_as_of(
     // Single indexed join query for Entry items (no N+1 customer/invoice queries)
     let page_sql = format!(
         "SELECT {TX_SELECT_COLS}, e.entry_seq, e.entry_date_ist, e.entered_at, c.legal_hold
-         FROM entry_activity_log e
-         JOIN transactions t ON t.id = e.tx_id
-         JOIN customers c ON c.id = t.customer_id
+         FROM entry_activity_log e INDEXED BY idx_entry_activity_date_seq
+         CROSS JOIN transactions t INDEXED BY sqlite_autoindex_transactions_1 ON t.id = e.tx_id
+         CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
          WHERE e.entry_date_ist >= ?1 AND e.entry_date_ist <= ?2
            AND t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
            {cursor_clause}
@@ -2000,4 +2054,65 @@ pub fn get_entry_activity_as_of(
         has_more,
         query_elapsed_us: t0.elapsed().as_micros() as i64,
     })
+}
+
+
+#[cfg(test)]
+mod page_hydration_plan_tests {
+    use super::*;
+
+    #[test]
+    fn point_hydration_and_entry_use_key_seeks_with_stale_statistics() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::db::DbPaths::from_data_dir(temp.path().join("db")).unwrap();
+        let mut conn = crate::db::open_connection(&paths.db_path).unwrap();
+        crate::db::run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
+        crate::db::seed_defaults(&conn, "unused").unwrap();
+        conn.execute_batch("ANALYZE;").unwrap();
+        let point_sql = format!("EXPLAIN QUERY PLAN {}", transaction_by_id_sql());
+        let totals_sql = format!("EXPLAIN QUERY PLAN {ENTRY_DAILY_TOTALS_SQL}");
+        let read_plan = |sql: &str, bound: &[&str]| {
+            conn.prepare(sql).unwrap()
+                .query_map(rusqlite::params_from_iter(bound.iter()), |row| row.get::<_, String>(3))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap().join("\n")
+        };
+        for stale in [false, true] {
+            if stale {
+                conn.execute_batch(
+                    "DELETE FROM sqlite_stat1 WHERE tbl IN ('transactions','customers','entry_activity_log');
+                     INSERT INTO sqlite_stat1 VALUES
+                       ('transactions','idx_tx_cust_date','1 1 1 1 1'),
+                       ('transactions','sqlite_autoindex_transactions_1','1 1'),
+                       ('customers','sqlite_autoindex_customers_1','1 1'),
+                       ('entry_activity_log','idx_entry_activity_date_seq','290 42 1 1');
+                     ANALYZE sqlite_schema;",
+                ).unwrap();
+            }
+            let point = read_plan(&point_sql, &["synthetic-posting"]);
+            assert!(point.contains("SEARCH t USING INDEX sqlite_autoindex_transactions_1"), "{point}");
+            assert!(point.contains("SEARCH c USING INDEX sqlite_autoindex_customers_1"), "{point}");
+            let totals = read_plan(&totals_sql, &["2026-04-01", "2026-04-07", "2026-04-01", "2026-04-07"]);
+            assert!(totals.contains("SEARCH e USING COVERING INDEX idx_entry_activity_date_seq"), "{totals}");
+            assert!(totals.contains("SEARCH t USING INDEX sqlite_autoindex_transactions_1"), "{totals}");
+            assert!(!totals.lines().any(|line| line.starts_with("SCAN t")), "{totals}");
+        }
+    }
+
+    #[test]
+    fn selected_postings_are_loaded_by_primary_key() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::HISAB_INITIAL_SQL).unwrap();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT t.id, c.name {} CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id",
+            posting_ids_from_sql(1)
+        );
+        let plan = conn.prepare(&sql).unwrap()
+            .query_map(["[]"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(plan.iter().any(|step| step.contains("SEARCH t USING INDEX sqlite_autoindex_transactions_1") || step.contains("SEARCH t USING COVERING INDEX sqlite_autoindex_transactions_1")), "{plan:?}");
+        assert!(plan.iter().any(|step| step.contains("SEARCH c USING INDEX sqlite_autoindex_customers_1")), "{plan:?}");
+        assert!(!plan.iter().any(|step| step == "SCAN t" || step.starts_with("SCAN t ")), "{plan:?}");
+    }
 }

@@ -186,6 +186,13 @@ pub struct CustomerDetailResponse {
     pub financials: CustomerFinancials,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomerWorkspace {
+    pub detail: CustomerDetailResponse,
+    pub ledger: PaginatedResponse<TransactionRecord>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateCustomerInput {

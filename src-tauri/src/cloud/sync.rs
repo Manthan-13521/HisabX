@@ -284,7 +284,6 @@ pub fn get_cloud_overview(state: &AppState) -> AppResult<CloudBackupOverview> {
     let db_size = fs::metadata(&state.paths.db_path).map(|m| m.len()).unwrap_or(0);
     state.with_conn(|conn| {
         let settings = load_cloud_settings(conn)?;
-        let fingerprint = compute_dataset_fingerprint(conn)?;
         let gd_state = load_provider_state(conn, "google_drive")?;
         let r2_state = load_provider_state(conn, "cloudflare_r2")?;
         let gd_backups = list_cached_provider_records(conn, "google_drive")?;
@@ -307,6 +306,11 @@ pub fn get_cloud_overview(state: &AppState) -> AppResult<CloudBackupOverview> {
                 .flatten()
                 .is_some();
 
+        let fingerprint = if gd_connected || r2_connected {
+            compute_dataset_fingerprint(conn)?
+        } else {
+            String::new()
+        };
         let recovery_key_available = state
             .secrets
             .get_secret(SECRET_RECOVERY_PASSWORD)
@@ -1031,17 +1035,16 @@ fn run_cloud_sync_locked(
         ));
     }
 
-    let (settings, gd_state, r2_state, fingerprint, business_id, business_name) =
+    let (settings, gd_state, r2_state, business_id, business_name) =
         state.with_conn(|conn| {
             let s = load_cloud_settings(conn)?;
             let gd = load_provider_state(conn, "google_drive")?;
             let r2 = load_provider_state(conn, "cloudflare_r2")?;
-            let fp = compute_dataset_fingerprint(conn)?;
             let bid = crate::db::get_db_instance_id(conn)?;
             let bname: String = conn
                 .query_row("SELECT name FROM business_profile WHERE id = 1", [], |r| r.get(0))
                 .unwrap_or_else(|_| "Hisab Business".into());
-            Ok((s, gd, r2, fp, bid, bname))
+            Ok((s, gd, r2, bid, bname))
         })?;
 
     if !force_manual && !settings.auto_cloud_enabled {
@@ -1090,6 +1093,8 @@ fn run_cloud_sync_locked(
             r2_result: None,
         });
     }
+
+    let fingerprint = state.compute_cloud_backup_fingerprint()?;
 
     let run_gd = wants_gd
         && provider_needs_sync(&gd_state, &fingerprint, settings.interval_hours, force_manual);

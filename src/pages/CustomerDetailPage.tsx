@@ -128,9 +128,9 @@ export function CustomerDetailPage() {
     };
   }, [deleteMenuOpen, exportMenuOpen]);
 
-  const { data: detail, isLoading: detailLoading } = useQuery({
+  const workspace = useQuery({
     queryKey: ["customer-detail", customerId],
-    queryFn: () => ipc.getCustomerDetail(customerId),
+    queryFn: () => ipc.getCustomerWorkspace(customerId),
     enabled: Boolean(customerId),
   });
 
@@ -174,16 +174,24 @@ export function CustomerDetailPage() {
     [customerId, dateRange, txTypeFilter, methodFilter, debouncedSearch, sortBy, sortDir, page, limit, cursorState]
   );
 
-  const { data: txData, isLoading: txLoading, isFetching: txFetching } = useQuery({
-    queryKey: ["customer-ledger", txFilter],
-    queryFn: () => ipc.listTransactions(txFilter),
-    enabled: Boolean(customerId),
+  const initialLedger = page === 1 && limit === 50 && sortBy === "date" && sortDir === "desc"
+    && !dateRange.startDate && !dateRange.endDate && !txTypeFilter && !methodFilter
+    && !debouncedSearch.trim() && !cursorState;
+  const filteredLedger = useQuery({
+    queryKey: ["customer-ledger", customerId, txFilter],
+    queryFn: () => ipc.listTransactions(txFilter, true),
+    enabled: Boolean(workspace.data) && !initialLedger,
+    retry: false,
   });
+  const detail = workspace.data?.detail;
+  const txData = initialLedger ? workspace.data?.ledger : filteredLedger.data;
+  const txLoading = !initialLedger && filteredLedger.isLoading;
+  const txFetching = initialLedger ? workspace.isFetching : filteredLedger.isFetching;
 
   const invalidateAll = () => {
     void qc.invalidateQueries({ queryKey: ["entry-activity"] });
     void qc.invalidateQueries({ queryKey: ["customer-detail", customerId] });
-    void qc.invalidateQueries({ queryKey: ["customer-ledger"] });
+    void qc.invalidateQueries({ queryKey: ["customer-ledger", customerId] });
     void qc.invalidateQueries({ queryKey: ["customers"] });
     void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
     void qc.invalidateQueries({ queryKey: ["hisab-analysis"] });
@@ -259,10 +267,7 @@ export function CustomerDetailPage() {
       };
       const res = await runTrackedExport(
         kind === "xlsx" ? "Customer Ledger Excel" : "Customer Ledger PDF",
-        () =>
-          kind === "xlsx"
-            ? ipc.exportCustomerHistoryXlsx(filter)
-            : ipc.exportCustomerHistoryPdf(filter),
+        () => ipc.exportCustomerHistoryDownload(filter, kind),
         (r) => r
       );
       toast.success(`Exported ${res.filename}`);
@@ -274,7 +279,21 @@ export function CustomerDetailPage() {
     }
   };
 
-  if (detailLoading || !detail) {
+  if (workspace.isError && !detail) {
+    return (
+      <div className="p-12 space-y-3 text-sm" role="alert">
+        <p>{parseIpcError(workspace.error)}</p>
+        <button type="button" className="text-brand" onClick={() => void workspace.refetch()}>
+          Retry loading customer
+        </button>
+        <button type="button" className="ml-4 text-muted" onClick={() => navigate("/customers")}>
+          Back to Customers
+        </button>
+      </div>
+    );
+  }
+
+  if (!detail) {
     return (
       <div className="p-12 flex items-center justify-center gap-2 text-sm text-muted">
         <Loader2 className="w-4 h-4 animate-spin text-brand" /> Loading customer ledger...
@@ -569,6 +588,14 @@ export function CustomerDetailPage() {
       </div>
 
       {/* Customer Account Ledger Table — Compact 8 columns */}
+      {!initialLedger && filteredLedger.isError && (
+        <div className="text-sm text-rose-500" role="alert">
+          {parseIpcError(filteredLedger.error)}{" "}
+          <button type="button" className="underline" onClick={() => void filteredLedger.refetch()}>
+            Retry ledger
+          </button>
+        </div>
+      )}
       <LedgerTransactionTable
         transactions={txData?.data ?? []}
         loading={txLoading}

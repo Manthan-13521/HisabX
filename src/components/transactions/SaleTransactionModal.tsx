@@ -465,7 +465,7 @@ export function SaleTransactionModal({
         notes: notes.trim(),
       });
     },
-    onSuccess: () => {
+    onSuccess: (posting) => {
       lastSaleAttemptRef.current = null;
       toast.success(
         isEditing
@@ -480,8 +480,11 @@ export function SaleTransactionModal({
       void qc.invalidateQueries({ queryKey: ["sales-register"] });
       void qc.invalidateQueries({ queryKey: ["product-catalog"] });
       void qc.invalidateQueries({ queryKey: ["customers"] });
-      void qc.invalidateQueries({ queryKey: ["customer-detail"] });
-      void qc.invalidateQueries({ queryKey: ["customer-ledger"] });
+      for (const id of new Set([posting.customerId, editingTransaction?.customerId])) {
+        if (!id) continue;
+        void qc.invalidateQueries({ queryKey: ["customer-detail", id] });
+        void qc.invalidateQueries({ queryKey: ["customer-ledger", id] });
+      }
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
       void qc.invalidateQueries({ queryKey: ["hisab-analysis"] });
       void qc.invalidateQueries({ queryKey: ["sales-trends"] });

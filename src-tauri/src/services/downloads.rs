@@ -258,15 +258,85 @@ pub fn save_and_register_download(
     })?;
 
     let (actual_filename, actual_path) = create_unique_export_file(downloads_dir, &safe_name, &bytes)?;
+    register_published_download(conn, actual_filename, &actual_path, mime_type, bytes.len() as u64)
+}
+
+pub(crate) fn stage_encoded_download(
+    downloads_dir: &Path,
+    data_b64: &str,
+) -> AppResult<(tempfile::NamedTempFile, u64)> {
+    let bytes = B64.decode(data_b64.trim())
+        .map_err(|_| AppError::Validation("Invalid exported file payload".into()))?;
+    housekeeping::ensure_disk_space(
+        downloads_dir, bytes.len() as u64 + 1024 * 1024, "saving downloaded report",
+    )?;
+    fs::create_dir_all(downloads_dir)?;
+    let mut staged = tempfile::Builder::new().prefix(".hisab-report-").tempfile_in(downloads_dir)?;
+    staged.write_all(&bytes)?;
+    staged.as_file().sync_all()?;
+    Ok((staged, bytes.len() as u64))
+}
+
+pub(crate) fn seal_staged_download(
+    staged: &mut tempfile::NamedTempFile,
+    signature: &[u8],
+) -> AppResult<u64> {
+    use std::io::{Read, Seek};
+    staged.as_file_mut().sync_all()?;
+    let size = staged.as_file().metadata()?.len();
+    staged.as_file_mut().rewind()?;
+    let mut actual = vec![0; signature.len()];
+    staged.as_file_mut().read_exact(&mut actual)?;
+    if actual != signature {
+        return Err(AppError::Storage("Generated report failed file format validation".into()));
+    }
+    Ok(size)
+}
+
+pub(crate) fn publish_staged_download(
+    mut staged: tempfile::NamedTempFile,
+    downloads_dir: &Path,
+    filename: &str,
+) -> AppResult<(String, PathBuf)> {
+    let safe_name = sanitize_export_filename(filename)?;
+    let stem = Path::new(&safe_name).file_stem().and_then(|s| s.to_str()).unwrap_or("hisab_export");
+    let ext = Path::new(&safe_name).extension().and_then(|s| s.to_str()).unwrap_or("bin");
+    for suffix in 0..=1000 {
+        let name = match suffix {
+            0 => safe_name.clone(),
+            1000 => format!("{stem}_{}.{ext}", Uuid::new_v4().simple()),
+            _ => format!("{stem} ({suffix}).{ext}"),
+        };
+        let target = downloads_dir.join(&name);
+        match staged.persist_noclobber(&target) {
+            Ok(file) => {
+                drop(file);
+                return Ok((name, strip_verbatim_prefix(&target)));
+            }
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staged = error.file;
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+    }
+    Err(AppError::Storage("Could not reserve a report filename".into()))
+}
+
+pub(crate) fn register_published_download(
+    conn: &Connection,
+    filename: String,
+    path: &Path,
+    mime_type: &str,
+    size_bytes: u64,
+) -> AppResult<SaveDownloadResult> {
     let new_item = StoredDownloadEntry {
         id: Uuid::new_v4().to_string(),
-        filename: actual_filename,
-        file_path: normalize_no_verbatim(&actual_path).to_string_lossy().to_string(),
+        filename,
+        file_path: normalize_no_verbatim(path).to_string_lossy().to_string(),
         mime_type: mime_type.trim().to_string(),
-        size_bytes: bytes.len() as u64,
+        size_bytes,
         downloaded_at: Utc::now().to_rfc3339(),
     };
-
     let mut history = read_stored_entries(conn)?;
     history.insert(0, new_item.clone());
     history.truncate(MAX_RECENT_DOWNLOADS);

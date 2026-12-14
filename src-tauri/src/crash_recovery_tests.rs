@@ -468,10 +468,20 @@ fn cleanup_keeps_rollback_data_and_resumes_queued_file_deletion() {
 }
 
 fn prior_schema(paths: &DbPaths) {
-    // Remove only the v18 schema delta from a populated, current disposable database.
+    // Reconstruct the v17 schema in a disposable populated database.
     let conn = db::open_existing_connection(&paths.db_path).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    conn.execute_batch(include_str!("../tests/fixtures/drop_v20_search_projections.sql")).unwrap();
+    let triggers = conn.prepare(
+        "SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'cleanup_revision_%'",
+    ).unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    for name in triggers {
+        assert!(name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'));
+        conn.execute_batch(&format!("DROP TRIGGER {name};")).unwrap();
+    }
     conn.execute_batch(
-        "BEGIN IMMEDIATE;
+        "DROP TABLE cleanup_data_revision;
          DROP TRIGGER sales_register_daily_insert;
          DROP TRIGGER sales_register_daily_delete;
          DROP TRIGGER sales_register_daily_update_old;
@@ -480,7 +490,7 @@ fn prior_schema(paths: &DbPaths) {
          DROP INDEX idx_tx_active_payment_id;
          DROP VIEW active_sales_register_posting;
          DROP TABLE sales_register_daily_totals;
-         DELETE FROM schema_migrations WHERE version=18;
+         DELETE FROM schema_migrations WHERE version>=18;
          COMMIT;",
     )
     .unwrap();
@@ -512,7 +522,7 @@ fn migration_rolls_back_atomically_and_restarts_with_exact_backfill() {
         let expected = if point == "migration-before-commit" {
             (17, 0, 1000, 1000)
         } else {
-            (18, 8, 1000, 1000)
+            (db::SCHEMA_VERSION, 8, 1000, 1000)
         };
         assert_eq!(migration_state(&saved), expected);
         drop(saved);
@@ -534,7 +544,7 @@ fn migration_rolls_back_atomically_and_restarts_with_exact_backfill() {
         for _ in 0..2 {
             open(&paths.data_dir)
                 .with_conn(|conn| {
-                    assert_eq!(migration_state(conn), (18, 8, 1000, 1000));
+                    assert_eq!(migration_state(conn), (db::SCHEMA_VERSION, 8, 1000, 1000));
                     assert_ledger(conn, &baseline, &[(1000, 1)], 1000)
                 })
                 .unwrap();

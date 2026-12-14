@@ -1104,77 +1104,28 @@ pub fn download_verified_backup(
         "{}/drive/v3/files/{}?alt=media",
         endpoints.api_base, backup.remote_id
     );
-    let mut resp = client
-        .get(&dl_url)
-        .bearer_auth(&token)
-        .send()
-        .map_err(|e| AppError::Storage(format!("Drive backup download failed: {e}")))?;
-    if resp.status() == StatusCode::UNAUTHORIZED {
-        token = ensure_valid_access_token(secrets, client_id, endpoint_override, true)?;
-        resp = client
-            .get(&dl_url)
-            .bearer_auth(&token)
-            .send()
-            .map_err(|e| AppError::Storage(format!("Drive backup download failed: {e}")))?;
-    }
-    if !resp.status().is_success() {
-        let s = resp.status();
-        let b = resp.text().unwrap_or_default();
-        return Err(map_drive_http_error(s, &b));
-    }
-    if let Some(parent) = dest_enc_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if let Some(expected_len) = resp.content_length() {
-        if backup.ciphertext_size_bytes > 0 && expected_len != backup.ciphertext_size_bytes {
-            return Err(AppError::Validation(format!(
-                "Google Drive backup size mismatch: expected {} bytes, server advertised {} bytes",
-                backup.ciphertext_size_bytes, expected_len
-            )));
-        }
-    }
-    let part_path = dest_enc_path.with_extension("part");
-    let dl_res: AppResult<()> = (|| {
-        let mut out = File::create(&part_path)?;
-        let mut buf = [0u8; 64 * 1024];
-        let mut downloaded_bytes: u64 = 0;
-        loop {
-            let n = resp
-                .read(&mut buf)
-                .map_err(|e| AppError::Storage(format!("Drive download read interrupted: {e}")))?;
-            if n == 0 {
-                break;
+    super::download::download_to_file(
+        dest_enc_path, backup.ciphertext_size_bytes, &backup.ciphertext_sha256, |resume| {
+            let send = |token: &str| {
+                let mut request = client.get(&dl_url).bearer_auth(token);
+                if let Some((offset, etag)) = resume {
+                    request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"))
+                        .header(reqwest::header::IF_MATCH, etag);
+                }
+                request.send().map_err(|e| AppError::Storage(format!("Drive download failed: {e}")))
+            };
+            let mut response = send(&token)?;
+            if response.status() == StatusCode::UNAUTHORIZED {
+                token = ensure_valid_access_token(secrets, client_id, endpoint_override, true)?;
+                response = send(&token)?;
             }
-            out.write_all(&buf[..n])?;
-            downloaded_bytes = downloaded_bytes.saturating_add(n as u64);
-        }
-        out.sync_all()?;
-
-        if backup.ciphertext_size_bytes > 0 && downloaded_bytes != backup.ciphertext_size_bytes {
-            return Err(AppError::Storage(format!(
-                "Google Drive download truncated: expected {} bytes, got {} bytes",
-                backup.ciphertext_size_bytes, downloaded_bytes
-            )));
-        }
-
-        let got_sha = crate::storage::sha256_file(&part_path)?;
-        if !backup.ciphertext_sha256.is_empty()
-            && !got_sha.eq_ignore_ascii_case(&backup.ciphertext_sha256)
-        {
-            return Err(AppError::Validation(
-                "Downloaded Google Drive backup failed SHA-256 verification".into(),
-            ));
-        }
-        if dest_enc_path.exists() {
-            let _ = fs::remove_file(dest_enc_path);
-        }
-        fs::rename(&part_path, dest_enc_path)?;
-        Ok(())
-    })();
-    if dl_res.is_err() {
-        let _ = fs::remove_file(&part_path);
-    }
-    dl_res
+            if !response.status().is_success() {
+                let status = response.status();
+                return Err(map_drive_http_error(status, &response.text().unwrap_or_default()));
+            }
+            Ok(response)
+        },
+    )
 }
 
 /// Permanently deletes an eligible Hisab-managed backup file from Google Drive

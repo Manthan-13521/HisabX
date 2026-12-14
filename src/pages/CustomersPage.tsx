@@ -51,7 +51,8 @@ export function CustomersPage() {
         balanceType: balanceFilter || undefined,
         page,
         limit,
-      }),
+      }, true),
+    retry: false,
   });
 
   function openCreate() {

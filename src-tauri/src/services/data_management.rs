@@ -256,7 +256,7 @@ fn protected_invoice_tx_ids(conn: &Connection) -> AppResult<HashSet<String>> {
     // Also protect any reversal row pointing to a protected tx
     if !set.is_empty() {
         let mut rev_stmt = conn.prepare(
-            "SELECT id, reversal_of_tx_id FROM transactions WHERE reversal_of_tx_id IS NOT NULL",
+            "SELECT id, reversal_of_tx_id FROM transactions INDEXED BY idx_tx_reversal_of WHERE reversal_of_tx_id IS NOT NULL",
         )?;
         for r in rev_stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -302,37 +302,18 @@ pub fn get_cleanup_generation(conn: &Connection) -> i64 {
 }
 
 fn compute_snapshot_hash(conn: &Connection) -> AppResult<String> {
-    let mut hasher = Sha256::new();
-    hasher.update(get_cleanup_generation(conn).to_le_bytes());
+    let revision: i64 = conn.query_row(
+        "SELECT revision FROM cleanup_data_revision WHERE id = 1", [], |r| r.get(0),
+    )?;
     let policy = get_retention_policy_snapshot(conn)?;
-    hasher.update(policy.effective_statutory_cutoff_date.as_deref().unwrap_or_default().as_bytes());
-    hasher.update(policy.companies_act_earliest_deletable_date.as_deref().unwrap_or_default().as_bytes());
-    // A delete preview authorizes the state the owner saw, including edits that leave
-    // row counts and total balances unchanged. Length delimit fields for stable hashing.
-    for sql in [
-        "SELECT json_array(entity_type, gst_registration_type) FROM business_profile WHERE id=1",
-        "SELECT json_array(id, updated_at, tx_date, category, doc_kind, is_reversed, reversal_of_tx_id, receipt_attachment_id) FROM transactions ORDER BY rowid",
-        "SELECT json_array(id, updated_at, expense_date, is_reversed, receipt_attachment_id) FROM expenses ORDER BY rowid",
-        "SELECT json_array(id, updated_at, current_due_paise, legal_hold) FROM customers ORDER BY rowid",
-        "SELECT json_array(id, linked_sale_tx_id, customer_id, invoice_date, is_gst_invoice) FROM invoices ORDER BY rowid",
-        "SELECT json_array(id, cleanup_generation) FROM statutory_archived_transactions ORDER BY rowid",
-        "SELECT json_array(period_key, start_date, end_date) FROM closed_financial_periods ORDER BY rowid",
-        "SELECT json_array(id, updated_at, wage_type, salary_paise, legal_hold, opening_net_balance_paise) FROM labour_staff ORDER BY rowid",
-        "SELECT json_array(id, labour_id, att_date, status, overtime_paise, daily_rate_snapshot_paise, updated_at) FROM labour_attendance ORDER BY rowid",
-        "SELECT json_array(id, updated_at, earned_wages_paise, retention_purged_at) FROM labour_monthly_summaries ORDER BY rowid",
-        "SELECT json_array(id, labour_id, payment_date, net_paid_paise, is_reversed) FROM labour_payments ORDER BY rowid",
-        "SELECT json_array(id, staff_id, entry_date, amount_paise, is_reversed, updated_at) FROM labour_advance_entries ORDER BY rowid",
-    ] {
-        hasher.update(sql.as_bytes());
-        let mut stmt = conn.prepare(sql)?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let value: &str = row.get_ref(0)?.as_str().map_err(|e| AppError::Database(e.to_string()))?;
-            hasher.update((value.len() as u64).to_le_bytes());
-            hasher.update(value.as_bytes());
-        }
-    }
-    Ok(hex::encode(hasher.finalize()))
+    let inputs = serde_json::to_vec(&(
+        revision,
+        get_cleanup_generation(conn),
+        policy.effective_statutory_cutoff_date,
+        policy.gst_earliest_deletable_date,
+        policy.companies_act_earliest_deletable_date,
+    )).map_err(|e| AppError::Internal(format!("Failed to encode cleanup revision: {e}")))?;
+    Ok(format!("revision-v1:{}", hex::encode(Sha256::digest(inputs))))
 }
 
 pub fn get_data_management_overview(
@@ -732,7 +713,7 @@ fn evaluate_party_ledger_scope(
 
     let sql = format!(
         "SELECT t.id, t.amount_paise, t.is_reversed, t.receipt_attachment_id, t.tx_date
-         FROM transactions t
+         FROM transactions t INDEXED BY idx_tx_cust_date
          WHERE {}",
         clauses.join(" AND ")
     );
@@ -757,7 +738,7 @@ fn evaluate_party_ledger_scope(
     let mut protected_skipped = 0i64;
     if cutoff_exclusive.is_some() && !all_in_scope.is_empty() {
         let mut links = conn.prepare(
-            "SELECT id, reversal_of_tx_id FROM transactions WHERE customer_id = ?1 AND reversal_of_tx_id IS NOT NULL",
+            "SELECT id, reversal_of_tx_id FROM transactions INDEXED BY idx_tx_cust_date WHERE customer_id = ?1 AND reversal_of_tx_id IS NOT NULL",
         )?;
         let pairs = links
             .query_map([customer_id], |row| {
@@ -821,8 +802,8 @@ fn evaluate_party_ledger_scope(
         conn.query_row(
             &format!(
                 "SELECT COUNT(*)
-                 FROM transaction_items ti
-                 JOIN transactions t ON t.id = ti.transaction_id
+                 FROM transactions t INDEXED BY idx_tx_cust_date
+                 CROSS JOIN transaction_items ti INDEXED BY idx_tx_items_tx ON ti.transaction_id = t.id
                  WHERE {}",
                 clauses.join(" AND ")
             ),
@@ -831,13 +812,17 @@ fn evaluate_party_ledger_scope(
         )
         .unwrap_or(0)
     } else {
-        let mut item_stmt =
-            conn.prepare("SELECT COUNT(*) FROM transaction_items WHERE transaction_id = ?1")?;
-        let mut cnt = 0i64;
-        for tid in &eligible_tx_ids {
-            cnt += item_stmt.query_row([tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        let mut item_stmt = conn.prepare(
+            "SELECT COUNT(*) FROM json_each(?1) ids
+             CROSS JOIN transaction_items ti INDEXED BY idx_tx_items_tx ON ti.transaction_id = ids.value",
+        )?;
+        let mut count = 0i64;
+        for batch in eligible_tx_ids.chunks(512) {
+            let json = serde_json::to_string(batch)
+                .map_err(|e| AppError::Internal(format!("Failed to encode cleanup scope: {e}")))?;
+            count += item_stmt.query_row([json], |row| row.get::<_, i64>(0))?;
         }
-        cnt
+        count
     };
 
     Ok(TxEvalResult {
@@ -879,10 +864,15 @@ fn evaluate_tx_scope(
         clauses.push(format!("t.tx_date <= ?{}", binds.len()));
     }
 
+    let transactions = if customer_id.is_some() {
+        "transactions t INDEXED BY idx_tx_cust_date"
+    } else {
+        "transactions t"
+    };
     let sql = format!(
         "SELECT t.id, t.amount_paise, t.is_reversed, c.legal_hold, t.receipt_attachment_id, t.tx_date
-         FROM transactions t
-         JOIN customers c ON c.id = t.customer_id
+         FROM {transactions}
+         CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
          WHERE {}",
         clauses.join(" AND ")
     );
@@ -914,7 +904,7 @@ fn evaluate_tx_scope(
 
     // If one half is outside this cleanup, keep the other half so the retained
     // reversal still points to its original record.
-    let mut links = conn.prepare("SELECT id, reversal_of_tx_id FROM transactions WHERE reversal_of_tx_id IS NOT NULL")?;
+    let mut links = conn.prepare("SELECT id, reversal_of_tx_id FROM transactions INDEXED BY idx_tx_reversal_of WHERE reversal_of_tx_id IS NOT NULL")?;
     let pairs = links.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     if !pairs.is_empty() {
@@ -1071,6 +1061,34 @@ fn find_settled_deletable_parties(
 pub fn preview_cleanup(
     conn: &Connection,
     req: CleanupPreviewRequest,
+) -> AppResult<CleanupPreviewResult> {
+    let preview = prepare_cleanup_preview(conn, &req)?;
+    persist_cleanup_preview(conn, &req, &preview)?;
+    Ok(preview)
+}
+
+pub(crate) fn persist_cleanup_preview(
+    conn: &Connection,
+    req: &CleanupPreviewRequest,
+    preview: &CleanupPreviewResult,
+) -> AppResult<()> {
+    if compute_snapshot_hash(conn)? != preview.snapshot_hash {
+        return Err(AppError::Conflict("Database state changed while preparing the preview. Please try again.".into()));
+    }
+    let payload_json = serde_json::to_string(req)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize preview: {e}")))?;
+    conn.execute(
+        "INSERT INTO data_cleanup_previews (preview_id, operation, payload_json, snapshot_hash, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![preview.preview_id, preview.operation, payload_json, preview.snapshot_hash,
+                preview.expires_at, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn prepare_cleanup_preview(
+    conn: &Connection,
+    req: &CleanupPreviewRequest,
 ) -> AppResult<CleanupPreviewResult> {
     let op = req.operation.trim().to_uppercase();
     let mut blockers = Vec::new();
@@ -1473,22 +1491,6 @@ pub fn preview_cleanup(
     let snapshot_hash = compute_snapshot_hash(conn)?;
     let now = Utc::now();
     let expires_at = (now + Duration::minutes(15)).to_rfc3339();
-    let payload_json = serde_json::to_string(&req)
-        .map_err(|e| AppError::Internal(format!("Failed to serialize preview: {e}")))?;
-
-    conn.execute(
-        "INSERT INTO data_cleanup_previews (preview_id, operation, payload_json, snapshot_hash, expires_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            preview_id,
-            op,
-            payload_json,
-            snapshot_hash,
-            expires_at,
-            now.to_rfc3339()
-        ],
-    )?;
-
     Ok(CleanupPreviewResult {
         preview_id,
         snapshot_hash,
@@ -1582,15 +1584,15 @@ fn summarize_and_delete_transactions(
                 t.cgst_paise, t.sgst_paise, t.igst_paise, t.subtotal_paise,
                 t.payment_method, t.receipt_attachment_id, t.is_reversed,
                 t.total_direct_cost_paise, t.reference_no, t.received_kind
-         FROM transactions t
-         JOIN customers c ON c.id = t.customer_id
+         FROM transactions t INDEXED BY sqlite_autoindex_transactions_1
+         CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
          WHERE t.id = ?1",
     )?;
     let mut st_items = tx.prepare_cached(
         "SELECT
             COALESCE(SUM(CASE WHEN direct_cost_paise IS NOT NULL THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN direct_cost_paise IS NULL THEN 1 ELSE 0 END), 0)
-         FROM transaction_items WHERE transaction_id = ?1",
+         FROM transaction_items INDEXED BY idx_tx_items_tx WHERE transaction_id = ?1",
     )?;
 
     for tid in tx_ids {
@@ -2321,12 +2323,12 @@ pub fn execute_cleanup(
         let parsed_req: CleanupPreviewRequest = serde_json::from_str(&payload_json)
             .map_err(|e| AppError::Internal(format!("Invalid preview payload: {e}")))?;
 
-        let preview_check = preview_cleanup(&tx, parsed_req.clone())?;
-        if preview_check.snapshot_hash != preview_hash {
+        if compute_snapshot_hash(&tx)? != preview_hash {
             return Err(AppError::Conflict(
                 "Database state changed since preview was generated. Please generate a fresh preview.".into(),
             ));
         }
+        let preview_check = prepare_cleanup_preview(&tx, &parsed_req)?;
         if !preview_check.can_execute {
             return Err(AppError::Conflict(preview_check.blockers.join(" ")));
         }
@@ -2947,8 +2949,8 @@ pub fn execute_cleanup(
             }
         }
         tx.execute(
-            "DELETE FROM data_cleanup_previews WHERE preview_id = ?1 OR preview_id = ?2",
-            params![req.preview_id, preview_check.preview_id],
+            "DELETE FROM data_cleanup_previews WHERE preview_id = ?1",
+            [&req.preview_id],
         )?;
 
         // Persist automatic maintenance state atomically with the deletion commit so

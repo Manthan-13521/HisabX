@@ -10,7 +10,7 @@ use crate::models::{
     BusinessProfile, CustomerFinancials, CustomerHistoryExportFilter, CustomerRecord, ExportResult,
 };
 use crate::services::business::get_business_profile;
-use crate::services::customers::{compute_customer_financials, get_customer_detail};
+use crate::services::customers::get_customer_detail;
 use crate::services::exports::friendly_tx_label_ext;
 use crate::services::pdf::{wrap_text, PdfFont};
 use crate::services::report_layout::{ReportPdf, LEFT};
@@ -341,7 +341,7 @@ fn entry_matches_filters(
     true
 }
 
-fn build_customer_history_report(
+pub(crate) fn build_customer_history_report(
     conn: &Connection,
     filter: &CustomerHistoryExportFilter,
 ) -> AppResult<CustomerHistoryReportData> {
@@ -352,7 +352,7 @@ fn build_customer_history_report(
 
     let detail = get_customer_detail(conn, cid)?;
     let business = get_business_profile(conn)?;
-    let all_time_financials = compute_customer_financials(conn, cid)?;
+    let all_time_financials = detail.financials;
 
     let start_date = filter
         .start_date
@@ -1175,6 +1175,11 @@ pub fn export_customer_history_pdf(
     filter: &CustomerHistoryExportFilter,
 ) -> AppResult<ExportResult> {
     let data = build_customer_history_report(conn, filter)?;
+    let (filename, bytes) = render_customer_history_pdf(&data);
+    Ok(to_export_result(filename, "application/pdf", bytes))
+}
+
+pub(crate) fn render_customer_history_pdf(data: &CustomerHistoryReportData) -> (String, Vec<u8>) {
     let period_dmy = format_period_dmy(data.start_date.as_deref(), data.end_date.as_deref());
     let stmt_date = today_ist_dmy();
     let mut report = ReportPdf::new(&data.business.name, "Customer Statement", &period_dmy, false);
@@ -1442,7 +1447,7 @@ pub fn export_customer_history_pdf(
         slug,
         Utc::now().format("%Y%m%d")
     );
-    Ok(to_export_result(filename, "application/pdf", bytes))
+    (filename, bytes)
 }
 
 fn write_iso_date_cell(
@@ -1476,6 +1481,15 @@ pub fn export_customer_history_xlsx(
     filter: &CustomerHistoryExportFilter,
 ) -> AppResult<ExportResult> {
     let data = build_customer_history_report(conn, filter)?;
+    let (filename, mut workbook) = build_customer_history_workbook(&data)?;
+    Ok(to_export_result(filename, XLSX_MIME, workbook.save_to_buffer().map_err(xlsx_err)?))
+}
+
+pub(crate) const XLSX_MIME: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+pub(crate) fn build_customer_history_workbook(
+    data: &CustomerHistoryReportData,
+) -> AppResult<(String, Workbook)> {
     let stmt_date = today_ist_dmy();
     let period_dmy = format_period_dmy(data.start_date.as_deref(), data.end_date.as_deref());
 
@@ -1808,18 +1822,13 @@ pub fn export_customer_history_xlsx(
             .map_err(xlsx_err)?;
     }
 
-    let bytes = wb.save_to_buffer().map_err(xlsx_err)?;
     let slug = sanitize_filename_slug(&data.customer.name);
     let filename = format!(
         "hisab_customer_ledger_{}_{}.xlsx",
         slug,
         Utc::now().format("%Y%m%d")
     );
-    Ok(to_export_result(
-        filename,
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        bytes,
-    ))
+    Ok((filename, wb))
 }
 
 #[cfg(test)]

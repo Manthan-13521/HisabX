@@ -91,7 +91,8 @@ export function SalesPage() {
 
   const { data: reg, isLoading, isFetching } = useQuery({
     queryKey: ["sales-register", filter],
-    queryFn: () => ipc.listSalesRegister(filter),
+    queryFn: () => ipc.listSalesRegister(filter, true),
+    retry: false,
   });
 
   const rows = reg?.data ?? [];
