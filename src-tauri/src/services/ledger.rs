@@ -1173,7 +1173,7 @@ fn cache_active_search(conn: &Connection, entry: ActiveSearchCache) {
     }
 }
 
-/// Look up the first chronological page and totals in a single SQLite snapshot.
+/// Look up the first indexed page and totals in a single SQLite snapshot.
 /// Other filters, later pages and exports keep their normal path.
 fn active_search_page(
     conn: &Connection,
@@ -1185,12 +1185,13 @@ fn active_search_page(
     let Some(term) = filter.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
+    let amount_sort = matches!(register, ActiveRegister::Sales) && filter.sort_by.as_deref() == Some("amount");
     if all_matches
         || filter.include_reversed.unwrap_or(true)
         || filter.only_payments.unwrap_or(false)
         || filter.page.unwrap_or(1) > 1
         || filter.cursor_epoch_ms.is_some()
-        || !matches!(filter.sort_by.as_deref(), None | Some("") | Some("date"))
+        || (!amount_sort && !matches!(filter.sort_by.as_deref(), None | Some("") | Some("date")))
         || term.contains('\0')
         || [
             &filter.customer_id,
@@ -1210,7 +1211,19 @@ fn active_search_page(
     let dir = if filter.sort_dir.as_deref() == Some("asc") { "ASC" } else { "DESC" };
     let ctes = include_str!("active_register_search.sql");
     let sql = match register {
-        ActiveRegister::Sales => include_str!("indexed_sales_search.sql").replace("{dir}", dir),
+        ActiveRegister::Sales => {
+            let (page, order) = if amount_sort {
+                (include_str!("indexed_sales_party_amount.sql"),
+                 format!("amount_paise {dir}, tx_date_epoch_ms DESC, id DESC"))
+            } else {
+                (include_str!("indexed_sales_party_date.sql"),
+                 format!("tx_date_epoch_ms {dir}, created_at {dir}, id {dir}"))
+            };
+            include_str!("indexed_sales_search.sql")
+                .replace("{party_page}", page)
+                .replace("{order}", &order)
+                .replace("{dir}", dir)
+        }
         ActiveRegister::Payments => format!(
             "{ctes}, postings AS MATERIALIZED (
                  SELECT t.id, t.tx_date_epoch_ms, t.created_at, t.category,
@@ -1246,6 +1259,7 @@ fn active_search_page(
     let pattern = format!("%{folded}%");
     let limit = filter.limit.unwrap_or(50).clamp(1, 200);
     let reg_kind: u8 = match register {
+        ActiveRegister::Sales if amount_sort => 3,
         ActiveRegister::Sales => 1,
         ActiveRegister::Payments => 2,
     };

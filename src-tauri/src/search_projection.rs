@@ -173,6 +173,8 @@ mod tests {
         insert(&conn, "beta-reference", &beta, 53, "received", "", "ALPHA#19");
         insert(&conn, "beta-item", &beta, 55, "received", "", "");
         insert(&conn, "beta-unrelated", &beta, 56, "sent", "unrelated", "");
+        conn.execute("UPDATE transactions SET amount_paise=18 WHERE id='alpha-04'", []).unwrap();
+        conn.execute("UPDATE transactions SET amount_paise=912 WHERE id='beta-item'", []).unwrap();
         conn.execute(
             "INSERT INTO transaction_items(transaction_id,name,qty_milli,price_paise)
              VALUES ('beta-item','Alpha Šhop spare',1000,105),('beta-item','Alpha wrench',1000,105)",
@@ -180,10 +182,11 @@ mod tests {
         ).unwrap();
         let verify = |conn: &Connection| {
             for term in ["alpha", "Alp_a", "alpha%shop", "Šhop", "šhop", "#19", "a", "%", "missing!"] {
-                for dir in ["asc", "desc"] {
+                for (sort_by, dir) in [(None, "asc"), (None, "desc"), (Some("amount"), "asc"), (Some("amount"), "desc")] {
                     let filter = TransactionFilter {
                         category: Some("SALE".into()), include_reversed: Some(false),
-                        search: Some(term.into()), sort_dir: Some(dir.into()), limit: Some(5),
+                        search: Some(term.into()), sort_by: sort_by.map(str::to_owned),
+                        sort_dir: Some(dir.into()), limit: Some(5),
                         ..Default::default()
                     };
                     let global = ledger::list_sales_register(conn, &filter).unwrap();

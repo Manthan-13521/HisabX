@@ -16,3 +16,4 @@ DROP TABLE IF EXISTS register_search_trigram;
 DROP TABLE IF EXISTS register_search_terms;
 DROP INDEX IF EXISTS idx_sale_long_notes_search;
 DROP TABLE IF EXISTS customer_active_postings;
+DROP INDEX IF EXISTS idx_tx_active_sale_amount_order;
