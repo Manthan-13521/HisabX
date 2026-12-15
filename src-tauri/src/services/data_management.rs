@@ -302,6 +302,8 @@ pub fn get_cleanup_generation(conn: &Connection) -> i64 {
 }
 
 fn compute_snapshot_hash(conn: &Connection) -> AppResult<String> {
+    #[cfg(feature = "qa-instrumentation")]
+    let started = std::time::Instant::now();
     let revision: i64 = conn.query_row(
         "SELECT revision FROM cleanup_data_revision WHERE id = 1", [], |r| r.get(0),
     )?;
@@ -313,7 +315,12 @@ fn compute_snapshot_hash(conn: &Connection) -> AppResult<String> {
         policy.gst_earliest_deletable_date,
         policy.companies_act_earliest_deletable_date,
     )).map_err(|e| AppError::Internal(format!("Failed to encode cleanup revision: {e}")))?;
-    Ok(format!("revision-v1:{}", hex::encode(Sha256::digest(inputs))))
+    let hash = format!("revision-v1:{}", hex::encode(Sha256::digest(inputs)));
+    #[cfg(feature = "qa-instrumentation")]
+    crate::qa_trace::event(serde_json::json!({
+        "kind": "cleanup_revision_check", "elapsed_us": started.elapsed().as_micros(),
+    }));
+    Ok(hash)
 }
 
 pub fn get_data_management_overview(

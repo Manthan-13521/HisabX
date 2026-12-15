@@ -519,8 +519,14 @@ impl AppState {
         token: &str,
         query: impl FnOnce(&Connection) -> AppResult<T>,
     ) -> AppResult<T> {
+        #[cfg(feature = "qa-instrumentation")]
+        let wait_started = std::time::Instant::now();
         let mut reader = slot.lock()
             .map_err(|_| AppError::Internal("Read connection lock poisoned".into()))?;
+        #[cfg(feature = "qa-instrumentation")]
+        crate::qa_trace::event(serde_json::json!({
+            "kind": "reader_lock_acquired", "wait_us": wait_started.elapsed().as_micros(),
+        }));
         if !*self.db_integrity_ok.lock()
             .map_err(|_| AppError::Internal("Integrity lock poisoned".into()))? {
             return Err(AppError::DatabaseCorrupted("The active workspace is unavailable".into()));

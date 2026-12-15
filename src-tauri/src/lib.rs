@@ -1848,14 +1848,44 @@ fn cmd_preview_data_cleanup(
     request: services::data_management::CleanupPreviewRequest,
     state: tauri::State<AppState>,
 ) -> Result<services::data_management::CleanupPreviewResult, String> {
-    let preview = state.with_report_reader(&token, |conn| {
-        services::data_management::prepare_cleanup_preview(conn, &request)
-    }).map_err(|e| e.to_ipc_string())?;
-    state.with_conn(|conn| {
-        auth::require_session(conn, &token)?;
-        services::data_management::persist_cleanup_preview(conn, &request, &preview)
-    }).map_err(|e| e.to_ipc_string())?;
-    Ok(preview)
+    preview_data_cleanup_inner(&state, &token, &request).map_err(|e| e.to_ipc_string())
+}
+
+fn preview_data_cleanup_inner(
+    state: &AppState,
+    token: &str,
+    request: &services::data_management::CleanupPreviewRequest,
+) -> error::AppResult<services::data_management::CleanupPreviewResult> {
+    #[cfg(feature = "qa-instrumentation")]
+    let trace_stage = {
+        let started = std::time::Instant::now();
+        move |stage: &'static str| {
+            crate::qa_trace::event(serde_json::json!({
+                "kind": "cleanup_preview_stage", "stage": stage,
+                "elapsed_us": started.elapsed().as_micros(),
+            }));
+        }
+    };
+    state.with_report_reader(token, |conn| {
+        #[cfg(feature = "qa-instrumentation")]
+        trace_stage("reader_authorized");
+        let preview = services::data_management::prepare_cleanup_preview(conn, request)?;
+        #[cfg(feature = "qa-instrumentation")]
+        trace_stage("scope_ready");
+
+        // The report reader keeps restore from replacing the database while
+        // SQLite serializes this short preview write with financial writes.
+        let mut connection = db::open_existing_connection(&state.paths.db_path)?;
+        let write = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        #[cfg(feature = "qa-instrumentation")]
+        trace_stage("writer_transaction_started");
+        auth::require_session(&write, token)?;
+        services::data_management::persist_cleanup_preview(&write, request, &preview)?;
+        write.commit()?;
+        #[cfg(feature = "qa-instrumentation")]
+        trace_stage("preview_persisted");
+        Ok(preview)
+    })
 }
 
 fn execute_data_cleanup_inner(
@@ -2590,6 +2620,69 @@ mod privileged_command_tests {
         let payload: serde_json::Value = serde_json::from_str(&error).unwrap();
         assert_eq!(payload["code"], "CONFLICT");
         assert!(payload["message"].as_str().unwrap().contains("refresh the cleanup preview"));
+    }
+
+    #[test]
+    fn cleanup_preview_completes_while_the_primary_connection_is_reading() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = AppState::initialize_with_secrets(
+            temp.path().to_owned(),
+            Arc::new(MemorySecretStore::new()),
+        ).unwrap();
+        let password = "synthetic-preview-test";
+        let (token, customer_id) = state.with_conn(|conn| {
+            conn.execute(
+                "UPDATE auth_account SET password_hash = ?1, must_change_password = 0 WHERE username = 'business'",
+                [auth::hash_password(password)?],
+            )?;
+            let token = auth::login(conn, "business", password.into())?.token;
+            let customer = customers::create_customer(conn, CreateCustomerInput {
+                name: "Synthetic preview party".into(),
+                phone: None,
+                business_name: None,
+                gst_number: None,
+                address: None,
+                notes: None,
+                opening_balance_paise: None,
+                opening_date: None,
+            })?;
+            Ok((token, customer.id))
+        }).unwrap();
+        let request = services::data_management::CleanupPreviewRequest {
+            operation: "RESET_CUSTOMER_WITH_BALANCE".into(),
+            customer_id: Some(customer_id),
+            cutoff_date: None,
+            period_key: None,
+            period_label: None,
+            start_date: None,
+            end_date: None,
+            notes: None,
+        };
+        let (send, receive) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let state = &state;
+            let primary = state.conn.lock().unwrap();
+            let read_transaction = primary.as_ref().unwrap().unchecked_transaction().unwrap();
+            let _: i64 = read_transaction
+                .query_row("SELECT COUNT(*) FROM customers", [], |row| row.get(0)).unwrap();
+            scope.spawn(move || send.send(preview_data_cleanup_inner(state, &token, &request)).unwrap());
+            let result = receive.recv_timeout(std::time::Duration::from_secs(2));
+            read_transaction.commit().unwrap();
+            drop(primary);
+            result
+        });
+        let preview = result.expect("preview waited for a dashboard reader").unwrap();
+        state.with_conn(|conn| {
+            let stored: String = conn.query_row(
+                "SELECT snapshot_hash FROM data_cleanup_previews WHERE preview_id = ?1",
+                [&preview.preview_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(stored, preview.snapshot_hash);
+            let audit_count: i64 = conn.query_row("SELECT COUNT(*) FROM data_cleanup_audit", [], |row| row.get(0))?;
+            assert_eq!(audit_count, 0);
+            Ok(())
+        }).unwrap();
     }
 
     #[test]
