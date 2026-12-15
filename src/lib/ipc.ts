@@ -2,7 +2,7 @@
  * Typed Tauri invoke() wrappers and integer-precision currency/quantity helpers
  * for Hisab Desktop V1.0.0.
  */
-import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { instrumentInvoke } from "./qaIpc";
 
 const invoke = import.meta.env.VITE_HISAB_QA_TRACE === "1" ? instrumentInvoke(tauriInvoke) : tauriInvoke;
@@ -1575,8 +1575,11 @@ export const ipc = {
     }),
   previewDataCleanup: (request: CleanupPreviewRequest) =>
     authedInvoke<CleanupPreviewResult>("cmd_preview_data_cleanup", { request }),
-  executeDataCleanup: (request: CleanupExecuteRequest) =>
-    authedInvoke<CleanupExecuteResult>("cmd_execute_data_cleanup", { request }),
+  executeDataCleanup: (request: CleanupExecuteRequest, onProgress?: (stage: string) => void) =>
+    authedInvoke<CleanupExecuteResult>("cmd_execute_data_cleanup", {
+      request,
+      ...(onProgress ? { progress: new Channel(onProgress) } : {}),
+    }),
   getMaintenanceStatus: () =>
     authedInvoke<MaintenanceStatusView>("cmd_get_maintenance_status"),
   retryMaintenance: () =>

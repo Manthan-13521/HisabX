@@ -181,13 +181,16 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
     let mut local_failed_msg: Option<String> = None;
     if initial.pending_local_backup {
         update_phase(state, "UPDATING_BACKUPS", "Updating backups");
-        let local_res = {
+        let local_res = (|| {
             let _bkp_guard = state
                 .backup_lock
                 .lock()
                 .map_err(|_| AppError::Internal("Backup lock poisoned".into()))?;
-            state.with_conn(|conn| backup::replace_local_backups_with_sanitized(conn, &state.paths))
-        };
+            // The maintenance gate holds the cleanup generation steady. Snapshot
+            // copy, checksum and verification can run without the command writer.
+            let source = state.open_snapshot_source()?;
+            backup::replace_local_backups_with_sanitized(&source, &state.paths)
+        })();
         match local_res {
             Ok(_) => {
                 let _ = state.with_conn(|conn| {

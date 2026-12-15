@@ -1862,6 +1862,7 @@ fn execute_data_cleanup_inner(
     state: &AppState,
     token: &str,
     request: services::data_management::CleanupExecuteRequest,
+    progress: impl Fn(&'static str),
 ) -> Result<services::data_management::CleanupExecuteResult, String> {
     // Keep irreversible deletion serialized with snapshot backup and restore.
     let _maintenance = state.maintenance_lock.lock()
@@ -1869,7 +1870,9 @@ fn execute_data_cleanup_inner(
     state
         .with_conn(|conn| {
             let account_id = auth::require_session(conn, token)?;
-            services::data_management::execute_cleanup(conn, &state.paths, &account_id, request)
+            services::data_management::execute_cleanup_with_progress(
+                conn, &state.paths, &account_id, request, progress,
+            )
         })
         .map_err(|e| e.to_ipc_string())
 }
@@ -1878,10 +1881,17 @@ fn execute_data_cleanup_inner(
 fn cmd_execute_data_cleanup(
     token: String,
     request: services::data_management::CleanupExecuteRequest,
+    progress: Option<tauri::ipc::JavaScriptChannelId>,
+    webview: tauri::Webview,
     app: tauri::AppHandle,
 ) -> Result<services::data_management::CleanupExecuteResult, String> {
     let state = app.state::<AppState>();
-    let result = execute_data_cleanup_inner(&state, &token, request)?;
+    let progress = progress.map(|id| id.channel_on::<_, &'static str>(webview));
+    let result = execute_data_cleanup_inner(&state, &token, request, |stage| {
+        if let Some(channel) = &progress {
+            let _ = channel.send(stage);
+        }
+    })?;
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let st = app_clone.state::<AppState>();
@@ -2549,7 +2559,7 @@ mod privileged_command_tests {
         let cleanup = execute_data_cleanup_inner(app.state::<AppState>().inner(), "", CleanupExecuteRequest {
             preview_id: "unused-test-preview".into(), pin: "unused-test-pin".into(),
             confirmation_phrase: CONFIRMATION_PHRASE.into(), acknowledge_backup_copies: true,
-        }).unwrap_err();
+        }, |_| {}).unwrap_err();
         let payment = cmd_create_payment(String::new(), CreatePaymentInput {
             customer_id: "unused-test-party".into(), payment_type: "received".into(),
             payment_method: "cash".into(), amount_paise: 100, reference_no: "".into(),

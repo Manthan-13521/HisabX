@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ShieldAlert } from "lucide-react";
 import toast from "react-hot-toast";
@@ -13,6 +13,14 @@ import {
 } from "../../lib/ipc";
 
 export type PartyCleanupMode = "reset" | "cutoff";
+
+const progressLabels: Record<string, string> = {
+  validating: "Checking confirmation and deletion safeguards…",
+  snapshot: "Reading balances and financial totals before cleanup…",
+  applying: "Updating the ledger and preserving required records…",
+  reconciling: "Verifying balances, reports and database references before commit…",
+  finalizing: "Ledger committed. Finishing local cleanup…",
+};
 
 interface Props {
   open: boolean;
@@ -60,6 +68,8 @@ export function PartyLedgerCleanupModal({
   const [pin, setPin] = useState("");
   const [phrase, setPhrase] = useState("");
   const [ackConfirm, setAckConfirm] = useState(false);
+  const [progress, setProgress] = useState("");
+  const submitting = useRef(false);
 
   const isReset = mode === "reset";
   const operation = isReset ? "RESET_CUSTOMER_WITH_BALANCE" : "DELETE_CUSTOMER_BEFORE_DATE";
@@ -76,6 +86,7 @@ export function PartyLedgerCleanupModal({
     data: preview,
     isFetching: previewLoading,
     error: previewError,
+    refetch: refreshPreview,
   } = useQuery({
     queryKey: [
       "party-cleanup-preview",
@@ -103,7 +114,7 @@ export function PartyLedgerCleanupModal({
         pin,
         confirmationPhrase: phrase.trim(),
         acknowledgeBackupCopies: ackConfirm,
-      });
+      }, setProgress);
     },
     onSuccess: (res) => {
       const removedCount = res.deletedTransactions + res.archivedStatutoryRecords;
@@ -124,12 +135,25 @@ export function PartyLedgerCleanupModal({
       void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
       onClose();
     },
-    onError: (e) => toast.error(parseIpcError(e)),
+    onSettled: () => { submitting.current = false; },
   });
 
+  const canSubmit = Boolean(
+    preview?.canExecute && !previewError && !previewLoading && !executeMut.isPending &&
+    ackConfirm && pin.trim() && phrase.trim() === requiredPhrase,
+  );
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (!canSubmit || submitting.current) return;
+    submitting.current = true;
+    setProgress("");
     executeMut.mutate();
+  };
+
+  const dismiss = () => {
+    if (submitting.current || executeMut.isPending) return;
+    executeMut.reset();
+    onClose();
   };
 
   const modalTitle = isReset ? "Carry Forward Balance" : "Delete Records Before Date";
@@ -148,7 +172,7 @@ export function PartyLedgerCleanupModal({
       : null;
 
   return (
-    <Modal open={open} onClose={onClose} title={modalTitle} maxWidthClass="max-w-md" skipDirtyCheck>
+    <Modal open={open} onClose={dismiss} title={modalTitle} maxWidthClass="max-w-md" skipDirtyCheck>
       <form onSubmit={handleSubmit} className="space-y-3 text-xs">
         <div className="space-y-2.5">
           <div>
@@ -174,6 +198,7 @@ export function PartyLedgerCleanupModal({
                 id={cutoffInputId}
                 value={cutoffDate}
                 onChange={setCutoffDate}
+                disabled={executeMut.isPending}
                 className="w-36 px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
               />
             </div>
@@ -187,9 +212,23 @@ export function PartyLedgerCleanupModal({
           </div>
         </div>
 
-        {previewError ? (
+        {previewError || (open && executeMut.error) ? (
           <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400">
-            {parseIpcError(previewError)}
+            <p role="alert">{parseIpcError(previewError ?? executeMut.error)}</p>
+            <button
+              type="button"
+              disabled={previewLoading || executeMut.isPending}
+              onClick={() => {
+                setPin("");
+                setPhrase("");
+                setAckConfirm(false);
+                executeMut.reset();
+                void refreshPreview();
+              }}
+              className="mt-2 underline disabled:opacity-50"
+            >
+              Refresh preview
+            </button>
           </div>
         ) : preview && preview.blockers.length > 0 ? (
           <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 space-y-1">
@@ -217,6 +256,7 @@ export function PartyLedgerCleanupModal({
               <input
                 type="checkbox"
                 checked={ackConfirm}
+                disabled={executeMut.isPending}
                 onChange={(e) => setAckConfirm(e.target.checked)}
                 className="mt-0.5 accent-brand"
               />
@@ -235,6 +275,7 @@ export function PartyLedgerCleanupModal({
                 id={pinInputId}
                 type="password"
                 required
+                disabled={executeMut.isPending}
                 value={pin}
                 onChange={(e) => setPin(e.target.value)}
                 placeholder="Enter PIN / password"
@@ -251,6 +292,7 @@ export function PartyLedgerCleanupModal({
                 id={phraseInputId}
                 type="text"
                 required
+                disabled={executeMut.isPending}
                 value={phrase}
                 onChange={(e) => setPhrase(e.target.value)}
                 placeholder={requiredPhrase}
@@ -260,10 +302,16 @@ export function PartyLedgerCleanupModal({
           </div>
         )}
 
+        {executeMut.isPending && (
+          <p role="status" className="text-[11px] text-muted">
+            {progressLabels[progress] ?? "Waiting for the cleanup worker…"}
+          </p>
+        )}
+
         <div className="flex items-center justify-end gap-2 pt-2">
           <button
             type="button"
-            onClick={onClose}
+            onClick={dismiss}
             disabled={executeMut.isPending}
             className="px-3.5 py-1.5 rounded-xl border border-border bg-surface hover:bg-surface-hover text-foreground font-medium"
           >
@@ -272,14 +320,7 @@ export function PartyLedgerCleanupModal({
           {(!preview || preview.canExecute) && (
             <button
               type="submit"
-              disabled={
-                executeMut.isPending ||
-                previewLoading ||
-                !preview?.canExecute ||
-                !ackConfirm ||
-                !pin.trim() ||
-                phrase.trim() !== requiredPhrase
-              }
+              disabled={!canSubmit}
               className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold disabled:opacity-50"
             >
               {executeMut.isPending

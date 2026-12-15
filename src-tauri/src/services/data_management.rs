@@ -614,19 +614,25 @@ pub fn get_worker_data_status(conn: &Connection, labour_id: &str) -> AppResult<W
     })
 }
 
+fn customer_cleanup_identity(
+    conn: &Connection,
+    customer_id: &str,
+) -> AppResult<(String, i64, bool, String)> {
+    conn.query_row(
+        "SELECT name, current_due_paise, legal_hold, legal_hold_reason FROM customers WHERE id = ?1",
+        [customer_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)),
+    )
+    .optional()?
+    .ok_or_else(|| AppError::NotFound("Customer/Supplier not found".into()))
+}
+
 pub fn get_customer_data_status(
     conn: &Connection,
     customer_id: &str,
 ) -> AppResult<CustomerDataStatus> {
-    let (name, current_due_paise, legal_hold_int, legal_hold_reason): (String, i64, i64, String) =
-        conn.query_row(
-            "SELECT name, current_due_paise, legal_hold, legal_hold_reason FROM customers WHERE id = ?1",
-            [customer_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?
-        .ok_or_else(|| AppError::NotFound("Customer/Supplier not found".into()))?;
-    let legal_hold = legal_hold_int != 0;
+    let (name, current_due_paise, legal_hold, legal_hold_reason) =
+        customer_cleanup_identity(conn, customer_id)?;
 
     let (active_tx_count, oldest_tx_date, newest_tx_date): (i64, Option<String>, Option<String>) =
         conn.query_row(
@@ -718,8 +724,7 @@ fn evaluate_party_ledger_scope(
         clauses.join(" AND ")
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut all_in_scope = Vec::new();
-    for row in stmt
+    let mut all_in_scope = stmt
         .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -729,10 +734,7 @@ fn evaluate_party_ledger_scope(
                 r.get::<_, String>(4)?,
             ))
         })?
-        .flatten()
-    {
-        all_in_scope.push(row);
-    }
+        .collect::<Result<Vec<_>, _>>()?;
 
     // Do not orphan one half of a reversal pair across an active cutoff date
     let mut protected_skipped = 0i64;
@@ -798,19 +800,6 @@ fn evaluate_party_ledger_scope(
 
     let items_count: i64 = if eligible_tx_ids.is_empty() {
         0
-    } else if statutory_archive_tx_ids.is_empty() && protected_skipped == 0 {
-        conn.query_row(
-            &format!(
-                "SELECT COUNT(*)
-                 FROM transactions t INDEXED BY idx_tx_cust_date
-                 CROSS JOIN transaction_items ti INDEXED BY idx_tx_items_tx ON ti.transaction_id = t.id
-                 WHERE {}",
-                clauses.join(" AND ")
-            ),
-            rusqlite::params_from_iter(binds.iter()),
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
     } else {
         let mut item_stmt = conn.prepare(
             "SELECT COUNT(*) FROM json_each(?1) ids
@@ -1118,26 +1107,27 @@ pub(crate) fn prepare_cleanup_preview(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| AppError::Validation("customerId is required".into()))?;
-            let status = get_customer_data_status(conn, cid)?;
-            target_customer_name = Some(status.customer_name.clone());
-            before_balance_paise = status.current_due_paise;
-            after_balance_paise = status.current_due_paise;
-            if status.legal_hold {
+            let (customer_name, current_due_paise, legal_hold, _) =
+                customer_cleanup_identity(conn, cid)?;
+            target_customer_name = Some(customer_name.clone());
+            before_balance_paise = current_due_paise;
+            after_balance_paise = current_due_paise;
+            if legal_hold {
                 blockers.push(format!(
                     "Legal Hold is enabled for '{}'. Disable Legal Hold before deleting records.",
-                    status.customer_name
+                    customer_name
                 ));
             }
 
-            if op == "RESET_CUSTOMER_FRESH_ZERO" && status.current_due_paise != 0 {
+            if op == "RESET_CUSTOMER_FRESH_ZERO" && current_due_paise != 0 {
                 blockers.push(
                     "Fresh Start With Zero Balance requires a ₹0.00 outstanding balance. Use 'Reset Ledger With Current Balance' instead.".into(),
                 );
             }
             if op == "PERMANENT_DELETE_CUSTOMER" {
-                for b in &status.blockers {
-                    if !blockers.contains(b) {
-                        blockers.push(b.clone());
+                for b in get_customer_data_status(conn, cid)?.blockers {
+                    if !blockers.contains(&b) {
+                        blockers.push(b);
                     }
                 }
                 parties_to_delete = 1;
@@ -1191,11 +1181,11 @@ pub(crate) fn prepare_cleanup_preview(
                         warnings.push(match cutoff.as_deref() {
                             Some(c) => format!(
                                 "No detailed transactions before {} for '{}'; carry-forward balance will be reconciled cleanly.",
-                                c, status.customer_name
+                                c, customer_name
                             ),
                             None => format!(
                                 "No detailed transactions found for '{}'; carry-forward balance will be reconciled cleanly.",
-                                status.customer_name
+                                customer_name
                             ),
                         });
                     }
@@ -1215,10 +1205,10 @@ pub(crate) fn prepare_cleanup_preview(
             }
 
             scope_label = match op.as_str() {
-                "RESET_CUSTOMER_WITH_BALANCE" => format!("Carry Forward Balance — {}", status.customer_name),
-                "RESET_CUSTOMER_FRESH_ZERO" => format!("Fresh Zero-Balance Reset — {}", status.customer_name),
-                "DELETE_CUSTOMER_BEFORE_DATE" => format!("Delete Before {} — {}", cutoff.as_deref().unwrap_or(""), status.customer_name),
-                _ => format!("Permanently Delete Party — {}", status.customer_name),
+                "RESET_CUSTOMER_WITH_BALANCE" => format!("Carry Forward Balance — {customer_name}"),
+                "RESET_CUSTOMER_FRESH_ZERO" => format!("Fresh Zero-Balance Reset — {customer_name}"),
+                "DELETE_CUSTOMER_BEFORE_DATE" => format!("Delete Before {} — {customer_name}", cutoff.as_deref().unwrap_or("")),
+                _ => format!("Permanently Delete Party — {customer_name}"),
             };
             report_impact_note = "Eligible records are permanently deleted while statutorily required records move to a separate statutory archive. Dashboard, Business Analysis, P&L, Cash Flow, and Trial Balance remain unchanged to ₹0.00.".into();
         }
@@ -2253,6 +2243,17 @@ pub fn execute_cleanup(
     account_id: &str,
     req: CleanupExecuteRequest,
 ) -> AppResult<CleanupExecuteResult> {
+    execute_cleanup_with_progress(conn, paths, account_id, req, |_| {})
+}
+
+pub(crate) fn execute_cleanup_with_progress(
+    conn: &mut Connection,
+    paths: &DbPaths,
+    account_id: &str,
+    req: CleanupExecuteRequest,
+    progress: impl Fn(&'static str),
+) -> AppResult<CleanupExecuteResult> {
+    progress("validating");
     let preview_op_hint: Option<String> = conn
         .query_row(
             "SELECT operation FROM data_cleanup_previews WHERE preview_id = ?1",
@@ -2333,6 +2334,7 @@ pub fn execute_cleanup(
             return Err(AppError::Conflict(preview_check.blockers.join(" ")));
         }
 
+        progress("snapshot");
         let pre_tb = get_trial_balance(&tx, None)?;
         let pre_pnl = get_profit_and_loss(&tx, None, None)?;
         let pre_cf = get_cash_flow(&tx, None, None)?;
@@ -2357,6 +2359,7 @@ pub fn execute_cleanup(
             .unwrap_or(&today_ist)
             .to_string();
 
+        progress("applying");
         match op.as_str() {
             "RESET_CUSTOMER_WITH_BALANCE"
             | "RESET_CUSTOMER_FRESH_ZERO"
@@ -2873,6 +2876,7 @@ pub fn execute_cleanup(
             [&now_str],
         )?;
 
+        progress("reconciling");
         // Verify zero balance drift, exact per-account Trial Balance, P&L, Cash Flow,
         // customer/worker balance parity, and FK integrity BEFORE commit!
         let mismatches = count_balance_mismatches(&tx)?;
@@ -3036,6 +3040,7 @@ pub fn execute_cleanup(
         )
     };
 
+    progress("finalizing");
     // Post-commit crash-safe file deletion
     let hk = run_automatic_housekeeping(conn, paths).unwrap_or(
         crate::services::housekeeping::HousekeepingSummary {
