@@ -1865,8 +1865,19 @@ fn execute_data_cleanup_inner(
     progress: impl Fn(&'static str),
 ) -> Result<services::data_management::CleanupExecuteResult, String> {
     // Keep irreversible deletion serialized with snapshot backup and restore.
-    let _maintenance = state.maintenance_lock.lock()
-        .map_err(|_| AppError::Internal("Maintenance lock poisoned".into()).to_ipc_string())?;
+    let _maintenance = match state.maintenance_lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let reader = state.open_snapshot_source().map_err(|e| e.to_ipc_string())?;
+            auth::require_read_session(&reader, token).map_err(|e| e.to_ipc_string())?;
+            return Err(AppError::Conflict(
+                "Backup, restore or maintenance is in progress. Wait for it to finish, then refresh the cleanup preview.".into(),
+            ).to_ipc_string());
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            return Err(AppError::Internal("Maintenance lock poisoned".into()).to_ipc_string());
+        }
+    };
     state
         .with_conn(|conn| {
             let account_id = auth::require_session(conn, token)?;
@@ -2546,6 +2557,39 @@ mod privileged_command_tests {
             Ok(conn.query_row("SELECT COUNT(*) FROM customers", [], |row| row.get::<_, i64>(0))?)
         }).unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn cleanup_reports_busy_maintenance_without_waiting_for_the_preview_to_expire() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::initialize_with_secrets(
+            temp.path().to_owned(), Arc::new(MemorySecretStore::new()),
+        ).unwrap());
+        let password = "synthetic-maintenance-test";
+        let token = state.with_conn(|conn| {
+            conn.execute(
+                "UPDATE auth_account SET password_hash = ?1, must_change_password = 0 WHERE username = 'business'",
+                [auth::hash_password(password)?],
+            )?;
+            Ok(auth::login(conn, "business", password.into())?.token)
+        }).unwrap();
+        let maintenance = state.maintenance_lock.lock().unwrap();
+        let (send, received) = std::sync::mpsc::channel();
+        let worker_state = state.clone();
+        let worker = std::thread::spawn(move || {
+            let result = execute_data_cleanup_inner(&worker_state, &token, CleanupExecuteRequest {
+                preview_id: "unused-test-preview".into(), pin: "unused-test-pin".into(),
+                confirmation_phrase: CONFIRMATION_PHRASE.into(), acknowledge_backup_copies: true,
+            }, |_| {});
+            send.send(result).unwrap();
+        });
+        let response = received.recv_timeout(std::time::Duration::from_secs(2));
+        drop(maintenance);
+        worker.join().unwrap();
+        let error = response.expect("cleanup blocked on maintenance").unwrap_err();
+        let payload: serde_json::Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(payload["code"], "CONFLICT");
+        assert!(payload["message"].as_str().unwrap().contains("refresh the cleanup preview"));
     }
 
     #[test]

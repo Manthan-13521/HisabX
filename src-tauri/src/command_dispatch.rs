@@ -52,7 +52,7 @@ impl Worker {
 }
 
 pub(crate) struct CommandDispatch {
-    lanes: Mutex<Option<[Worker; 7]>>,
+    lanes: Mutex<Option<[Worker; 8]>>,
     latest_searches: Mutex<[Option<Arc<AtomicBool>>; 4]>,
 }
 
@@ -68,6 +68,7 @@ impl CommandDispatch {
                 Worker::new("hisab-reports", 2)?,
                 Worker::new("hisab-sale-reads", 6)?,
                 Worker::new("hisab-ledger-filters", 4)?,
+                Worker::new("hisab-cleanup", 1)?,
             ])),
         })
     }
@@ -84,6 +85,7 @@ impl CommandDispatch {
             "cmd_list_payments" => 3,
             "cmd_list_sales_register" => 5,
             "cmd_list_transactions" => 6,
+            "cmd_execute_data_cleanup" => 7,
             "cmd_get_analysis" | "cmd_get_sales_trends" | "cmd_get_trial_balance"
             | "cmd_get_profit_and_loss" | "cmd_get_cash_flow"
             | "cmd_save_and_register_download" | "cmd_preview_data_cleanup"
@@ -107,7 +109,6 @@ impl CommandDispatch {
             | "cmd_login_connect_google_drive"
             | "cmd_login_discover_cloud_backups"
             | "cmd_login_restore_from_cloud"
-            | "cmd_execute_data_cleanup"
             | "cmd_retry_maintenance"
             | "cmd_clean_unnecessary_files"
             | "cmd_optimize_database"
