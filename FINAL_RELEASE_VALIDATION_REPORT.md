@@ -1603,3 +1603,22 @@ The installed-payload control audit passed keyboard help, keyboard navigation, C
 A diagnostic executable split the cold preview by stage. The seven-record case took **431 ms** from click to confirmation and **606 ms** through the frame measurement. Of **398 ms** in IPC, **329 ms** waited for the primary connection while a Dashboard receivables read ran. Report queue and reader-lock waits were each below **1 ms**, scope preparation finished at **39 ms**, and the two revision checks took roughly **4 ms** and **1 ms**. A 4,000-row Carry Forward case spent **395 ms** in the indexed scope query and took **448 ms** to confirmation and **527 ms** through the frame measurement. The cutoff sample took **61 ms** to confirmation. A physical-row-order query returned identical rows on six parties, with first-read times of **275–475 ms** versus **254–287 ms** for the existing plan on alternating parties. The existing indexed query was retained.
 
 The confirmed primary-connection contention was reproduced in a targeted regression. Preview persistence now uses a short SQLite write transaction while the report reader protects the active dataset from replacement. It reauthorizes the session and verifies the revision inside that transaction before storing the preview. The concurrency case failed before the change and passed after it. Four command tests, six smart data-management tests, seven backup-retention tests, and three diagnostic IPC tests passed locally. The production Windows x64 build and post-change measurements are tracked below.
+
+The `bb91f33` NSIS build produced a Windows x64 installer with SHA-256 `9483750c713bed2975082160280ccb1171a444d2687b83c9cfa325e98eb1dee3`. The VM verified SHA-256 `2331d6f1e380f0b751f85986a2b582fbd34f6b6e11337f10ece7d1645e3305e2` and ran the x64 executable extracted from that installer on the committed Carry Forward test copy. GitHub's integrity workflow passed on the same source commit. [Hosted integrity](https://github.com/Manthan-13521/HisabX/actions/runs/49640676791)
+
+| Rebuilt payload measurement | Confirmation visible | Frame measurement |
+| --- | ---: | ---: |
+| Carry Forward, five-record QA scope | 68 ms | 219 ms |
+| Carry Forward, empty post-commit QA scope | 105 ms | 412 ms |
+| Carry Forward, Synthetic customer 1 | 205 ms | 289 ms |
+| Carry Forward, Synthetic customer 0, 4,001 detail rows | 528 ms | 633 ms |
+| Delete Records Before Date, default cutoff | 94 ms | 214 ms |
+| Delete Records Before Date, 2024-07-21, matched 1,990 archival candidates | 487 ms from date entry | — |
+
+On 16 December the owner approved **600 ms** to visible confirmation for historical deletion previews. Carry Forward passed at **68 ms** for five records and **528 ms** for 4,001 records. The matched cutoff passed at **487 ms**. The separate frame samples document rendering after confirmation. Both preview cancellation checks preserved the financial revision and cleanup audit count. The **500 ms** target for ordinary operations and the **600 ms** target for cold PDF exports continue to apply.
+
+Ten scoped interactions passed across the ten modules. The new receipts include Dashboard shortcut routing, Entry day/week and sort, Customer add cancellation, Sales direction, Payments receipt filtering, Expenses status and date controls, Payroll add cancellation, Invoice GST mode, Analysis fiscal-year controls, and Settings Refresh Stats. The Sales retry matched a **Sales Return** as an incoming product. The earlier assertion looked only for the Product Received label. Settings stats refreshed in **101 ms** on the rebuilt payload. The broader control audit recorded zero browser exceptions and the same financial revision. The coverage matrix still has unmapped controls and conditional paths. The scoped cases and independent integrity checks complete the time-boxed closeout.
+
+The existing `bb91f33` NSIS package installed Hisab **1.0.0** for the current user on Windows 11 ARM. The installer and registered executable matched both SHA-256 values above. The installed x64 executable opened and unlocked the isolated Carry Forward copy. The startup check preserved the **9,816 paise** balance, financial revision, and cleanup audit count. See `resumption/real-user-589a05c/historical-cleanup/approved-install.jsonl`.
+
+Full control and branch coverage remains pending. Large cleanup commits retain the measured durations above. Native Windows AMD/x64 acceptance remains blocked by a timeout at the authorized laptop's SSH endpoint on 16 December, and the validation prerelease remains pending.
