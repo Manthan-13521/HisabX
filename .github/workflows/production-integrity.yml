@@ -30,11 +30,12 @@ jobs:
         run: |
           pnpm build
           pnpm test:integrity
-      - name: Check ledger, migration rollback and local retention
+      - name: Check worker bounds, read plans, ledger and recovery
         env:
           HISAB_SECRET_BACKEND: memory
           PROPTEST_CASES: "64"
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           cargo +1.100.1 test --manifest-path src-tauri/Cargo.toml --release --locked \
-            --test production_integrity --test hisab_backup_retention -- --test-threads=1
+            --lib --test production_integrity --test hisab_backup_retention \
+            --test hisab_isolation_and_recovery -- --test-threads=1

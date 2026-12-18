@@ -179,6 +179,36 @@ fn fetch_last_activity(
     Ok((last_sale_summary, last_payment_summary))
 }
 
+fn latest_activity_sql(placeholders: &str, sale: bool) -> String {
+    let (category, tie_break, first_item) = if sale {
+        (
+            "SALE",
+            ", t2.id DESC",
+            ", (SELECT ti.name FROM transaction_items ti WHERE ti.transaction_id = t.id ORDER BY ti.line_order ASC LIMIT 1)",
+        )
+    } else {
+        ("PAYMENT", "", "")
+    };
+    // A direct join to the correlated expression can scan transactions once per customer.
+    // Materialize the bounded IDs for this page, then seek through the existing primary key.
+    format!(
+        "WITH latest AS MATERIALIZED (
+             SELECT c.id, (
+                 SELECT t2.id FROM transactions t2 INDEXED BY idx_tx_cust_date
+                 WHERE t2.customer_id = c.id AND t2.category = '{category}'
+                   AND t2.is_reversed = 0 AND t2.doc_kind != 'REVERSAL'
+                 ORDER BY t2.tx_date_epoch_ms DESC, t2.created_at DESC{tie_break}
+                 LIMIT 1
+             ) AS transaction_id
+             FROM customers c WHERE c.id IN ({placeholders})
+         )
+         SELECT latest.id, t.tx_date, t.amount_paise{first_item}
+         FROM latest
+         CROSS JOIN transactions t INDEXED BY sqlite_autoindex_transactions_1
+           ON t.id = latest.transaction_id"
+    )
+}
+
 fn fetch_last_activity_batch(
     conn: &Connection,
     customer_ids: &[String],
@@ -194,24 +224,7 @@ fn fetch_last_activity_batch(
     let placeholders: Vec<String> = (1..=customer_ids.len()).map(|i| format!("?{i}")).collect();
     let in_clause = placeholders.join(", ");
 
-    let sale_sql = format!(
-        "SELECT c.id,
-                t.tx_date,
-                t.amount_paise,
-                (SELECT ti.name FROM transaction_items ti WHERE ti.transaction_id = t.id ORDER BY ti.line_order ASC LIMIT 1)
-         FROM customers c
-         JOIN transactions t ON t.id = (
-             SELECT t2.id
-             FROM transactions t2
-             WHERE t2.customer_id = c.id
-               AND t2.category = 'SALE'
-               AND t2.is_reversed = 0
-               AND t2.doc_kind != 'REVERSAL'
-             ORDER BY t2.tx_date_epoch_ms DESC, t2.created_at DESC, t2.id DESC
-             LIMIT 1
-         )
-         WHERE c.id IN ({in_clause})"
-    );
+    let sale_sql = latest_activity_sql(&in_clause, true);
     let mut sale_stmt = conn.prepare(&sale_sql)?;
     let sale_rows = sale_stmt.query_map(rusqlite::params_from_iter(customer_ids.iter()), |r| {
         Ok((
@@ -228,21 +241,7 @@ fn fetch_last_activity_batch(
         sales_map.insert(cid, summary);
     }
 
-    let pay_sql = format!(
-        "SELECT c.id, t.tx_date, t.amount_paise
-         FROM customers c
-         JOIN transactions t ON t.id = (
-             SELECT t2.id
-             FROM transactions t2
-             WHERE t2.customer_id = c.id
-               AND t2.category = 'PAYMENT'
-               AND t2.is_reversed = 0
-               AND t2.doc_kind != 'REVERSAL'
-             ORDER BY t2.tx_date_epoch_ms DESC, t2.created_at DESC, t2.id DESC
-             LIMIT 1
-         )
-         WHERE c.id IN ({in_clause})"
-    );
+    let pay_sql = latest_activity_sql(&in_clause, false);
     let mut pay_stmt = conn.prepare(&pay_sql)?;
     let pay_rows = pay_stmt.query_map(rusqlite::params_from_iter(customer_ids.iter()), |r| {
         Ok((
@@ -263,6 +262,19 @@ fn fetch_last_activity_batch(
 }
 
 pub fn list_customers(
+    conn: &Connection,
+    filter: &CustomerListFilter,
+) -> AppResult<PaginatedResponse<CustomerRecord>> {
+    if conn.is_autocommit() {
+        let snapshot = conn.unchecked_transaction()?;
+        let result = list_customers_in_snapshot(&snapshot, filter)?;
+        snapshot.commit()?;
+        return Ok(result);
+    }
+    list_customers_in_snapshot(conn, filter)
+}
+
+fn list_customers_in_snapshot(
     conn: &Connection,
     filter: &CustomerListFilter,
 ) -> AppResult<PaginatedResponse<CustomerRecord>> {
@@ -684,6 +696,38 @@ pub fn compute_customer_financials(conn: &Connection, customer_id: &str) -> AppR
     })
 }
 
+pub(crate) fn get_customer_workspace_detail(
+    conn: &Connection,
+    customer_id: &str,
+) -> AppResult<(CustomerDetailResponse, i64)> {
+    let customer = get_customer_by_id(conn, customer_id)?;
+    let (count, sent, received, payment_in, payment_out, opening, adjustments, rs, rr, ri, ro):
+        (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = conn.query_row(
+        "SELECT COALESCE(p.posting_count, 0), COALESCE(p.sent_paise, 0),
+                COALESCE(p.received_paise, 0), COALESCE(p.payment_in_paise, 0),
+                COALESCE(p.payment_out_paise, 0), COALESCE(p.opening_paise, 0),
+                COALESCE(p.adjustments_paise, 0),
+                c.retained_product_sent_paise, c.retained_product_received_paise,
+                c.retained_payment_received_paise, c.retained_payment_given_paise
+         FROM customers c INDEXED BY sqlite_autoindex_customers_1
+         LEFT JOIN customer_active_postings p ON p.customer_id = c.id
+         WHERE c.id = ?1",
+        [customer_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
+    )?;
+    let financials = CustomerFinancials {
+        product_sent_paise: rs + sent,
+        product_received_paise: rr + received,
+        payment_received_paise: ri + payment_in,
+        payment_given_paise: ro + payment_out,
+        opening_balance_paise: opening,
+        adjustments_net_paise: adjustments,
+        current_balance_paise: opening + adjustments + (sent - payment_in) - (received - payment_out),
+    };
+    Ok((CustomerDetailResponse { customer, financials }, count))
+}
+
 pub fn get_customer_detail(conn: &Connection, customer_id: &str) -> AppResult<CustomerDetailResponse> {
     let customer = get_customer_by_id(conn, customer_id)?;
     let financials = compute_customer_financials(conn, customer_id)?;
@@ -691,4 +735,30 @@ pub fn get_customer_detail(conn: &Connection, customer_id: &str) -> AppResult<Cu
         customer,
         financials,
     })
+}
+
+
+#[cfg(test)]
+mod query_plan_tests {
+    use super::*;
+
+    #[test]
+    fn customer_page_activity_uses_customer_and_posting_index_seeks() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::HISAB_INITIAL_SQL).unwrap();
+        let ids: Vec<String> = (0..50).map(|index| format!("party-{index}")).collect();
+        let placeholders = (1..=ids.len()).map(|index| format!("?{index}"))
+            .collect::<Vec<_>>().join(", ");
+        for sale in [true, false] {
+            let plan_sql = format!("EXPLAIN QUERY PLAN {}", latest_activity_sql(&placeholders, sale));
+            let plan = conn.prepare(&plan_sql).unwrap()
+                .query_map(rusqlite::params_from_iter(&ids), |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(plan.iter().any(|step| step.contains("SEARCH t2 USING INDEX idx_tx_cust_date")), "{plan:?}");
+            assert!(plan.iter().any(|step| step.contains("SEARCH t USING INDEX sqlite_autoindex_transactions_1")), "{plan:?}");
+            assert!(!plan.iter().any(|step| step.starts_with("SCAN t ") || step == "SCAN t"), "{plan:?}");
+        }
+    }
 }

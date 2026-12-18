@@ -60,6 +60,10 @@ let authStatusOverride: Record<string, unknown> | null = null;
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
+  isTauri: () => false,
+  Channel: class {
+    constructor(readonly onmessage: (stage: string) => void) {}
+  },
 }));
 
 const mockTestProfile = {
@@ -241,6 +245,11 @@ function installDefaultInvokeMocks() {
           limit: 50,
           totalPages: 1,
         });
+      case "cmd_get_customer_workspace":
+        return Promise.all([
+          invokeMock("cmd_get_customer_detail"),
+          invokeMock("cmd_list_transactions"),
+        ]).then(([detail, ledger]) => ({ detail, ledger }));
       case "cmd_get_customer_detail":
         return Promise.resolve({
           customer: {
@@ -630,7 +639,8 @@ function installDefaultInvokeMocks() {
         });
       }
       case "cmd_get_analysis":
-        return Promise.resolve({
+      case "cmd_get_analysis_overview": {
+        const analysis = {
           startDate: "2026-04-01",
           endDate: "2026-12-04",
           profitAndLoss: {
@@ -697,7 +707,14 @@ function installDefaultInvokeMocks() {
             totalAdvancePaise: 10000,
             totalDuePaise: 63000,
           },
+        };
+        return Promise.resolve(cmd === "cmd_get_analysis" ? analysis : {
+          profitAndLoss: analysis.profitAndLoss,
+          netCashFlowPaise: analysis.cashFlow.netCashFlowPaise,
+          totalReceivablesPaise: analysis.totalReceivablesPaise,
+          totalPayablesPaise: analysis.totalPayablesPaise,
         });
+      }
       case "cmd_get_trial_balance":
         return Promise.resolve({
           asOfDate: "2026-12-04",
@@ -1271,6 +1288,24 @@ describe("Hisab primary pages render & core interactions", () => {
     });
   });
 
+  it("shows a Trial Balance error without hiding Business Overview and retries the check", async () => {
+    const baseImpl = invokeMock.getMockImplementation()!;
+    let attempts = 0;
+    invokeMock.mockImplementation(async (command: string, args: unknown) => {
+      if (command === "cmd_get_trial_balance" && ++attempts === 1) {
+        throw new Error("Trial Balance read failed");
+      }
+      return baseImpl(command, args);
+    });
+
+    wrap(<AnalyticsPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Business Overview" }));
+    expect(await screen.findByText("Net Revenue")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Trial Balance read failed");
+    fireEvent.click(screen.getByRole("button", { name: "Retry Trial Balance" }));
+    expect(await screen.findByText(/^Balanced \(/)).toBeInTheDocument();
+  });
+
   it("renders Business Settings with profile, backups, cloud backup cards, and diagnostics", async () => {
     wrap(<SettingsPage />);
     expect(await screen.findByDisplayValue("Sharma Trading Co.")).toBeInTheDocument();
@@ -1565,6 +1600,12 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
   it("renders simplified Carry Forward Balance & Delete Records Before Date popups without clutter and removes bottom Filtered Totals", async () => {
     const baseImpl = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "cmd_get_customer_workspace") {
+        return {
+          detail: await invokeMock("cmd_get_customer_detail", args),
+          ledger: await invokeMock("cmd_list_transactions", args),
+        };
+      }
       if (cmd === "cmd_get_customer_detail") {
         return {
           customer: {
@@ -1727,10 +1768,17 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     expect(screen.getByRole("button", { name: /^Delete Records$/i })).toBeDisabled();
   });
 
-  it("refreshes the Carry Forward Balance preview after successful cleanup", async () => {
+  it("submits Carry Forward Balance once, refreshes a stale preview and shows the result", async () => {
     const baseImpl = invokeMock.getMockImplementation()!;
     let capturedPhrase = "";
+    let attempts = 0;
     invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "cmd_get_customer_workspace") {
+        return {
+          detail: await baseImpl("cmd_get_customer_detail", args),
+          ledger: await baseImpl("cmd_list_transactions", args),
+        };
+      }
       if (cmd === "cmd_preview_data_cleanup") {
         return {
           previewId: capturedPhrase ? "prev_cf_empty" : "prev_cf_ok",
@@ -1758,6 +1806,10 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
         };
       }
       if (cmd === "cmd_execute_data_cleanup") {
+        attempts += 1;
+        if (attempts === 1) {
+          throw JSON.stringify({ code: "CONFLICT", message: "Database state changed since preview was generated." });
+        }
         const req = (args as { request?: { confirmationPhrase?: string } })?.request;
         capturedPhrase = req?.confirmationPhrase ?? "";
         return {
@@ -1802,24 +1854,36 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     const checkbox = screen.getByRole("checkbox", {
       name: /I confirm carrying forward this customer’s balance and removing 1 record from the ledger\./i,
     });
-    fireEvent.click(checkbox);
-    fireEvent.change(screen.getByLabelText(/Owner PIN \/ Password/i), {
-      target: { value: "OwnerPin@2026" },
-    });
-    fireEvent.change(screen.getByPlaceholderText("CARRY FORWARD"), {
-      target: { value: "CARRY FORWARD" },
-    });
+    const confirm = () => {
+      fireEvent.click(checkbox);
+      fireEvent.change(screen.getByLabelText(/Owner PIN \/ Password/i), {
+        target: { value: "OwnerPin@2026" },
+      });
+      fireEvent.change(screen.getByPlaceholderText("CARRY FORWARD"), {
+        target: { value: "CARRY FORWARD" },
+      });
+    };
+    confirm();
 
     const submitBtn = screen.getByRole("button", { name: /^Carry Forward$/i });
     expect(submitBtn).not.toBeDisabled();
     fireEvent.click(submitBtn);
+    fireEvent.submit(submitBtn.closest("form")!);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Database state changed");
+    expect(attempts).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh preview" }));
+    await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "cmd_preview_data_cleanup")).toHaveLength(2));
+    expect(screen.getByRole("button", { name: /^Carry Forward$/i })).toBeDisabled();
+    confirm();
+    fireEvent.click(screen.getByRole("button", { name: /^Carry Forward$/i }));
 
     await waitFor(() => expect(capturedPhrase).toBe("CARRY FORWARD"));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(attempts).toBe(2);
     fireEvent.click(screen.getByRole("button", { name: /^Delete$/i }));
     fireEvent.click(screen.getByRole("menuitem", { name: /^Carry Forward Balance$/i }));
     expect(await within(screen.getByRole("dialog")).findByText("0 records")).toBeInTheDocument();
-    expect(invokeMock.mock.calls.filter(([command]) => command === "cmd_preview_data_cleanup")).toHaveLength(2);
+    expect(invokeMock.mock.calls.filter(([command]) => command === "cmd_preview_data_cleanup")).toHaveLength(3);
   });
 
   it("renders Financial Year (FY) and This Year presets on AnalyticsPage and passes FY/CY boundaries", async () => {
@@ -1832,7 +1896,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     fireEvent.change(periodSelect, { target: { value: "this_year" } });
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith(
-        "cmd_get_analysis",
+        "cmd_get_analysis_overview",
         expect.objectContaining({
           filter: expect.objectContaining({
             startDate: expect.stringMatching(/^\d{4}-01-01$/),
@@ -1877,7 +1941,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
   it("AnalyticsPage omits 'Sales + Recoveries', shows Sales Returns breakdown, and marks incomplete profit", async () => {
     const baseImpl = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (cmd: string, args: unknown) => {
-      if (cmd === "cmd_get_analysis") {
+      if (cmd === "cmd_get_analysis" || cmd === "cmd_get_analysis_overview") {
         return {
           startDate: "2026-04-01",
           endDate: "2027-03-31",
@@ -1913,6 +1977,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
             netCashFlowPaise: 27_000_000,
             methodsBreakdown: [],
           },
+          netCashFlowPaise: 27_000_000,
           totalReceivablesPaise: 20_000_000,
           totalPayablesPaise: 0,
           netOutstandingPaise: 20_000_000,
@@ -2286,12 +2351,12 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     expect(await screen.findByText("Total sales · Last 10 years")).toBeInTheDocument();
     expect(screen.getByText("₹45K")).toBeInTheDocument();
 
-    // Switching to Business Overview brings back period filter and runs cmd_get_analysis
+    // The overview loads its own totals and checks Trial Balance independently.
     fireEvent.click(screen.getByRole("tab", { name: "Business Overview" }));
     expect(await screen.findByLabelText("Analysis period")).toBeInTheDocument();
-    await waitFor(() =>
-      expect(invokeMock.mock.calls.some((c) => c[0] === "cmd_get_analysis")).toBe(true),
-    );
+    expect(await screen.findByText(/^Balanced \(/)).toBeInTheDocument();
+    expect(invokeMock.mock.calls.some(([command]) => command === "cmd_get_analysis_overview")).toBe(true);
+    expect(invokeMock.mock.calls.some(([command]) => command === "cmd_get_analysis")).toBe(false);
 
     // Negative net sales & zero-sales periods render safely in fresh Sales Trends view
     const baseImpl = invokeMock.getMockImplementation()!;

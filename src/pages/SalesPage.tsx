@@ -34,13 +34,14 @@ export function SalesPage() {
   const [customerIdFilter, setCustomerIdFilter] = useState("");
   const [directionFilter, setDirectionFilter] = useState("");
   const [search, setSearch] = useState("");
-  const [page, setPage] = useState(1);
   const [limit, setLimit] = useState(50);
-  const [cursorState, setCursorState] = useState<{
-    cursor: LedgerPageCursor;
-    dir: "next" | "prev";
+  const [pagination, setPagination] = useState<{
+    scope: string;
+    page: number;
+    cursor?: LedgerPageCursor;
+    direction?: "next" | "prev";
   } | null>(null);
-  const debouncedSearch = useDebouncedValue(search, 280);
+  const debouncedSearch = useDebouncedValue(search.trim(), 100);
 
   // Modal state
   const [open, setOpen] = useState(false);
@@ -66,10 +67,9 @@ export function SalesPage() {
     };
   }, [datePreset, customStart, customEnd, fyStart]);
 
-  useEffect(() => {
-    setPage(1);
-    setCursorState(null);
-  }, [customerIdFilter, directionFilter, dateRange.startDate, dateRange.endDate, debouncedSearch, limit]);
+  const scope = JSON.stringify([customerIdFilter, directionFilter, dateRange.startDate, dateRange.endDate, debouncedSearch, limit]);
+  const currentPage = pagination?.scope === scope ? pagination : null;
+  useEffect(() => setPagination(null), [scope]);
 
   const filter = useMemo(
     () => ({
@@ -77,21 +77,22 @@ export function SalesPage() {
       transactionType: directionFilter || undefined,
       startDate: dateRange.startDate,
       endDate: dateRange.endDate,
-      search: debouncedSearch.trim() || undefined,
+      search: debouncedSearch || undefined,
       includeReversed: false,
-      page,
+      page: currentPage?.page ?? 1,
       limit,
-      cursorEpochMs: cursorState?.cursor.epochMs,
-      cursorCreatedAt: cursorState?.cursor.createdAt,
-      cursorId: cursorState?.cursor.id,
-      cursorDir: cursorState?.dir,
+      cursorEpochMs: currentPage?.cursor?.epochMs,
+      cursorCreatedAt: currentPage?.cursor?.createdAt,
+      cursorId: currentPage?.cursor?.id,
+      cursorDir: currentPage?.direction,
     }),
-    [customerIdFilter, directionFilter, dateRange, debouncedSearch, page, limit, cursorState]
+    [customerIdFilter, directionFilter, dateRange, debouncedSearch, limit, currentPage]
   );
 
   const { data: reg, isLoading, isFetching } = useQuery({
     queryKey: ["sales-register", filter],
-    queryFn: () => ipc.listSalesRegister(filter),
+    queryFn: () => ipc.listSalesRegister(filter, true),
+    retry: false,
   });
 
   const rows = reg?.data ?? [];
@@ -173,10 +174,7 @@ export function SalesPage() {
             <input
               type="search"
               value={search}
-              onChange={(e) => {
-                setSearch(e.target.value);
-                setPage(1);
-              }}
+              onChange={(e) => setSearch(e.target.value)}
               placeholder="Search customer or notes..."
               className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
             />
@@ -184,20 +182,14 @@ export function SalesPage() {
 
           <CustomerSearchSelect
             value={customerIdFilter}
-            onSelect={(c: CustomerRecord | null) => {
-              setCustomerIdFilter(c?.id || "");
-              setPage(1);
-            }}
+            onSelect={(c: CustomerRecord | null) => setCustomerIdFilter(c?.id || "")}
             placeholder="All Customers"
           />
 
           <select
             aria-label="Filter by direction"
             value={directionFilter}
-            onChange={(e) => {
-              setDirectionFilter(e.target.value);
-              setPage(1);
-            }}
+            onChange={(e) => setDirectionFilter(e.target.value)}
             className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
           >
             <option value="">Sent & Received</option>
@@ -208,10 +200,7 @@ export function SalesPage() {
           <select
             aria-label="Filter by date range"
             value={datePreset}
-            onChange={(e) => {
-              setDatePreset(e.target.value as DatePresetKey);
-              setPage(1);
-            }}
+            onChange={(e) => setDatePreset(e.target.value as DatePresetKey)}
             className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
           >
             <option value="all">All Time</option>
@@ -370,20 +359,10 @@ export function SalesPage() {
             itemLabel="sales"
             isFetching={isFetching}
             onPageChange={(nextPage, dir) => {
-              if (dir === "next" && reg.nextCursor) {
-                setCursorState({ cursor: reg.nextCursor, dir: "next" });
-              } else if (dir === "prev" && reg.prevCursor) {
-                setCursorState({ cursor: reg.prevCursor, dir: "prev" });
-              } else {
-                setCursorState(null);
-              }
-              setPage(nextPage);
+              const cursor = (dir === "next" ? reg.nextCursor : dir === "prev" ? reg.prevCursor : null) ?? undefined;
+              setPagination({ scope, page: nextPage, cursor, direction: cursor ? dir : undefined });
             }}
-            onLimitChange={(nextLimit) => {
-              setLimit(nextLimit);
-              setPage(1);
-              setCursorState(null);
-            }}
+            onLimitChange={setLimit}
           />
         )}
       </div>

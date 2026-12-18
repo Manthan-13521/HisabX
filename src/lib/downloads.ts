@@ -119,6 +119,12 @@ export async function syncRecentDownloads(): Promise<void> {
 }
 
 export async function saveAndRegisterExport(result: ExportResult): Promise<DownloadEntry | null> {
+  if (result.nativeDownload) {
+    entries = result.nativeDownload.entries.slice(0, 10);
+    pulseHighlight();
+    return result.nativeDownload.entry;
+  }
+
   if (isTauriDesktopRuntime()) {
     const saved = await ipc.saveAndRegisterDownload({
       filename: result.filename,

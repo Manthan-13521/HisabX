@@ -19,7 +19,7 @@ use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 use url::Url;
 
@@ -854,67 +854,22 @@ pub fn download_verified_backup(
 ) -> AppResult<()> {
     let client = transfer_http_client()?;
     let path = format!("/{}/{}", cfg.bucket_name.trim(), backup.remote_id);
-    let mut resp = signed_r2_request(&client, cfg, "GET", &path, &BTreeMap::new(), &BTreeMap::new(), &[])?
-        .send()
-        .map_err(|e| AppError::Storage(format!("R2 download failed: {e}")))?;
-    if !resp.status().is_success() {
-        let s = resp.status();
-        let b = resp.text().unwrap_or_default();
-        return Err(map_r2_error(s, &b));
-    }
-    if let Some(parent) = dest_enc_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if let Some(expected_len) = resp.content_length() {
-        if backup.ciphertext_size_bytes > 0 && expected_len != backup.ciphertext_size_bytes {
-            return Err(AppError::Validation(format!(
-                "Cloudflare R2 backup size mismatch: expected {} bytes, server advertised {} bytes",
-                backup.ciphertext_size_bytes, expected_len
-            )));
-        }
-    }
-    let part_path = dest_enc_path.with_extension("part");
-    let dl_res: AppResult<()> = (|| {
-        let mut out = File::create(&part_path)?;
-        let mut buf = [0u8; 64 * 1024];
-        let mut downloaded_bytes: u64 = 0;
-        loop {
-            let n = resp
-                .read(&mut buf)
-                .map_err(|e| AppError::Storage(format!("R2 download interrupted: {e}")))?;
-            if n == 0 {
-                break;
+    super::download::download_to_file(
+        dest_enc_path, backup.ciphertext_size_bytes, &backup.ciphertext_sha256, |resume| {
+            let mut headers = BTreeMap::new();
+            if let Some((offset, etag)) = resume {
+                headers.insert("range".to_string(), format!("bytes={offset}-"));
+                headers.insert("if-match".to_string(), etag.to_string());
             }
-            out.write_all(&buf[..n])?;
-            downloaded_bytes = downloaded_bytes.saturating_add(n as u64);
-        }
-        out.sync_all()?;
-
-        if backup.ciphertext_size_bytes > 0 && downloaded_bytes != backup.ciphertext_size_bytes {
-            return Err(AppError::Storage(format!(
-                "Cloudflare R2 download truncated: expected {} bytes, got {} bytes",
-                backup.ciphertext_size_bytes, downloaded_bytes
-            )));
-        }
-
-        let got_sha = crate::storage::sha256_file(&part_path)?;
-        if !backup.ciphertext_sha256.is_empty()
-            && !got_sha.eq_ignore_ascii_case(&backup.ciphertext_sha256)
-        {
-            return Err(AppError::Validation(
-                "Downloaded Cloudflare R2 backup failed SHA-256 verification".into(),
-            ));
-        }
-        if dest_enc_path.exists() {
-            let _ = fs::remove_file(dest_enc_path);
-        }
-        fs::rename(&part_path, dest_enc_path)?;
-        Ok(())
-    })();
-    if dl_res.is_err() {
-        let _ = fs::remove_file(&part_path);
-    }
-    dl_res
+            let response = signed_r2_request(&client, cfg, "GET", &path, &BTreeMap::new(), &headers, &[])?
+                .send().map_err(|e| AppError::Storage(format!("R2 download failed: {e}")))?;
+            if !response.status().is_success() {
+                let status = response.status();
+                return Err(map_r2_error(status, &response.text().unwrap_or_default()));
+            }
+            Ok(response)
+        },
+    )
 }
 
 /// Permanently deletes an eligible Hisab-managed backup object from Cloudflare R2,

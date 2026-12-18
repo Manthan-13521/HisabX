@@ -2,7 +2,7 @@
  * Typed Tauri invoke() wrappers and integer-precision currency/quantity helpers
  * for Hisab Desktop V1.0.0.
  */
-import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { instrumentInvoke } from "./qaIpc";
 
 const invoke = import.meta.env.VITE_HISAB_QA_TRACE === "1" ? instrumentInvoke(tauriInvoke) : tauriInvoke;
@@ -1148,6 +1148,7 @@ export interface ExportResult {
   mimeType: string;
   sizeBytes: number;
   dataB64: string;
+  nativeDownload?: SaveDownloadResult;
 }
 
 export interface DownloadEntry {
@@ -1395,14 +1396,20 @@ export const ipc = {
     authedInvoke<ProductCatalogItem>("cmd_upsert_product_catalog", { input }),
 
   // Customers
-  listCustomers: (filter: CustomerListFilter = {}) =>
-    authedReadInvoke<PaginatedResponse<CustomerRecord>>("cmd_list_customers", { filter }),
+  listCustomers: (filter: CustomerListFilter = {}, replacePrevious = false) =>
+    authedReadInvoke<PaginatedResponse<CustomerRecord>>("cmd_list_customers", { filter, replacePrevious }),
   createCustomer: (input: CreateCustomerInput) =>
     authedInvoke<CustomerRecord>("cmd_create_customer", { input }),
   updateCustomer: (input: UpdateCustomerInput) =>
     authedInvoke<CustomerRecord>("cmd_update_customer", { input }),
   getCustomerDetail: (customerId: string) =>
     authedReadInvoke<CustomerDetailResponse>("cmd_get_customer_detail", { customerId }),
+
+  getCustomerWorkspace: (customerId: string) =>
+    authedReadInvoke<{ detail: CustomerDetailResponse; ledger: PaginatedResponse<TransactionRecord> }>(
+      "cmd_get_customer_workspace",
+      { customerId },
+    ),
 
   // Sales, Adjustments, Reversals & Payments
   postSale: (input: PostSaleInput) => authedInvoke<TransactionRecord>("cmd_post_sale", { input }),
@@ -1417,12 +1424,12 @@ export const ipc = {
     authedInvoke<TransactionRecord>("cmd_update_payment", { input }),
   getEntryActivity: (filter: EntryActivityFilter = {}) =>
     authedReadInvoke<EntryActivityResponse>("cmd_get_entry_activity", { filter }),
-  listTransactions: (filter: TransactionFilter = {}) =>
-    authedReadInvoke<PaginatedResponse<TransactionRecord>>("cmd_list_transactions", { filter }),
-  listSalesRegister: (filter: TransactionFilter = {}) =>
-    authedReadInvoke<SalesRegisterResponse>("cmd_list_sales_register", { filter }),
-  listPayments: (filter: TransactionFilter = {}) =>
-    authedReadInvoke<PaymentsPageResponse>("cmd_list_payments", { filter }),
+  listTransactions: (filter: TransactionFilter = {}, replacePrevious = false) =>
+    authedReadInvoke<PaginatedResponse<TransactionRecord>>("cmd_list_transactions", { filter, replacePrevious }),
+  listSalesRegister: (filter: TransactionFilter = {}, replacePrevious = false) =>
+    authedReadInvoke<SalesRegisterResponse>("cmd_list_sales_register", { filter, replacePrevious }),
+  listPayments: (filter: TransactionFilter = {}, replacePrevious = false) =>
+    authedReadInvoke<PaymentsPageResponse>("cmd_list_payments", { filter, replacePrevious }),
   attachReceipt: (txId: string, attachmentId: string) =>
     authedInvoke<TransactionRecord>("cmd_attach_receipt", { txId, attachmentId }),
 
@@ -1521,6 +1528,10 @@ export const ipc = {
     authedReadInvoke<DashboardStatsResponse>("cmd_get_dashboard_stats", { filter }),
   getAnalysis: (filter: DateRangeFilter = {}) =>
     authedReadInvoke<AnalysisResponse>("cmd_get_analysis", { filter }),
+  getAnalysisOverview: (filter: DateRangeFilter = {}) =>
+    authedReadInvoke<Pick<AnalysisResponse, "profitAndLoss" | "totalReceivablesPaise" | "totalPayablesPaise"> & { netCashFlowPaise: number }>(
+      "cmd_get_analysis_overview", { filter },
+    ),
   getSalesTrends: (granularity: SalesTrendGranularity) =>
     authedReadInvoke<SalesTrendsResponse>("cmd_get_sales_trends", { granularity }),
   getTrialBalance: (asOfDate?: string) =>
@@ -1568,8 +1579,11 @@ export const ipc = {
     }),
   previewDataCleanup: (request: CleanupPreviewRequest) =>
     authedInvoke<CleanupPreviewResult>("cmd_preview_data_cleanup", { request }),
-  executeDataCleanup: (request: CleanupExecuteRequest) =>
-    authedInvoke<CleanupExecuteResult>("cmd_execute_data_cleanup", { request }),
+  executeDataCleanup: (request: CleanupExecuteRequest, onProgress?: (stage: string) => void) =>
+    authedInvoke<CleanupExecuteResult>("cmd_execute_data_cleanup", {
+      request,
+      ...(onProgress ? { progress: new Channel(onProgress) } : {}),
+    }),
   getMaintenanceStatus: () =>
     authedInvoke<MaintenanceStatusView>("cmd_get_maintenance_status"),
   retryMaintenance: () =>
@@ -1718,6 +1732,14 @@ export const ipc = {
     authedInvoke<ExportResult>("cmd_export_transactions_xlsx", { filter }),
   exportTransactionsPdf: (filter: TransactionFilter = {}) =>
     authedInvoke<ExportResult>("cmd_export_transactions_pdf", { filter }),
+  exportCustomerHistoryDownload: async (filter: CustomerHistoryExportFilter, kind: "pdf" | "xlsx"): Promise<ExportResult> => {
+    if (!isTauriDesktopRuntime()) {
+      return authedInvoke<ExportResult>(`cmd_export_customer_history_${kind}`, { filter });
+    }
+    const nativeDownload = await authedInvoke<SaveDownloadResult>("cmd_export_customer_history_download", { filter, kind });
+    const { filename, mimeType, sizeBytes } = nativeDownload.entry;
+    return { filename, mimeType, sizeBytes, dataB64: "", nativeDownload };
+  },
   exportCustomerHistoryXlsx: (filter: CustomerHistoryExportFilter) =>
     authedInvoke<ExportResult>("cmd_export_customer_history_xlsx", { filter }),
   exportCustomerHistoryPdf: (filter: CustomerHistoryExportFilter) =>

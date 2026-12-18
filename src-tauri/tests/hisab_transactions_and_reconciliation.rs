@@ -392,6 +392,11 @@ fn expenses_payroll_and_analysis_distinguish_accrual_pnl_from_cash_flow() {
                 },
             )?;
             // P&L operating expenses include BOTH paid + unpaid = 12,000 (1,200,000p)
+            let overview = analytics::get_analysis_overview(
+                conn,
+                &DateRangeFilter::default(),
+            )?;
+            assert_eq!(overview.net_cash_flow_paise, ana.cash_flow.net_cash_flow_paise);
             assert_eq!(ana.profit_and_loss.operating_expenses_paise, 1_200_000);
             // Cash Flow expense payments include ONLY paid = 10,000 (1,000,000p)!
             assert_eq!(ana.cash_flow.expense_payments_paise, 1_000_000);
@@ -612,4 +617,54 @@ fn audit_sale_tax_and_discount_totals_reject_overflow_before_writes() {
         }
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn query_only_trial_balance_and_overview_match_the_complete_report() {
+    use rusqlite::{Connection, OpenFlags};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+    state.with_conn(|conn| {
+        for (name, date, opening) in [
+            ("January synthetic", "2026-01-31", 12_345),
+            ("February synthetic", "2026-02-01", 50_000),
+        ] {
+            customers::create_customer(
+                conn,
+                CreateCustomerInput {
+                    name: name.into(),
+                    phone: None,
+                    business_name: None,
+                    gst_number: None,
+                    address: None,
+                    notes: None,
+                    opening_balance_paise: Some(opening),
+                    opening_date: Some(date.into()),
+                },
+            )?;
+        }
+        Ok(())
+    }).unwrap();
+
+    let conn = Connection::open_with_flags(&state.paths.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    conn.execute_batch("PRAGMA query_only = ON").unwrap();
+    for (cutoff, expected) in [(Some("2026-01-31"), 12_345), (None, 62_345)] {
+        let balance = accounting::get_trial_balance(&conn, cutoff).unwrap();
+        assert!(balance.is_balanced);
+        assert_eq!(balance.total_debit_paise, expected);
+        assert_eq!(balance.total_credit_paise, expected);
+        assert!(balance.rows.iter().any(|row| row.debit_paise == 0 && row.credit_paise == 0));
+    }
+
+    let filter = DateRangeFilter { start_date: Some("2026-02-01".into()), end_date: Some("2026-02-28".into()) };
+    let snapshot = conn.unchecked_transaction().unwrap();
+    let overview = analytics::get_analysis_overview(&snapshot, &filter).unwrap();
+    let complete = analytics::get_analysis(&snapshot, &filter).unwrap();
+    snapshot.commit().unwrap();
+    assert_eq!(serde_json::to_value(overview.profit_and_loss).unwrap(), serde_json::to_value(complete.profit_and_loss).unwrap());
+    assert_eq!(overview.net_cash_flow_paise, complete.cash_flow.net_cash_flow_paise);
+    assert_eq!(overview.total_receivables_paise, 62_345);
+    assert_eq!(overview.total_receivables_paise, complete.total_receivables_paise);
+    assert_eq!(overview.total_payables_paise, complete.total_payables_paise);
 }

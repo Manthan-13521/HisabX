@@ -7,6 +7,7 @@
 //!   - Independent upload state & retry persistence (`sync.rs`).
 
 pub mod crypto;
+mod download;
 pub mod google_drive;
 pub mod r2;
 pub mod secrets;
@@ -14,7 +15,7 @@ pub mod sync;
 
 use crate::error::{AppError, AppResult};
 use chrono::{DateTime, Utc};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -269,6 +270,16 @@ pub struct GoogleOAuthTokens {
 /// Computes a deterministic SHA-256 fingerprint across all business accounting tables
 /// so the scheduler knows when data actually changed since the previous cloud upload.
 pub fn compute_dataset_fingerprint(conn: &Connection) -> AppResult<String> {
+    if conn.is_autocommit() {
+        let snapshot = conn.unchecked_transaction()?;
+        let fingerprint = fingerprint_in_snapshot(&snapshot)?;
+        snapshot.commit()?;
+        return Ok(fingerprint);
+    }
+    fingerprint_in_snapshot(conn)
+}
+
+fn fingerprint_in_snapshot(conn: &Connection) -> AppResult<String> {
     let queries = [
         ("biz", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM business_profile"),
         ("cust", "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM customers"),
@@ -289,6 +300,7 @@ pub fn compute_dataset_fingerprint(conn: &Connection) -> AppResult<String> {
     for (tag, sql) in queries {
         let (cnt, max_ts): (i64, String) = conn
             .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
             .unwrap_or((0, String::new()));
         h.update(tag.as_bytes());
         h.update(b":");

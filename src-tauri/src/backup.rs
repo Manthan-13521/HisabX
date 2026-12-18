@@ -134,6 +134,18 @@ pub fn create_backup_with_options(
     label: &str,
     include_attachments: bool,
 ) -> AppResult<BackupEntry> {
+    create_backup_with_progress(conn, paths, dest_dir_override, label, include_attachments, &|_| {})
+}
+
+pub(crate) fn create_backup_with_progress(
+    conn: &Connection,
+    paths: &DbPaths,
+    dest_dir_override: Option<&Path>,
+    label: &str,
+    include_attachments: bool,
+    phase: &dyn Fn(&'static str),
+) -> AppResult<BackupEntry> {
+    phase("Checking backup destination");
     let base_dir = dest_dir_override.unwrap_or(&paths.backups_dir);
     crate::db::ensure_real_dir(base_dir)?;
 
@@ -168,30 +180,40 @@ pub fn create_backup_with_options(
     let final_dir = base_dir.join(&backup_id);
 
     crate::db::ensure_real_dir(&temp_dir)?;
-    let cleanup = |dir: &Path| {
-        let _ = fs::remove_dir_all(dir);
-    };
 
     let result = (|| -> AppResult<BackupEntry> {
         let db_dst_path = temp_dir.join("hisab.db");
         let (attachments, cleanup_generation) = {
             let mut dst_conn = Connection::open(&db_dst_path)?;
             {
-                let backup = rusqlite::backup::Backup::new(conn, &mut dst_conn)?;
-                backup.run_to_completion(200, std::time::Duration::from_millis(2), None)?;
+                phase("Copying database snapshot");
+                // Pin the read snapshot for the copy only. Otherwise commits on another
+                // connection can restart the online backup before it reaches the last page.
+                let snapshot = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
+                {
+                    let source = snapshot.as_deref().unwrap_or(conn);
+                    let backup = rusqlite::backup::Backup::new(source, &mut dst_conn)?;
+                    backup.run_to_completion(200, std::time::Duration::from_millis(2), None)?;
+                }
+                if let Some(snapshot) = snapshot {
+                    snapshot.commit()?;
+                }
             }
             dst_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
             dst_conn.execute("DELETE FROM auth_sessions", [])?;
             dst_conn.execute("DELETE FROM attachments WHERE status = 'STAGING'", [])?;
+            phase("Checking snapshot integrity");
             verify_db_integrity(&dst_conn)?;
             let generation = crate::services::data_management::get_cleanup_generation(&dst_conn);
             (committed_backup_attachments(&dst_conn)?, generation)
         };
 
+        phase("Computing snapshot checksum");
         let db_size_bytes = fs::metadata(&db_dst_path)?.len();
         let db_sha256 = sha256_file(&db_dst_path)?;
 
         if include_attachments {
+            phase("Copying and verifying attachments");
             let mut copied_paths = std::collections::HashSet::new();
             for att in &attachments {
                 let safe_rel = validate_safe_rel_path(&att.relative_path)?;
@@ -210,7 +232,7 @@ pub fn create_backup_with_options(
                     if let Some(parent) = dst_file.parent() {
                         crate::db::ensure_real_dir(parent)?;
                     }
-                    fs::copy(&src_file, &dst_file)?;
+                    copy_flushed(&src_file, &dst_file)?;
                 }
                 if sha256_file(&dst_file)? != att.sha256 {
                     return Err(AppError::Storage(format!(
@@ -221,6 +243,7 @@ pub fn create_backup_with_options(
             }
         }
 
+        phase("Publishing verified backup");
         let manifest = BackupManifest {
             format_version: 1,
             app_id: "hisab".to_string(),
@@ -234,11 +257,16 @@ pub fn create_backup_with_options(
             attachments_included: include_attachments,
         };
         let manifest_path = temp_dir.join("manifest.json");
-        fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).map_err(|e| AppError::Internal(e.to_string()))?)?;
+        let manifest_file = File::create_new(&manifest_path)?;
+        serde_json::to_writer_pretty(&manifest_file, &manifest)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        manifest_file.sync_all()?;
+        drop(manifest_file);
+        sync_directory(&temp_dir)?;
 
         #[cfg(test)]
         crate::crash_recovery_tests::pause_at("backup-before-publish")?;
-        fs::rename(&temp_dir, &final_dir)?;
+        flushed_rename(&temp_dir, &final_dir)?;
 
         Ok(BackupEntry {
             backup_id,
@@ -250,8 +278,14 @@ pub fn create_backup_with_options(
         })
     })();
 
-    if result.is_err() {
-        cleanup(&temp_dir);
+    if let Err(error) = &result {
+        if let Err(cleanup_error) = fs::remove_dir_all(&temp_dir) {
+            if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                return Err(AppError::Storage(format!(
+                    "{error}. Unpublished backup staging could not be removed: {cleanup_error}"
+                )));
+            }
+        }
     }
     result
 }
@@ -749,18 +783,28 @@ pub fn enforce_managed_retention(paths: &DbPaths) -> AppResult<(usize, usize)> {
         is_pre_restore: bool,
     }
 
-    let mut combined = Vec::new();
+    let mut candidates = Vec::new();
     for entry in fs::read_dir(&paths.backups_dir)? {
         let entry = entry?;
-        let p = entry.path();
-        let meta = match fs::symlink_metadata(&p) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("hisab_backup_") && !name.starts_with("pre_restore_") {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                candidates.push((name, path, meta));
+            }
+        }
+    }
+    // Nothing can be pruned below the retention limit. Verification is mandatory
+    // before eviction, without reading gigabytes when there is no eviction to do.
+    if candidates.len() <= RETENTION_KEEP_COUNT {
+        return Ok((0, 0));
+    }
+
+    let mut combined = Vec::new();
+    for (name, p, meta) in candidates {
         if name.starts_with("hisab_backup_") {
             if let Some((dt, _, vp)) = verify_backup_candidate_for_retention(&p) {
                 let mt = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -1052,24 +1096,24 @@ fn preserve_original(paths: &DbPaths) -> AppResult<PathBuf> {
 }
 
 pub fn validate_and_restore_backup(paths: &DbPaths, folder: &Path) -> AppResult<PathBuf> {
-    restore_verified_backup(paths, folder, None)
+    let phase = &|_| {};
+    let staged = prepare_restore(paths, folder, None, phase)?;
+    publish_restore(paths, staged, None, phase)
 }
 
-pub(crate) fn validate_and_restore_cloud_backup(
-    paths: &DbPaths,
-    folder: &Path,
-    business_id: &str,
-    check_local_generation: bool,
-) -> AppResult<PathBuf> {
-    restore_verified_backup(paths, folder, Some((business_id, check_local_generation)))
+pub(crate) struct StagedRestore {
+    directory: tempfile::TempDir,
+    manifest: BackupManifest,
+    incoming_bytes: u64,
 }
 
-fn restore_verified_backup(
+pub(crate) fn prepare_restore(
     paths: &DbPaths,
     folder: &Path,
-    cloud_source: Option<(&str, bool)>,
-) -> AppResult<PathBuf> {
-    let _exclusive = crate::dataset_lock::DatasetLock::exclusive(&paths.data_dir)?;
+    cloud_business_id: Option<&str>,
+    phase: &dyn Fn(&'static str),
+) -> AppResult<StagedRestore> {
+    phase("Checking restore manifest and free space");
     require_no_pending_restore(&paths.data_dir)?;
     let folder_meta = fs::symlink_metadata(folder)
         .map_err(|_| AppError::Validation("Selected backup folder does not exist".into()))?;
@@ -1096,11 +1140,15 @@ fn restore_verified_backup(
         needed_restore_bytes,
         "restoring backup",
     )?;
-    let preparing = paths.data_dir.join(format!(".hisab-restore-preparing-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&preparing)?;
-    let result = (|| {
+    let directory = tempfile::Builder::new()
+        .prefix(".hisab-restore-preparing-")
+        .tempdir_in(&paths.data_dir)?;
+    let preparing = directory.path();
+    {
         let db = preparing.join("hisab.db");
+        phase("Staging the incoming database");
         copy_flushed(&folder.join("hisab.db"), &db)?;
+        phase("Verifying incoming checksum and SQLite integrity");
         if regular_file(&db)?.len() != manifest.db_size_bytes || sha256_file(&db)? != manifest.db_sha256 {
             return Err(AppError::Validation("Backup database checksum verification failed".into()));
         }
@@ -1108,7 +1156,7 @@ fn restore_verified_backup(
             let mut conn = Connection::open(&db)?;
             conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
             verify_snapshot_rows(&conn, &manifest)?;
-            if let Some((business_id, check_local_generation)) = cloud_source {
+            if let Some(business_id) = cloud_business_id {
                 use crate::services::data_management::get_cleanup_generation;
                 if crate::db::get_db_instance_id(&conn)? != business_id
                     || get_cleanup_generation(&conn) != manifest.cleanup_generation
@@ -1117,30 +1165,21 @@ fn restore_verified_backup(
                         "Cloud backup database does not match its business or cleanup generation".into(),
                     ));
                 }
-                if check_local_generation {
-                    let active = Connection::open_with_flags(
-                        &paths.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                    )?;
-                    if crate::db::get_db_instance_id(&active)? == business_id
-                        && get_cleanup_generation(&active) > manifest.cleanup_generation
-                    {
-                        return Err(AppError::Conflict(
-                            "This cloud backup predates a permanent cleanup on this installation. Select a newer backup.".into(),
-                        ));
-                    }
-                }
             }
             let version = crate::db::run_migrations(&mut conn, &db, &paths.backups_dir)?;
             if version != crate::db::SCHEMA_VERSION {
                 return Err(AppError::Validation("Backup schema is newer than this Hisab release".into()));
             }
             // Restoring a snapshot must require a fresh sign-in, including for legacy backups.
-            conn.execute("DELETE FROM auth_sessions", [])?;
+            conn.execute_batch("DELETE FROM auth_sessions; DELETE FROM data_cleanup_previews;")?;
         }
         File::options().write(true).open(&db)?.sync_all()?;
+        phase("Sealing the recovery snapshot");
         manifest.db_size_bytes = regular_file(&db)?.len();
         manifest.db_sha256 = sha256_file(&db)?;
-        verify_snapshot(&db, &manifest)?;
+        verify_snapshot_rows(&Connection::open_with_flags(
+            &db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?, &manifest)?;
         if manifest.attachments_included {
             let attachments = preparing.join("attachments");
             fs::create_dir(&attachments)?;
@@ -1161,21 +1200,53 @@ fn restore_verified_backup(
         file.sync_all()?;
         // Close the manifest handle before renaming its parent directory on Windows.
         drop(file);
-        sync_directory(&preparing)?;
-        let pre = preserve_original(paths)?;
-        restore_transition("before-publish");
-        flushed_rename(&preparing, &paths.data_dir.join(PENDING))?;
-        restore_transition("after-publish");
-        recover_pending_restore(paths)?;
-        Ok(pre)
-    })();
-    // This name is never the published recovery copy.
-    let _ = fs::remove_dir_all(&preparing);
-    result
+        sync_directory(preparing)?;
+    }
+    Ok(StagedRestore { directory, manifest, incoming_bytes: incoming_total })
+}
+
+pub(crate) fn publish_restore(
+    paths: &DbPaths,
+    staged: StagedRestore,
+    cloud_source: Option<(&str, bool)>,
+    phase: &dyn Fn(&'static str),
+) -> AppResult<PathBuf> {
+    let _exclusive = crate::dataset_lock::DatasetLock::exclusive(&paths.data_dir)?;
+    require_no_pending_restore(&paths.data_dir)?;
+    if let Some((business_id, true)) = cloud_source {
+        let active = Connection::open_with_flags(
+            &paths.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        if crate::db::get_db_instance_id(&active)? == business_id
+            && crate::services::data_management::get_cleanup_generation(&active) > staged.manifest.cleanup_generation
+        {
+            return Err(AppError::Conflict(
+                "This cloud backup predates a permanent cleanup on this installation. Select a newer backup.".into(),
+            ));
+        }
+    }
+    let current_bytes = crate::services::housekeeping::estimate_db_with_wal_bytes(&paths.db_path);
+    let needed = staged.incoming_bytes.max(staged.manifest.db_size_bytes)
+        .saturating_add(current_bytes).saturating_add(16 * 1024 * 1024);
+    crate::services::housekeeping::ensure_disk_space(&paths.data_dir, needed, "publishing restore")?;
+    phase("Preserving the current workspace");
+    let pre = preserve_original(paths)?;
+    restore_transition("before-publish");
+    flushed_rename(staged.directory.path(), &paths.data_dir.join(PENDING))?;
+    restore_transition("after-publish");
+    recover_pending_restore_with_progress(paths, phase)?;
+    Ok(pre)
 }
 
 /// Replay never consumes the published snapshot. The desktop holds the exclusive dataset lock.
 pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
+    recover_pending_restore_with_progress(paths, &|_| {})
+}
+
+fn recover_pending_restore_with_progress(
+    paths: &DbPaths,
+    phase: &dyn Fn(&'static str),
+) -> AppResult<()> {
     if !restore_pending(&paths.data_dir)? {
         return Ok(());
     }
@@ -1183,6 +1254,7 @@ pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
     let recovery = (|| {
         let manifest = read_manifest(&pending)?;
         let db = pending.join("hisab.db");
+        phase("Verifying the published recovery snapshot");
         verify_snapshot(&db, &manifest)?;
         if manifest.attachments_included {
             let attachments = pending.join("attachments");
@@ -1192,6 +1264,7 @@ pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
         }
         restore_transition("after-recovery-validation");
 
+        phase("Installing the restored database and attachments");
         let install = paths.data_dir.join(INSTALL);
         if install.try_exists()? {
             regular_directory(&install)?;
@@ -1229,6 +1302,7 @@ pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
         restore_transition("before-database-replacement");
         flushed_rename(&new_db, &paths.db_path)?;
         restore_transition("after-database-replacement");
+        phase("Verifying the installed database");
         verify_snapshot(&paths.db_path, &manifest)?;
         if manifest.attachments_included {
             for att in &manifest.attachments {
@@ -1271,42 +1345,147 @@ pub fn replace_local_backups_with_sanitized(
     conn: &Connection,
     paths: &DbPaths,
 ) -> AppResult<SanitizedLocalBackupResult> {
-    let entry = create_backup(conn, paths, None, "sanitized")?;
-    let cleanup_generation: i64 = conn
-        .query_row(
-            "SELECT value FROM app_metadata WHERE key = 'cleanup_generation'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+    replace_sanitized_local_backup(conn, paths, None)
+}
 
-    let mut removed_local_backups = 0usize;
-    let mut removed_pre_restores = 0usize;
-    if let Ok(entries) = fs::read_dir(&paths.backups_dir) {
-        for item in entries.flatten() {
-            let p = item.path();
-            let name = item.file_name().to_string_lossy().to_string();
-            if name == entry.backup_id {
+pub(crate) fn resume_sanitized_local_backup(
+    conn: &Connection,
+    paths: &DbPaths,
+    generation: i64,
+) -> AppResult<SanitizedLocalBackupResult> {
+    replace_sanitized_local_backup(conn, paths, Some(generation))
+}
+
+fn replace_sanitized_local_backup(
+    conn: &Connection,
+    paths: &DbPaths,
+    expected_generation: Option<i64>,
+) -> AppResult<SanitizedLocalBackupResult> {
+    require_no_pending_restore(&paths.data_dir)?;
+    let mut replacement = None;
+    if let (Some(generation), true) = (expected_generation, paths.backups_dir.try_exists()?) {
+        for directory in fs::read_dir(&paths.backups_dir)? {
+            let directory = directory?;
+            let path = directory.path();
+            if !directory.file_name().to_string_lossy().starts_with("hisab_backup_")
+                || regular_directory(&path).is_err()
+            {
                 continue;
             }
-            if name.starts_with("hisab_backup_") {
-                if fs::remove_dir_all(&p).is_ok() {
-                    removed_local_backups += 1;
-                }
-            } else if name.starts_with("pre_restore_") {
-                if fs::remove_dir_all(&p).is_ok() {
-                    removed_pre_restores += 1;
+            if let Ok(manifest) = read_manifest(&path) {
+                if manifest.label == "sanitized" && manifest.cleanup_generation == generation
+                    && directory.file_name() == std::ffi::OsStr::new(&manifest.backup_id)
+                    && verify_backup_candidate_for_retention(&path).is_some()
+                {
+                    replacement = Some(manifest);
+                    break;
                 }
             }
         }
     }
+    let replacement = match replacement {
+        Some(manifest) => manifest,
+        None => {
+            let entry = create_backup(conn, paths, None, "sanitized")?;
+            read_manifest(Path::new(&entry.path))?
+        }
+    };
+    if expected_generation.is_some_and(|expected| expected != replacement.cleanup_generation) {
+        return Err(AppError::Conflict(
+            "Cleanup generation changed before sanitized backup replacement".into(),
+        ));
+    }
+    let canonical_root = validate_managed_backups_root(paths)?.ok_or_else(|| {
+        AppError::Storage("Managed backup folder disappeared after snapshot publication".into())
+    })?;
+
+    let mut removed_local_backups = 0usize;
+    let mut removed_pre_restores = 0usize;
+    let mut pending = 0usize;
+    for item in fs::read_dir(&paths.backups_dir)? {
+        let item = item?;
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        if name == replacement.backup_id {
+            continue;
+        }
+        let (prefix, removed) = if name.starts_with("hisab_backup_") {
+            ("hisab_backup_", &mut removed_local_backups)
+        } else if name.starts_with("pre_restore_") {
+            ("pre_restore_", &mut removed_pre_restores)
+        } else {
+            continue;
+        };
+        let metadata = fs::symlink_metadata(item.path())?;
+        if !crate::db::is_symlink_or_reparse(&metadata)
+            && safe_remove_managed_dir(&canonical_root, &item.path(), prefix)
+        {
+            *removed += 1;
+        } else {
+            pending += 1;
+        }
+    }
+    if pending > 0 {
+        return Err(AppError::Storage(format!(
+            "Sanitized backup was published, but {pending} older managed backup location(s) remain"
+        )));
+    }
 
     Ok(SanitizedLocalBackupResult {
-        new_backup_id: entry.backup_id,
+        new_backup_id: replacement.backup_id,
         removed_local_backups,
         removed_pre_restores,
-        cleanup_generation,
+        cleanup_generation: replacement.cleanup_generation,
     })
+}
+
+#[cfg(test)]
+mod sanitized_replacement_tests {
+    use super::*;
+
+    #[test]
+    fn resumes_pruning_only_after_a_verified_replacement_exists() {
+        let workspace = tempfile::tempdir().unwrap();
+        let paths = DbPaths::from_data_dir(workspace.path().to_path_buf()).unwrap();
+        let mut conn = crate::db::open_connection(&paths.db_path).unwrap();
+        crate::db::run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
+        conn.execute(
+            "INSERT INTO app_metadata (key, value) VALUES ('qa_deleted_record', 'synthetic')",
+            [],
+        ).unwrap();
+        let previous = create_backup(&conn, &paths, None, "previous").unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('cleanup_generation', '2')",
+            [],
+        ).unwrap();
+        conn.execute("DELETE FROM app_metadata WHERE key = 'qa_deleted_record'", []).unwrap();
+        let replacement = create_backup(&conn, &paths, None, "sanitized").unwrap();
+        let blocked = paths.backups_dir.join("pre_restore_unexpected_file");
+        fs::write(&blocked, b"preserve this file").unwrap();
+
+        let error = resume_sanitized_local_backup(&conn, &paths, 2).unwrap_err();
+        assert!(error.to_string().contains("older managed backup location"));
+        assert!(blocked.is_file());
+        assert!(!Path::new(&previous.path).exists());
+        assert!(Path::new(&replacement.path).is_dir());
+
+        fs::rename(&blocked, paths.backups_dir.join("preserved-note")).unwrap();
+        let retry = resume_sanitized_local_backup(&conn, &paths, 2).unwrap();
+        assert_eq!(retry.new_backup_id, replacement.backup_id);
+        assert_eq!(retry.cleanup_generation, 2);
+        assert_eq!(list_backups(&paths, None).unwrap().len(), 1);
+
+        let restore_root = tempfile::tempdir().unwrap();
+        let restore_paths = DbPaths::from_data_dir(restore_root.path().to_path_buf()).unwrap();
+        validate_and_restore_backup(&restore_paths, Path::new(&replacement.path)).unwrap();
+        let restored = crate::db::open_existing_connection(&restore_paths.db_path).unwrap();
+        let deleted: bool = restored.query_row(
+            "SELECT EXISTS (SELECT 1 FROM app_metadata WHERE key = 'qa_deleted_record')",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(!deleted);
+        assert_eq!(crate::services::data_management::get_cleanup_generation(&restored), 2);
+        assert!(verify_foreign_keys(&restored).unwrap());
+    }
 }

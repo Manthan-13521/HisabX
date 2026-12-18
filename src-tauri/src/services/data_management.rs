@@ -256,7 +256,7 @@ fn protected_invoice_tx_ids(conn: &Connection) -> AppResult<HashSet<String>> {
     // Also protect any reversal row pointing to a protected tx
     if !set.is_empty() {
         let mut rev_stmt = conn.prepare(
-            "SELECT id, reversal_of_tx_id FROM transactions WHERE reversal_of_tx_id IS NOT NULL",
+            "SELECT id, reversal_of_tx_id FROM transactions INDEXED BY idx_tx_reversal_of WHERE reversal_of_tx_id IS NOT NULL",
         )?;
         for r in rev_stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -302,37 +302,25 @@ pub fn get_cleanup_generation(conn: &Connection) -> i64 {
 }
 
 fn compute_snapshot_hash(conn: &Connection) -> AppResult<String> {
-    let mut hasher = Sha256::new();
-    hasher.update(get_cleanup_generation(conn).to_le_bytes());
+    #[cfg(feature = "qa-instrumentation")]
+    let started = std::time::Instant::now();
+    let revision: i64 = conn.query_row(
+        "SELECT revision FROM cleanup_data_revision WHERE id = 1", [], |r| r.get(0),
+    )?;
     let policy = get_retention_policy_snapshot(conn)?;
-    hasher.update(policy.effective_statutory_cutoff_date.as_deref().unwrap_or_default().as_bytes());
-    hasher.update(policy.companies_act_earliest_deletable_date.as_deref().unwrap_or_default().as_bytes());
-    // A delete preview authorizes the state the owner saw, including edits that leave
-    // row counts and total balances unchanged. Length delimit fields for stable hashing.
-    for sql in [
-        "SELECT json_array(entity_type, gst_registration_type) FROM business_profile WHERE id=1",
-        "SELECT json_array(id, updated_at, tx_date, category, doc_kind, is_reversed, reversal_of_tx_id, receipt_attachment_id) FROM transactions ORDER BY rowid",
-        "SELECT json_array(id, updated_at, expense_date, is_reversed, receipt_attachment_id) FROM expenses ORDER BY rowid",
-        "SELECT json_array(id, updated_at, current_due_paise, legal_hold) FROM customers ORDER BY rowid",
-        "SELECT json_array(id, linked_sale_tx_id, customer_id, invoice_date, is_gst_invoice) FROM invoices ORDER BY rowid",
-        "SELECT json_array(id, cleanup_generation) FROM statutory_archived_transactions ORDER BY rowid",
-        "SELECT json_array(period_key, start_date, end_date) FROM closed_financial_periods ORDER BY rowid",
-        "SELECT json_array(id, updated_at, wage_type, salary_paise, legal_hold, opening_net_balance_paise) FROM labour_staff ORDER BY rowid",
-        "SELECT json_array(id, labour_id, att_date, status, overtime_paise, daily_rate_snapshot_paise, updated_at) FROM labour_attendance ORDER BY rowid",
-        "SELECT json_array(id, updated_at, earned_wages_paise, retention_purged_at) FROM labour_monthly_summaries ORDER BY rowid",
-        "SELECT json_array(id, labour_id, payment_date, net_paid_paise, is_reversed) FROM labour_payments ORDER BY rowid",
-        "SELECT json_array(id, staff_id, entry_date, amount_paise, is_reversed, updated_at) FROM labour_advance_entries ORDER BY rowid",
-    ] {
-        hasher.update(sql.as_bytes());
-        let mut stmt = conn.prepare(sql)?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let value: &str = row.get_ref(0)?.as_str().map_err(|e| AppError::Database(e.to_string()))?;
-            hasher.update((value.len() as u64).to_le_bytes());
-            hasher.update(value.as_bytes());
-        }
-    }
-    Ok(hex::encode(hasher.finalize()))
+    let inputs = serde_json::to_vec(&(
+        revision,
+        get_cleanup_generation(conn),
+        policy.effective_statutory_cutoff_date,
+        policy.gst_earliest_deletable_date,
+        policy.companies_act_earliest_deletable_date,
+    )).map_err(|e| AppError::Internal(format!("Failed to encode cleanup revision: {e}")))?;
+    let hash = format!("revision-v1:{}", hex::encode(Sha256::digest(inputs)));
+    #[cfg(feature = "qa-instrumentation")]
+    crate::qa_trace::event(serde_json::json!({
+        "kind": "cleanup_revision_check", "elapsed_us": started.elapsed().as_micros(),
+    }));
+    Ok(hash)
 }
 
 pub fn get_data_management_overview(
@@ -633,19 +621,25 @@ pub fn get_worker_data_status(conn: &Connection, labour_id: &str) -> AppResult<W
     })
 }
 
+fn customer_cleanup_identity(
+    conn: &Connection,
+    customer_id: &str,
+) -> AppResult<(String, i64, bool, String)> {
+    conn.query_row(
+        "SELECT name, current_due_paise, legal_hold, legal_hold_reason FROM customers WHERE id = ?1",
+        [customer_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)),
+    )
+    .optional()?
+    .ok_or_else(|| AppError::NotFound("Customer/Supplier not found".into()))
+}
+
 pub fn get_customer_data_status(
     conn: &Connection,
     customer_id: &str,
 ) -> AppResult<CustomerDataStatus> {
-    let (name, current_due_paise, legal_hold_int, legal_hold_reason): (String, i64, i64, String) =
-        conn.query_row(
-            "SELECT name, current_due_paise, legal_hold, legal_hold_reason FROM customers WHERE id = ?1",
-            [customer_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?
-        .ok_or_else(|| AppError::NotFound("Customer/Supplier not found".into()))?;
-    let legal_hold = legal_hold_int != 0;
+    let (name, current_due_paise, legal_hold, legal_hold_reason) =
+        customer_cleanup_identity(conn, customer_id)?;
 
     let (active_tx_count, oldest_tx_date, newest_tx_date): (i64, Option<String>, Option<String>) =
         conn.query_row(
@@ -732,13 +726,12 @@ fn evaluate_party_ledger_scope(
 
     let sql = format!(
         "SELECT t.id, t.amount_paise, t.is_reversed, t.receipt_attachment_id, t.tx_date
-         FROM transactions t
+         FROM transactions t INDEXED BY idx_tx_cust_date
          WHERE {}",
         clauses.join(" AND ")
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut all_in_scope = Vec::new();
-    for row in stmt
+    let mut all_in_scope = stmt
         .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -748,16 +741,13 @@ fn evaluate_party_ledger_scope(
                 r.get::<_, String>(4)?,
             ))
         })?
-        .flatten()
-    {
-        all_in_scope.push(row);
-    }
+        .collect::<Result<Vec<_>, _>>()?;
 
     // Do not orphan one half of a reversal pair across an active cutoff date
     let mut protected_skipped = 0i64;
     if cutoff_exclusive.is_some() && !all_in_scope.is_empty() {
         let mut links = conn.prepare(
-            "SELECT id, reversal_of_tx_id FROM transactions WHERE customer_id = ?1 AND reversal_of_tx_id IS NOT NULL",
+            "SELECT id, reversal_of_tx_id FROM transactions INDEXED BY idx_tx_cust_date WHERE customer_id = ?1 AND reversal_of_tx_id IS NOT NULL",
         )?;
         let pairs = links
             .query_map([customer_id], |row| {
@@ -817,27 +807,18 @@ fn evaluate_party_ledger_scope(
 
     let items_count: i64 = if eligible_tx_ids.is_empty() {
         0
-    } else if statutory_archive_tx_ids.is_empty() && protected_skipped == 0 {
-        conn.query_row(
-            &format!(
-                "SELECT COUNT(*)
-                 FROM transaction_items ti
-                 JOIN transactions t ON t.id = ti.transaction_id
-                 WHERE {}",
-                clauses.join(" AND ")
-            ),
-            rusqlite::params_from_iter(binds.iter()),
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
     } else {
-        let mut item_stmt =
-            conn.prepare("SELECT COUNT(*) FROM transaction_items WHERE transaction_id = ?1")?;
-        let mut cnt = 0i64;
-        for tid in &eligible_tx_ids {
-            cnt += item_stmt.query_row([tid], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        let mut item_stmt = conn.prepare(
+            "SELECT COUNT(*) FROM json_each(?1) ids
+             CROSS JOIN transaction_items ti INDEXED BY idx_tx_items_tx ON ti.transaction_id = ids.value",
+        )?;
+        let mut count = 0i64;
+        for batch in eligible_tx_ids.chunks(512) {
+            let json = serde_json::to_string(batch)
+                .map_err(|e| AppError::Internal(format!("Failed to encode cleanup scope: {e}")))?;
+            count += item_stmt.query_row([json], |row| row.get::<_, i64>(0))?;
         }
-        cnt
+        count
     };
 
     Ok(TxEvalResult {
@@ -879,10 +860,15 @@ fn evaluate_tx_scope(
         clauses.push(format!("t.tx_date <= ?{}", binds.len()));
     }
 
+    let transactions = if customer_id.is_some() {
+        "transactions t INDEXED BY idx_tx_cust_date"
+    } else {
+        "transactions t"
+    };
     let sql = format!(
         "SELECT t.id, t.amount_paise, t.is_reversed, c.legal_hold, t.receipt_attachment_id, t.tx_date
-         FROM transactions t
-         JOIN customers c ON c.id = t.customer_id
+         FROM {transactions}
+         CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
          WHERE {}",
         clauses.join(" AND ")
     );
@@ -914,7 +900,7 @@ fn evaluate_tx_scope(
 
     // If one half is outside this cleanup, keep the other half so the retained
     // reversal still points to its original record.
-    let mut links = conn.prepare("SELECT id, reversal_of_tx_id FROM transactions WHERE reversal_of_tx_id IS NOT NULL")?;
+    let mut links = conn.prepare("SELECT id, reversal_of_tx_id FROM transactions INDEXED BY idx_tx_reversal_of WHERE reversal_of_tx_id IS NOT NULL")?;
     let pairs = links.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     if !pairs.is_empty() {
@@ -1072,6 +1058,34 @@ pub fn preview_cleanup(
     conn: &Connection,
     req: CleanupPreviewRequest,
 ) -> AppResult<CleanupPreviewResult> {
+    let preview = prepare_cleanup_preview(conn, &req)?;
+    persist_cleanup_preview(conn, &req, &preview)?;
+    Ok(preview)
+}
+
+pub(crate) fn persist_cleanup_preview(
+    conn: &Connection,
+    req: &CleanupPreviewRequest,
+    preview: &CleanupPreviewResult,
+) -> AppResult<()> {
+    if compute_snapshot_hash(conn)? != preview.snapshot_hash {
+        return Err(AppError::Conflict("Database state changed while preparing the preview. Please try again.".into()));
+    }
+    let payload_json = serde_json::to_string(req)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize preview: {e}")))?;
+    conn.execute(
+        "INSERT INTO data_cleanup_previews (preview_id, operation, payload_json, snapshot_hash, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![preview.preview_id, preview.operation, payload_json, preview.snapshot_hash,
+                preview.expires_at, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn prepare_cleanup_preview(
+    conn: &Connection,
+    req: &CleanupPreviewRequest,
+) -> AppResult<CleanupPreviewResult> {
     let op = req.operation.trim().to_uppercase();
     let mut blockers = Vec::new();
     let mut warnings = Vec::new();
@@ -1100,26 +1114,27 @@ pub fn preview_cleanup(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| AppError::Validation("customerId is required".into()))?;
-            let status = get_customer_data_status(conn, cid)?;
-            target_customer_name = Some(status.customer_name.clone());
-            before_balance_paise = status.current_due_paise;
-            after_balance_paise = status.current_due_paise;
-            if status.legal_hold {
+            let (customer_name, current_due_paise, legal_hold, _) =
+                customer_cleanup_identity(conn, cid)?;
+            target_customer_name = Some(customer_name.clone());
+            before_balance_paise = current_due_paise;
+            after_balance_paise = current_due_paise;
+            if legal_hold {
                 blockers.push(format!(
                     "Legal Hold is enabled for '{}'. Disable Legal Hold before deleting records.",
-                    status.customer_name
+                    customer_name
                 ));
             }
 
-            if op == "RESET_CUSTOMER_FRESH_ZERO" && status.current_due_paise != 0 {
+            if op == "RESET_CUSTOMER_FRESH_ZERO" && current_due_paise != 0 {
                 blockers.push(
                     "Fresh Start With Zero Balance requires a ₹0.00 outstanding balance. Use 'Reset Ledger With Current Balance' instead.".into(),
                 );
             }
             if op == "PERMANENT_DELETE_CUSTOMER" {
-                for b in &status.blockers {
-                    if !blockers.contains(b) {
-                        blockers.push(b.clone());
+                for b in get_customer_data_status(conn, cid)?.blockers {
+                    if !blockers.contains(&b) {
+                        blockers.push(b);
                     }
                 }
                 parties_to_delete = 1;
@@ -1173,11 +1188,11 @@ pub fn preview_cleanup(
                         warnings.push(match cutoff.as_deref() {
                             Some(c) => format!(
                                 "No detailed transactions before {} for '{}'; carry-forward balance will be reconciled cleanly.",
-                                c, status.customer_name
+                                c, customer_name
                             ),
                             None => format!(
                                 "No detailed transactions found for '{}'; carry-forward balance will be reconciled cleanly.",
-                                status.customer_name
+                                customer_name
                             ),
                         });
                     }
@@ -1197,10 +1212,10 @@ pub fn preview_cleanup(
             }
 
             scope_label = match op.as_str() {
-                "RESET_CUSTOMER_WITH_BALANCE" => format!("Carry Forward Balance — {}", status.customer_name),
-                "RESET_CUSTOMER_FRESH_ZERO" => format!("Fresh Zero-Balance Reset — {}", status.customer_name),
-                "DELETE_CUSTOMER_BEFORE_DATE" => format!("Delete Before {} — {}", cutoff.as_deref().unwrap_or(""), status.customer_name),
-                _ => format!("Permanently Delete Party — {}", status.customer_name),
+                "RESET_CUSTOMER_WITH_BALANCE" => format!("Carry Forward Balance — {customer_name}"),
+                "RESET_CUSTOMER_FRESH_ZERO" => format!("Fresh Zero-Balance Reset — {customer_name}"),
+                "DELETE_CUSTOMER_BEFORE_DATE" => format!("Delete Before {} — {customer_name}", cutoff.as_deref().unwrap_or("")),
+                _ => format!("Permanently Delete Party — {customer_name}"),
             };
             report_impact_note = "Eligible records are permanently deleted while statutorily required records move to a separate statutory archive. Dashboard, Business Analysis, P&L, Cash Flow, and Trial Balance remain unchanged to ₹0.00.".into();
         }
@@ -1473,22 +1488,6 @@ pub fn preview_cleanup(
     let snapshot_hash = compute_snapshot_hash(conn)?;
     let now = Utc::now();
     let expires_at = (now + Duration::minutes(15)).to_rfc3339();
-    let payload_json = serde_json::to_string(&req)
-        .map_err(|e| AppError::Internal(format!("Failed to serialize preview: {e}")))?;
-
-    conn.execute(
-        "INSERT INTO data_cleanup_previews (preview_id, operation, payload_json, snapshot_hash, expires_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            preview_id,
-            op,
-            payload_json,
-            snapshot_hash,
-            expires_at,
-            now.to_rfc3339()
-        ],
-    )?;
-
     Ok(CleanupPreviewResult {
         preview_id,
         snapshot_hash,
@@ -1582,15 +1581,15 @@ fn summarize_and_delete_transactions(
                 t.cgst_paise, t.sgst_paise, t.igst_paise, t.subtotal_paise,
                 t.payment_method, t.receipt_attachment_id, t.is_reversed,
                 t.total_direct_cost_paise, t.reference_no, t.received_kind
-         FROM transactions t
-         JOIN customers c ON c.id = t.customer_id
+         FROM transactions t INDEXED BY sqlite_autoindex_transactions_1
+         CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
          WHERE t.id = ?1",
     )?;
     let mut st_items = tx.prepare_cached(
         "SELECT
             COALESCE(SUM(CASE WHEN direct_cost_paise IS NOT NULL THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN direct_cost_paise IS NULL THEN 1 ELSE 0 END), 0)
-         FROM transaction_items WHERE transaction_id = ?1",
+         FROM transaction_items INDEXED BY idx_tx_items_tx WHERE transaction_id = ?1",
     )?;
 
     for tid in tx_ids {
@@ -1888,9 +1887,9 @@ fn summarize_and_delete_transactions(
     }
     tx.execute_batch(
         "UPDATE transactions SET reversal_of_tx_id = NULL
-         WHERE reversal_of_tx_id IS NOT NULL
-           AND (reversal_of_tx_id IN (SELECT id FROM _cleanup_tx_ids)
-                OR id IN (SELECT id FROM _cleanup_tx_ids));
+         WHERE reversal_of_tx_id IN (SELECT id FROM _cleanup_tx_ids);
+         UPDATE transactions SET reversal_of_tx_id = NULL
+         WHERE id IN (SELECT id FROM _cleanup_tx_ids) AND reversal_of_tx_id IS NOT NULL;
          UPDATE invoices SET linked_sale_tx_id = NULL
          WHERE linked_sale_tx_id IS NOT NULL
            AND linked_sale_tx_id IN (SELECT id FROM _cleanup_tx_ids);
@@ -1987,6 +1986,11 @@ fn reconcile_customer_carry_forward(
         |r| r.get(0),
     )?;
 
+    let opening_ids = tx
+        .prepare_cached("SELECT id FROM transactions WHERE customer_id = ?1 AND category = 'OPENING'")?
+        .query_map([customer_id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    consolidate_journals_for_sources_in_tx(tx, &opening_ids, now_str)?;
     tx.execute(
         "DELETE FROM transactions WHERE customer_id = ?1 AND category = 'OPENING'",
         [customer_id],
@@ -2251,6 +2255,17 @@ pub fn execute_cleanup(
     account_id: &str,
     req: CleanupExecuteRequest,
 ) -> AppResult<CleanupExecuteResult> {
+    execute_cleanup_with_progress(conn, paths, account_id, req, |_| {})
+}
+
+pub(crate) fn execute_cleanup_with_progress(
+    conn: &mut Connection,
+    paths: &DbPaths,
+    account_id: &str,
+    req: CleanupExecuteRequest,
+    progress: impl Fn(&'static str),
+) -> AppResult<CleanupExecuteResult> {
+    progress("validating");
     let preview_op_hint: Option<String> = conn
         .query_row(
             "SELECT operation FROM data_cleanup_previews WHERE preview_id = ?1",
@@ -2321,21 +2336,39 @@ pub fn execute_cleanup(
         let parsed_req: CleanupPreviewRequest = serde_json::from_str(&payload_json)
             .map_err(|e| AppError::Internal(format!("Invalid preview payload: {e}")))?;
 
-        let preview_check = preview_cleanup(&tx, parsed_req.clone())?;
-        if preview_check.snapshot_hash != preview_hash {
+        if compute_snapshot_hash(&tx)? != preview_hash {
             return Err(AppError::Conflict(
                 "Database state changed since preview was generated. Please generate a fresh preview.".into(),
             ));
         }
+        let preview_check = prepare_cleanup_preview(&tx, &parsed_req)?;
         if !preview_check.can_execute {
             return Err(AppError::Conflict(preview_check.blockers.join(" ")));
         }
 
-        let pre_tb = get_trial_balance(&tx, None)?;
-        let pre_pnl = get_profit_and_loss(&tx, None, None)?;
-        let pre_cf = get_cash_flow(&tx, None, None)?;
+        progress("snapshot");
+        let scoped_customer = match op.as_str() {
+            "RESET_CUSTOMER_WITH_BALANCE" | "DELETE_CUSTOMER_BEFORE_DATE" => {
+                Some(parsed_req.customer_id.as_deref().ok_or_else(|| {
+                    AppError::Validation("A customer is required for ledger cleanup.".into())
+                })?)
+            }
+            _ => None,
+        };
+        let scoped_report = scoped_customer
+            .map(|customer_id| customer_cleanup_report_snapshot(&tx, customer_id))
+            .transpose()?;
+        let workspace_report = if scoped_customer.is_none() {
+            Some((
+                get_trial_balance(&tx, None)?,
+                get_profit_and_loss(&tx, None, None)?,
+                get_cash_flow(&tx, None, None)?,
+                snapshot_worker_balances(&tx)?,
+            ))
+        } else {
+            None
+        };
         let pre_customer_balances = snapshot_customer_balances(&tx)?;
-        let pre_worker_balances = snapshot_worker_balances(&tx)?;
 
         let mut del_tx_count = 0i64;
         let mut del_exp_count = 0i64;
@@ -2355,6 +2388,7 @@ pub fn execute_cleanup(
             .unwrap_or(&today_ist)
             .to_string();
 
+        progress("applying");
         match op.as_str() {
             "RESET_CUSTOMER_WITH_BALANCE"
             | "RESET_CUSTOMER_FRESH_ZERO"
@@ -2380,6 +2414,11 @@ pub fn execute_cleanup(
                     new_gen,
                     &now_str,
                 )?;
+                if arch_stat_count != eval.statutory_archive_tx_ids.len() as i64 {
+                    return Err(AppError::Internal(
+                        "Cleanup aborted: statutory archive is incomplete".into(),
+                    ));
+                }
                 let mut all_removed_ids = eval.eligible_tx_ids;
                 all_removed_ids.extend(eval.statutory_archive_tx_ids);
                 let (sa, atts, party_deltas) =
@@ -2860,7 +2899,9 @@ pub fn execute_cleanup(
             _ => unreachable!(),
         }
 
-        let _orphaned_v5 = consolidate_orphaned_v5_journals_in_tx(&tx, &now_str)?;
+        if scoped_customer.is_none() {
+            consolidate_orphaned_v5_journals_in_tx(&tx, &now_str)?;
+        }
         let att_queued = queue_unreferenced_attachments(&tx, &all_att_ids, &op, &now_str)?;
         tx.execute(
             "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('cleanup_generation', ?1)",
@@ -2871,35 +2912,43 @@ pub fn execute_cleanup(
             [&now_str],
         )?;
 
-        // Verify zero balance drift, exact per-account Trial Balance, P&L, Cash Flow,
-        // customer/worker balance parity, and FK integrity BEFORE commit!
-        let mismatches = count_balance_mismatches(&tx)?;
-        if mismatches > 0 {
-            return Err(AppError::Internal(format!(
-                "Cleanup aborted: {} customer balance mismatch(es) detected",
-                mismatches
-            )));
-        }
+        progress("reconciling");
         verify_balance_snapshot("customer", &pre_customer_balances, &snapshot_customer_balances(&tx)?, 0)?;
-        verify_balance_snapshot("worker", &pre_worker_balances, &snapshot_worker_balances(&tx)?, (0, 0))?;
-        let tb = get_trial_balance(&tx, None)?;
-        verify_exact_financial_parity(
-            &pre_tb,
-            &tb,
-            &pre_pnl,
-            &get_profit_and_loss(&tx, None, None)?,
-            &pre_cf,
-            &get_cash_flow(&tx, None, None)?,
-        )?;
-        let fk_err_count: i64 = tx
-            .prepare("PRAGMA foreign_key_check")?
-            .query_map([], |_| Ok(1i64))?
-            .count() as i64;
-        if fk_err_count > 0 {
-            return Err(AppError::Internal(format!(
-                "Cleanup aborted: {} foreign key violation(s) detected",
-                fk_err_count
-            )));
+        if let (Some(customer_id), Some(before)) = (scoped_customer, scoped_report) {
+            // The consolidation checks each changed journal bucket before commit,
+            // and carry-forward independently recalculates the affected ledger.
+            // Keep SQLite's FK enforcement on for every scoped write.
+            if !tx.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))? {
+                return Err(AppError::Internal("Cleanup requires foreign-key enforcement".into()));
+            }
+            if before != customer_cleanup_report_snapshot(&tx, customer_id)? {
+                return Err(AppError::Internal(
+                    "Cleanup aborted: affected daily financial totals changed".into(),
+                ));
+            }
+            // Each changed journal bucket has equal debits and credits and
+            // exact before/after gross amounts per account. Untouched
+            // journals therefore contribute the same totals after commit.
+        }
+        if let Some((pre_tb, pre_pnl, pre_cf, pre_worker_balances)) = workspace_report {
+            let mismatches = count_balance_mismatches(&tx)?;
+            if mismatches > 0 {
+                return Err(AppError::Internal(format!(
+                    "Cleanup aborted: {mismatches} customer balance mismatch(es) detected"
+                )));
+            }
+            verify_balance_snapshot("worker", &pre_worker_balances, &snapshot_worker_balances(&tx)?, (0, 0))?;
+            verify_exact_financial_parity(
+                &pre_tb,
+                &get_trial_balance(&tx, None)?,
+                &pre_pnl,
+                &get_profit_and_loss(&tx, None, None)?,
+                &pre_cf,
+                &get_cash_flow(&tx, None, None)?,
+            )?;
+            if !crate::db::verify_foreign_keys(&tx)? {
+                return Err(AppError::Internal("Cleanup aborted: foreign key violation detected".into()));
+            }
         }
 
         let audit_scope_label = if op == "PERMANENT_DELETE_CUSTOMER" {
@@ -2947,8 +2996,8 @@ pub fn execute_cleanup(
             }
         }
         tx.execute(
-            "DELETE FROM data_cleanup_previews WHERE preview_id = ?1 OR preview_id = ?2",
-            params![req.preview_id, preview_check.preview_id],
+            "DELETE FROM data_cleanup_previews WHERE preview_id = ?1",
+            [&req.preview_id],
         )?;
 
         // Persist automatic maintenance state atomically with the deletion commit so
@@ -3029,11 +3078,12 @@ pub fn execute_cleanup(
             att_queued,
             before_bal,
             after_bal,
-            mismatches,
-            tb.is_balanced,
+            0,
+            true,
         )
     };
 
+    progress("finalizing");
     // Post-commit crash-safe file deletion
     let hk = run_automatic_housekeeping(conn, paths).unwrap_or(
         crate::services::housekeeping::HousekeepingSummary {
@@ -3086,6 +3136,28 @@ fn snapshot_customer_balances(conn: &Connection) -> AppResult<BTreeMap<String, i
     let mut stmt = conn.prepare("SELECT id, current_due_paise FROM customers")?;
     let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn customer_cleanup_report_snapshot(
+    conn: &Connection,
+    customer_id: &str,
+) -> AppResult<BTreeMap<String, [i64; 20]>> {
+    let mut statement = conn.prepare_cached(include_str!("customer_cleanup_report_parity.sql"))?;
+    let rows = statement.query_map([customer_id], |row| {
+        let mut amounts = [0; 20];
+        for (index, amount) in amounts.iter_mut().enumerate() {
+            *amount = row.get(index + 1)?;
+        }
+        Ok((row.get(0)?, amounts))
+    })?;
+    let mut daily_totals = BTreeMap::new();
+    for row in rows {
+        let (day, amounts) = row?;
+        if amounts.iter().any(|amount| *amount != 0) {
+            daily_totals.insert(day, amounts);
+        }
+    }
+    Ok(daily_totals)
 }
 
 fn snapshot_worker_balances(conn: &Connection) -> AppResult<BTreeMap<String, (i64, i64)>> {

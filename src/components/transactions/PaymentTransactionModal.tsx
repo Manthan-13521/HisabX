@@ -113,12 +113,15 @@ export function PaymentTransactionModal({
     lastAttempt.current = null;
   }, [open, fixedCustomer?.id, initialType, editingTransaction]);
 
-  const invalidateRelated = () => {
+  const invalidateRelated = (customerId: string) => {
     void qc.invalidateQueries({ queryKey: ["entry-activity"] });
     void qc.invalidateQueries({ queryKey: ["payments-register"] });
     void qc.invalidateQueries({ queryKey: ["customers"] });
-    void qc.invalidateQueries({ queryKey: ["customer-detail"] });
-    void qc.invalidateQueries({ queryKey: ["customer-ledger"] });
+    for (const id of new Set([customerId, editingTransaction?.customerId])) {
+      if (!id) continue;
+      void qc.invalidateQueries({ queryKey: ["customer-detail", id] });
+      void qc.invalidateQueries({ queryKey: ["customer-ledger", id] });
+    }
     void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
     void qc.invalidateQueries({ queryKey: ["hisab-analysis"] });
     void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
@@ -127,9 +130,9 @@ export function PaymentTransactionModal({
 
   const createMutation = useMutation({
     mutationFn: (input: CreatePaymentInput) => ipc.createPayment(input),
-    onSuccess: () => {
+    onSuccess: (posting) => {
       toast.success("Payment saved");
-      invalidateRelated();
+      invalidateRelated(posting.customerId);
       onSaved?.();
       onClose();
     },
@@ -151,9 +154,9 @@ export function PaymentTransactionModal({
         receiptAttachmentId: draft.receiptAttachmentId,
         allowDuplicate,
       }),
-    onSuccess: () => {
+    onSuccess: (posting) => {
       toast.success("Payment updated");
-      invalidateRelated();
+      invalidateRelated(posting.customerId);
       onSaved?.();
       onClose();
     },

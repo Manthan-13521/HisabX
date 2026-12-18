@@ -17,6 +17,8 @@ description: Validate HisabX accounting and data changes affecting customer bala
 - Keep postings, journals, derived totals and related writes atomic. Check duplicates and retries, stale edits and partial failure. Verify the resulting rows, balances and SQLite integrity.
 - Preserve historical amounts, carry-forward, legal and statutory deletion rules, backup retention and recovery. Compare relevant totals before and after cleanup or restore. Verify legacy data, schema rollback, and a successful retry when migration changes.
 - Preserve the established performance thresholds, including **650 ms** for Payments party-name search, Payments wildcard search, and Entry. For changes to those paths, use the [established fixture and measurement conditions](../../../FINAL_RELEASE_VALIDATION_REPORT.md#first-use-performance-at-3-million-records). Record the environment and metric with each result.
+- Keep native window callbacks free of blocking SQLite, filesystem, cryptographic and network work. Verify bounded admission, queued work, superseded reads and safe completion across shutdown. Use query-plan or statement-counter regressions to catch scans that scale with the entire ledger.
+- Measure process startup, first-use and repeated register requests separately on the existing matched fixture. Exercise navigation with a queued operation, verify exact reconciliation immediately after restore, and keep the native x64 gate separate from emulation.
 - Preserve the Windows 10/11 x64 release target, current-user NSIS installer, WebView2 runtime, and Windows Credential Manager integration. Use the [Hisab QA skill](../hisab-qa/SKILL.md) for installed-app checks. Development-host tests and mocked IPC are supporting evidence. Native Windows acceptance remains a separate release gate.
 
 ## Regression checks
@@ -30,7 +32,8 @@ pnpm build
 pnpm test:integrity
 HISAB_FAIL_CLOSED_ISOLATION=1 HISAB_SECRET_BACKEND=memory PROPTEST_CASES=64 \
   cargo test --manifest-path src-tauri/Cargo.toml --release --locked \
-  --test production_integrity --test hisab_backup_retention -- --test-threads=1
+  --lib --test production_integrity --test hisab_backup_retention \
+  --test hisab_isolation_and_recovery -- --test-threads=1
 ```
 
 - Run relevant Proptest or fast-check properties and targeted regressions for changes to financial logic. Cover the changed inputs or state transitions and record the seed for any failure. Use Playwright for changed browser workflows.

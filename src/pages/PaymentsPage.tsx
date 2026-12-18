@@ -91,7 +91,8 @@ export function PaymentsPage() {
 
   const { data: resp, isLoading, isFetching } = useQuery({
     queryKey: ["payments-register", filter],
-    queryFn: () => ipc.listPayments(filter),
+    queryFn: () => ipc.listPayments(filter, true),
+    retry: false,
   });
 
   const paymentMethods = (profile?.paymentMethods?.length

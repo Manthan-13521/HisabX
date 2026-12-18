@@ -11,8 +11,7 @@
 use crate::backup;
 use crate::cloud;
 use crate::error::{AppError, AppResult};
-use crate::services::accounting::get_trial_balance;
-use crate::services::health::count_balance_mismatches;
+use crate::services::system_health::count_balance_mismatches_single_pass;
 use crate::services::housekeeping::{clean_unnecessary_files, optimize_database};
 use crate::services::retention_policy::{VACUUM_MIN_RECLAIMABLE_BYTES, VACUUM_MIN_RECLAIMABLE_PCT};
 use crate::state::AppState;
@@ -117,7 +116,9 @@ fn has_meaningful_reclaimable_space(conn: &Connection) -> (bool, u64, u64) {
 /// lock order (`maintenance_lock` -> `cloud_sync_lock` -> `backup_lock` -> `conn`).
 /// Safe to invoke after every deletion, on startup recovery, or on user retry.
 pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusView> {
-    let _maint_guard = state
+    let _worker = state.pending_maintenance_worker.lock()
+        .map_err(|_| AppError::Internal("Pending maintenance worker lock poisoned".into()))?;
+    let maint_guard = state
         .maintenance_lock
         .lock()
         .map_err(|_| AppError::Internal("Maintenance lock poisoned".into()))?;
@@ -159,7 +160,9 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
     if initial.pending_optimize {
         update_phase(state, "OPTIMIZING_DATA", "Optimizing data");
         let (should_vacuum, _reclaim_bytes, _reclaim_pct) = state.with_conn(|conn| {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+            // A report or backup may pin the WAL. Do not wait for it while
+            // holding the command writer. SQLite can checkpoint the rest later.
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
             Ok(has_meaningful_reclaimable_space(conn))
         })?;
 
@@ -177,17 +180,69 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
         });
     }
 
+    // The read-only audit can run alongside a different cleanup. The backup
+    // lock protects the active SQLite file from replacement while the read
+    // snapshot is open. Release it before taking the maintenance lock again.
+    {
+        let backup_guard = state.backup_lock.lock()
+            .map_err(|_| AppError::Internal("Backup lock poisoned".into()))?;
+        drop(maint_guard);
+        let source = state.open_snapshot_source()?;
+        let snapshot = source.unchecked_transaction()?;
+        let mismatches = count_balance_mismatches_single_pass(&snapshot)?;
+        if mismatches > 0 {
+            return Err(AppError::Internal(format!(
+                "Post-maintenance reconciliation detected {mismatches} balance mismatch(es)"
+            )));
+        }
+        let balanced = snapshot.query_row(
+            "SELECT COALESCE(SUM(debit_paise), 0) = COALESCE(SUM(credit_paise), 0)
+             FROM journal_lines NOT INDEXED",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !balanced {
+            return Err(AppError::Internal(
+                "Post-maintenance reconciliation failed: Trial Balance is unbalanced".into(),
+            ));
+        }
+        if !crate::db::verify_foreign_keys(&snapshot)? {
+            return Err(AppError::Internal(
+                "Post-maintenance reconciliation detected a foreign key violation".into(),
+            ));
+        }
+        snapshot.commit()?;
+        drop(source);
+        drop(backup_guard);
+    }
+    let _maint_guard = state.maintenance_lock.lock()
+        .map_err(|_| AppError::Internal("Maintenance lock poisoned".into()))?;
+    let current = state.with_conn(|conn| get_maintenance_status(conn))?;
+    if current.target_cleanup_generation != initial.target_cleanup_generation
+        || backup::has_active_restore_work(&state.paths)?
+    {
+        // The next worker verifies and publishes the newer cleanup generation.
+        return Ok(current);
+    }
+
     // 3. Replace local and cloud managed backups with verified sanitized snapshots
     let mut local_failed_msg: Option<String> = None;
     if initial.pending_local_backup {
         update_phase(state, "UPDATING_BACKUPS", "Updating backups");
-        let local_res = {
+        let local_res = (|| {
             let _bkp_guard = state
                 .backup_lock
                 .lock()
                 .map_err(|_| AppError::Internal("Backup lock poisoned".into()))?;
-            state.with_conn(|conn| backup::replace_local_backups_with_sanitized(conn, &state.paths))
-        };
+            // The maintenance gate holds the cleanup generation steady. Snapshot
+            // copy, checksum and verification can run without the command writer.
+            let source = state.open_snapshot_source()?;
+            backup::resume_sanitized_local_backup(
+                &source,
+                &state.paths,
+                initial.target_cleanup_generation,
+            )
+        })();
         match local_res {
             Ok(_) => {
                 let _ = state.with_conn(|conn| {
@@ -269,21 +324,7 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
         }
     }
 
-    // 4. Verify accounting reconciliation & compute final honest status
     state.with_conn(|conn| {
-        let mismatches = count_balance_mismatches(conn)?;
-        if mismatches > 0 {
-            return Err(AppError::Internal(format!(
-                "Post-maintenance reconciliation detected {mismatches} balance mismatch(es)"
-            )));
-        }
-        let tb = get_trial_balance(conn, None)?;
-        if !tb.is_balanced {
-            return Err(AppError::Internal(
-                "Post-maintenance reconciliation failed: Trial Balance is unbalanced".into(),
-            ));
-        }
-
         let (gd_on, r2_on): (i64, i64) = conn
             .query_row(
                 "SELECT google_drive_enabled, r2_enabled FROM cloud_backup_settings WHERE id = 1",

@@ -10,7 +10,7 @@ use crate::models::{
     BusinessProfile, CustomerFinancials, CustomerHistoryExportFilter, CustomerRecord, ExportResult,
 };
 use crate::services::business::get_business_profile;
-use crate::services::customers::{compute_customer_financials, get_customer_detail};
+use crate::services::customers::get_customer_workspace_detail;
 use crate::services::exports::friendly_tx_label_ext;
 use crate::services::pdf::{wrap_text, PdfFont};
 use crate::services::report_layout::{ReportPdf, LEFT};
@@ -226,55 +226,6 @@ fn signed_customer_delta(
     }
 }
 
-fn load_tx_items_batch(
-    conn: &Connection,
-    tx_ids: &[String],
-) -> AppResult<std::collections::HashMap<String, Vec<ExportItemLine>>> {
-    let mut map: std::collections::HashMap<String, Vec<ExportItemLine>> =
-        std::collections::HashMap::new();
-    if tx_ids.is_empty() {
-        return Ok(map);
-    }
-    for chunk in tx_ids.chunks(400) {
-        let placeholders = (1..=chunk.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT transaction_id, product_id, name, qty_milli, unit, price_paise, discount_paise
-             FROM transaction_items
-             WHERE transaction_id IN ({placeholders})
-             ORDER BY transaction_id ASC, line_order ASC, id ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-            let tid: String = r.get(0)?;
-            let qty_milli: i64 = r.get(3)?;
-            let price_paise: i64 = r.get(5)?;
-            let discount_paise: i64 = r.get(6)?;
-            let gross = ((qty_milli as i128 * price_paise as i128) + 500) / 1000;
-            let net = (gross as i64 - discount_paise).max(0);
-            Ok((
-                tid,
-                ExportItemLine {
-                    product_id: r.get(1)?,
-                    name: r.get(2)?,
-                    qty_milli,
-                    unit: r.get(4)?,
-                    price_paise,
-                    discount_paise,
-                    line_total_paise: net,
-                },
-            ))
-        })?;
-        for row in rows {
-            let (tid, dto) = row?;
-            map.entry(tid).or_default().push(dto);
-        }
-    }
-    Ok(map)
-}
-
 fn entry_matches_filters(
     category: &str,
     tx_type: &str,
@@ -341,7 +292,7 @@ fn entry_matches_filters(
     true
 }
 
-fn build_customer_history_report(
+pub(crate) fn build_customer_history_report(
     conn: &Connection,
     filter: &CustomerHistoryExportFilter,
 ) -> AppResult<CustomerHistoryReportData> {
@@ -350,9 +301,9 @@ fn build_customer_history_report(
         return Err(AppError::Validation("Customer ID is required".into()));
     }
 
-    let detail = get_customer_detail(conn, cid)?;
+    let (detail, active_posting_count) = get_customer_workspace_detail(conn, cid)?;
     let business = get_business_profile(conn)?;
-    let all_time_financials = compute_customer_financials(conn, cid)?;
+    let all_time_financials = detail.financials;
 
     let start_date = filter
         .start_date
@@ -426,20 +377,27 @@ fn build_customer_history_report(
     }
     let where_sql = format!("WHERE {}", clauses.join(" AND "));
 
-    let rev_count_sql = format!(
-        "SELECT COUNT(*) FROM transactions t WHERE t.customer_id = ?1 AND (t.is_reversed = 1 OR t.doc_kind = 'REVERSAL'){}{}",
-        if start_ms.is_some() { " AND t.tx_date_epoch_ms >= ?2" } else { "" },
-        match (start_ms, end_ms) {
-            (Some(_), Some(_)) => " AND t.tx_date_epoch_ms < ?3",
-            (None, Some(_)) => " AND t.tx_date_epoch_ms < ?2",
-            _ => "",
-        }
-    );
-    let excluded_reversed_count: i64 = conn.query_row(
-        &rev_count_sql,
-        rusqlite::params_from_iter(bind_vals.iter()),
-        |r| r.get(0),
-    )?;
+    let excluded_reversed_count = if start_ms.is_none() && end_ms.is_none() {
+        // The chronological index covers the all-time count. The projection
+        // and ledger rows come from the same report snapshot.
+        let all_postings: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM transactions INDEXED BY idx_tx_cust_date WHERE customer_id = ?1",
+            [cid],
+            |r| r.get(0),
+        )?;
+        all_postings - active_posting_count
+    } else {
+        let rev_count_sql = format!(
+            "SELECT COUNT(*) FROM transactions t WHERE t.customer_id = ?1 AND (t.is_reversed = 1 OR t.doc_kind = 'REVERSAL'){}{}",
+            if start_ms.is_some() { " AND t.tx_date_epoch_ms >= ?2" } else { "" },
+            match (start_ms, end_ms) {
+                (Some(_), Some(_)) => " AND t.tx_date_epoch_ms < ?3",
+                (None, Some(_)) => " AND t.tx_date_epoch_ms < ?2",
+                _ => "",
+            }
+        );
+        conn.query_row(&rev_count_sql, rusqlite::params_from_iter(bind_vals.iter()), |r| r.get(0))?
+    };
 
     let ledger_sql = format!(
         "SELECT t.id, t.tx_date, t.category, t.transaction_type, t.doc_kind,
@@ -447,10 +405,13 @@ fn build_customer_history_report(
                 t.discount_paise, (t.cgst_paise + t.sgst_paise + t.igst_paise) AS tax_paise,
                 t.payment_method, t.reference_no, t.notes,
                 (SELECT i.invoice_number FROM invoices i WHERE i.linked_sale_tx_id = t.id ORDER BY i.created_at DESC LIMIT 1) AS inv_no,
-                t.received_kind
-         FROM transactions t
+                t.received_kind, i.id, i.product_id, i.name, i.qty_milli, i.unit, i.price_paise,
+                i.discount_paise
+         FROM transactions t INDEXED BY idx_tx_cust_date
+         LEFT JOIN transaction_items i INDEXED BY idx_tx_items_tx
+           ON i.transaction_id = t.id AND t.category = 'SALE'
          {where_sql}
-         ORDER BY t.tx_date_epoch_ms ASC, t.created_at ASC, t.id ASC"
+         ORDER BY t.tx_date_epoch_ms ASC, t.created_at ASC, t.id ASC, i.line_order ASC, i.id ASC"
     );
 
     let mut stmt = conn.prepare(&ledger_sql)?;
@@ -488,143 +449,141 @@ fn build_customer_history_report(
         received_kind: Option<String>,
         delta: i64,
         running_balance: i64,
+        items: Vec<ExportItemLine>,
     }
 
-    let mut chunk: Vec<RawLedgerRow> = Vec::with_capacity(400);
-    let mut flush_chunk = |batch: &mut Vec<RawLedgerRow>| -> AppResult<()> {
-        if batch.is_empty() {
-            return Ok(());
+    let mut append_entry = |row: RawLedgerRow| {
+        if !entry_matches_filters(
+            &row.category,
+            &row.tx_type,
+            &row.doc_kind,
+            row.payment_method.as_deref(),
+            &row.items,
+            filter,
+        ) {
+            return;
         }
-        let sale_ids: Vec<String> = batch
-            .iter()
-            .filter(|row| row.category == "SALE")
-            .map(|row| row.tx_id.clone())
-            .collect();
-        let mut items_map = load_tx_items_batch(conn, &sale_ids)?;
-        for row in batch.drain(..) {
-            let items = if row.category == "SALE" {
-                items_map.remove(&row.tx_id).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            if !entry_matches_filters(
+        match (row.category.as_str(), row.tx_type.as_str(), row.doc_kind.as_str()) {
+            ("SALE", "sent", _) => {
+                filtered_product_sent_paise += row.amount;
+                filtered_payment_received_paise += row.paid;
+            }
+            ("SALE", "received", _) => {
+                filtered_product_received_paise += row.amount;
+                filtered_payment_given_paise += row.paid;
+            }
+            ("PAYMENT", "received", _) => {
+                filtered_payment_received_paise += row.amount;
+            }
+            ("PAYMENT", "paid" | "sent", _) => {
+                filtered_payment_given_paise += row.amount;
+            }
+            (_, _, "ADJ_RECEIVABLE") => {
+                filtered_adjustments_net_paise += row.amount;
+            }
+            (_, _, "ADJ_PAYABLE") => {
+                filtered_adjustments_net_paise -= row.amount;
+            }
+            _ => {}
+        }
+
+        let friendly_label = if matches!(row.doc_kind.as_str(), "OPENING_RECEIVABLE" | "OPENING_PAYABLE")
+            && row.notes.contains("Balance Carried Forward")
+        {
+            "Balance Carried Forward".to_string()
+        } else {
+            friendly_tx_label_ext(
                 &row.category,
                 &row.tx_type,
                 &row.doc_kind,
-                row.payment_method.as_deref(),
-                &items,
-                filter,
-            ) {
-                continue;
-            }
-            match (row.category.as_str(), row.tx_type.as_str(), row.doc_kind.as_str()) {
-                ("SALE", "sent", _) => {
-                    filtered_product_sent_paise += row.amount;
-                    filtered_payment_received_paise += row.paid;
-                }
-                ("SALE", "received", _) => {
-                    filtered_product_received_paise += row.amount;
-                    filtered_payment_given_paise += row.paid;
-                }
-                ("PAYMENT", "received", _) => {
-                    filtered_payment_received_paise += row.amount;
-                }
-                ("PAYMENT", "paid" | "sent", _) => {
-                    filtered_payment_given_paise += row.amount;
-                }
-                (_, _, "ADJ_RECEIVABLE") => {
-                    filtered_adjustments_net_paise += row.amount;
-                }
-                (_, _, "ADJ_PAYABLE") => {
-                    filtered_adjustments_net_paise -= row.amount;
-                }
-                _ => {}
-            }
+                row.received_kind.as_deref(),
+            )
+            .to_string()
+        };
 
-            let friendly_label = if matches!(row.doc_kind.as_str(), "OPENING_RECEIVABLE" | "OPENING_PAYABLE")
-                && row.notes.contains("Balance Carried Forward")
-            {
-                "Balance Carried Forward".to_string()
-            } else {
-                friendly_tx_label_ext(
-                    &row.category,
-                    &row.tx_type,
-                    &row.doc_kind,
-                    row.received_kind.as_deref(),
-                )
-                .to_string()
-            };
-
-            ledger_entries.push(CustomerLedgerEntry {
-                tx_id: row.tx_id,
-                tx_date: row.tx_date,
-                category: row.category,
-                transaction_type: row.tx_type,
-                doc_kind: row.doc_kind,
-                friendly_label,
-                invoice_number: row.invoice_number,
-                payment_method: row.payment_method,
-                reference_no: row.reference_no,
-                amount_paise: row.amount,
-                paid_amount_paise: row.paid,
-                freight_paise: row.freight,
-                discount_paise: row.discount,
-                tax_paise: row.tax,
-                balance_delta_paise: row.delta,
-                running_balance_paise: row.running_balance,
-                notes: row.notes,
-                items,
-            });
-        }
-        Ok(())
+        ledger_entries.push(CustomerLedgerEntry {
+            tx_id: row.tx_id,
+            tx_date: row.tx_date,
+            category: row.category,
+            transaction_type: row.tx_type,
+            doc_kind: row.doc_kind,
+            friendly_label,
+            invoice_number: row.invoice_number,
+            payment_method: row.payment_method,
+            reference_no: row.reference_no,
+            amount_paise: row.amount,
+            paid_amount_paise: row.paid,
+            freight_paise: row.freight,
+            discount_paise: row.discount,
+            tax_paise: row.tax,
+            balance_delta_paise: row.delta,
+            running_balance_paise: row.running_balance,
+            notes: row.notes,
+            items: row.items,
+        });
     };
 
+    // A posting's item rows are adjacent in the cursor. Apply its balance
+    // delta once, including when the posting is hidden by an item filter.
+    let mut pending: Option<RawLedgerRow> = None;
     while let Some(r) = rows.next()? {
         let tx_id: String = r.get(0)?;
-        let tx_date: String = r.get(1)?;
-        let category: String = r.get(2)?;
-        let tx_type: String = r.get(3)?;
-        let doc_kind: String = r.get(4)?;
-        let amount: i64 = r.get(5)?;
-        let paid: i64 = r.get(6)?;
-        let freight: i64 = r.get(7)?;
-        let discount: i64 = r.get(8)?;
-        let tax: i64 = r.get(9)?;
-        let payment_method: Option<String> = r.get(10)?;
-        let reference_no: String = r.get(11)?;
-        let notes: String = r.get(12)?;
-        let invoice_number: Option<String> = r.get(13)?;
-        let received_kind: Option<String> = r.get(14)?;
-
-        let delta = signed_customer_delta(&category, &tx_type, &doc_kind, amount, paid);
-        running_balance = running_balance
-            .checked_add(delta)
-            .ok_or_else(|| AppError::Internal("Running balance overflow".into()))?;
-
-        chunk.push(RawLedgerRow {
-            tx_id,
-            tx_date,
-            category,
-            tx_type,
-            doc_kind,
-            amount,
-            paid,
-            freight,
-            discount,
-            tax,
-            payment_method,
-            reference_no,
-            notes,
-            invoice_number,
-            received_kind,
-            delta,
-            running_balance,
-        });
-        if chunk.len() >= 400 {
-            flush_chunk(&mut chunk)?;
+        if let Some(previous) = pending.take_if(|row| row.tx_id != tx_id) {
+            append_entry(previous);
+        }
+        let row = match &mut pending {
+            Some(row) => row,
+            slot @ None => {
+                let category: String = r.get(2)?;
+                let tx_type: String = r.get(3)?;
+                let doc_kind: String = r.get(4)?;
+                let amount: i64 = r.get(5)?;
+                let paid: i64 = r.get(6)?;
+                let delta = signed_customer_delta(&category, &tx_type, &doc_kind, amount, paid);
+                running_balance = running_balance
+                    .checked_add(delta)
+                    .ok_or_else(|| AppError::Internal("Running balance overflow".into()))?;
+                slot.insert(RawLedgerRow {
+                    tx_id,
+                    tx_date: r.get(1)?,
+                    category,
+                    tx_type,
+                    doc_kind,
+                    amount,
+                    paid,
+                    freight: r.get(7)?,
+                    discount: r.get(8)?,
+                    tax: r.get(9)?,
+                    payment_method: r.get(10)?,
+                    reference_no: r.get(11)?,
+                    notes: r.get(12)?,
+                    invoice_number: r.get(13)?,
+                    received_kind: r.get(14)?,
+                    delta,
+                    running_balance,
+                    items: Vec::new(),
+                })
+            }
+        };
+        if r.get::<_, Option<i64>>(15)?.is_some() {
+            let qty_milli: i64 = r.get(18)?;
+            let price_paise: i64 = r.get(20)?;
+            let discount_paise: i64 = r.get(21)?;
+            let gross = ((qty_milli as i128 * price_paise as i128) + 500) / 1000;
+            row.items.push(ExportItemLine {
+                product_id: r.get(16)?,
+                name: r.get(17)?,
+                qty_milli,
+                unit: r.get(19)?,
+                price_paise,
+                discount_paise,
+                line_total_paise: (gross as i64 - discount_paise).max(0),
+            });
         }
     }
-    flush_chunk(&mut chunk)?;
+    if let Some(row) = pending {
+        append_entry(row);
+    }
 
     let mut filter_parts = vec![format!(
         "Period: {}",
@@ -1175,6 +1134,11 @@ pub fn export_customer_history_pdf(
     filter: &CustomerHistoryExportFilter,
 ) -> AppResult<ExportResult> {
     let data = build_customer_history_report(conn, filter)?;
+    let (filename, bytes) = render_customer_history_pdf(&data);
+    Ok(to_export_result(filename, "application/pdf", bytes))
+}
+
+pub(crate) fn render_customer_history_pdf(data: &CustomerHistoryReportData) -> (String, Vec<u8>) {
     let period_dmy = format_period_dmy(data.start_date.as_deref(), data.end_date.as_deref());
     let stmt_date = today_ist_dmy();
     let mut report = ReportPdf::new(&data.business.name, "Customer Statement", &period_dmy, false);
@@ -1442,7 +1406,7 @@ pub fn export_customer_history_pdf(
         slug,
         Utc::now().format("%Y%m%d")
     );
-    Ok(to_export_result(filename, "application/pdf", bytes))
+    (filename, bytes)
 }
 
 fn write_iso_date_cell(
@@ -1476,6 +1440,15 @@ pub fn export_customer_history_xlsx(
     filter: &CustomerHistoryExportFilter,
 ) -> AppResult<ExportResult> {
     let data = build_customer_history_report(conn, filter)?;
+    let (filename, mut workbook) = build_customer_history_workbook(&data)?;
+    Ok(to_export_result(filename, XLSX_MIME, workbook.save_to_buffer().map_err(xlsx_err)?))
+}
+
+pub(crate) const XLSX_MIME: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+pub(crate) fn build_customer_history_workbook(
+    data: &CustomerHistoryReportData,
+) -> AppResult<(String, Workbook)> {
     let stmt_date = today_ist_dmy();
     let period_dmy = format_period_dmy(data.start_date.as_deref(), data.end_date.as_deref());
 
@@ -1808,23 +1781,72 @@ pub fn export_customer_history_xlsx(
             .map_err(xlsx_err)?;
     }
 
-    let bytes = wb.save_to_buffer().map_err(xlsx_err)?;
     let slug = sanitize_filename_slug(&data.customer.name);
     let filename = format!(
         "hisab_customer_ledger_{}_{}.xlsx",
         slug,
         Utc::now().format("%Y%m%d")
     );
-    Ok(to_export_result(
-        filename,
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        bytes,
-    ))
+    Ok((filename, wb))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::build_balance_settlement_note;
+    use super::*;
+
+    #[test]
+    fn customer_export_counts_reversals_in_full_and_dated_statements() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::db::DbPaths::from_data_dir(temp.path().join("profile")).unwrap();
+        let mut conn = crate::db::open_connection(&paths.db_path).unwrap();
+        crate::db::run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
+        crate::db::seed_defaults(&conn, "unused").unwrap();
+        conn.execute(
+            "INSERT INTO customers(id,name,name_lower,created_at,created_at_epoch_ms,updated_at)
+             VALUES('party','Statement Party','statement party','2026-04-01',0,'2026-04-01')",
+            [],
+        ).unwrap();
+        for (id, date, doc, reversed) in [
+            ("active", "2026-04-01", "SALE", false),
+            ("original", "2026-04-01", "SALE", true),
+            ("correction", "2026-04-02", "REVERSAL", false),
+        ] {
+            conn.execute(
+                "INSERT INTO transactions(id,customer_id,tx_date,tx_date_epoch_ms,category,transaction_type,
+                    amount_paise,doc_kind,is_reversed,created_at,updated_at)
+                 VALUES (?1,'party',?2,?3,'SALE','sent',1001,?4,?5,?2,?2)",
+                params![id, date, ist_start_of_day_epoch_ms(date).unwrap(), doc, reversed],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO transaction_items(transaction_id,line_order,name,qty_milli,price_paise)
+             VALUES ('active', 2, 'Second', 1000, 600), ('active', 1, 'First', 1000, 401)",
+            [],
+        ).unwrap();
+        let filter = CustomerHistoryExportFilter { customer_id: "party".into(), ..Default::default() };
+        let full = build_customer_history_report(&conn, &filter).unwrap();
+        assert_eq!(full.excluded_reversed_count, 2);
+        assert_eq!(full.ledger_entries.len(), 1);
+        assert_eq!(full.ledger_entries[0].items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(),
+                   ["First", "Second"]);
+        assert_eq!(full.all_time_financials.product_sent_paise, 1001);
+        assert_eq!(full.closing_balance_paise, 1001);
+        let dated = build_customer_history_report(&conn, &CustomerHistoryExportFilter {
+            start_date: Some("2026-04-01".into()),
+            end_date: Some("2026-04-01".into()),
+            ..filter
+        }).unwrap();
+        assert_eq!(dated.excluded_reversed_count, 1);
+        assert_eq!(dated.closing_balance_paise, full.closing_balance_paise);
+        let item_filter = build_customer_history_report(&conn, &CustomerHistoryExportFilter {
+            customer_id: "party".into(),
+            product_name: Some("Second".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(item_filter.ledger_entries.len(), 1);
+        assert_eq!(item_filter.filtered_product_sent_paise, 1001);
+        assert_eq!(item_filter.closing_balance_paise, 1001);
+    }
 
     #[test]
     fn settlement_note_formats_receivable_payable_and_zero() {

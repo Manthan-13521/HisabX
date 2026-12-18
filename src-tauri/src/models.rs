@@ -186,6 +186,13 @@ pub struct CustomerDetailResponse {
     pub financials: CustomerFinancials,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomerWorkspace {
+    pub detail: CustomerDetailResponse,
+    pub ledger: PaginatedResponse<TransactionRecord>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateCustomerInput {
@@ -1155,6 +1162,15 @@ pub struct CashFlowReport {
     pub total_cash_out_paise: i64,
     pub net_cash_flow_paise: i64,
     pub methods_breakdown: Vec<MethodBreakdownPoint>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisOverviewResponse {
+    pub profit_and_loss: ProfitAndLossReport,
+    pub net_cash_flow_paise: i64,
+    pub total_receivables_paise: i64,
+    pub total_payables_paise: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
