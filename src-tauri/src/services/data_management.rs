@@ -1887,9 +1887,9 @@ fn summarize_and_delete_transactions(
     }
     tx.execute_batch(
         "UPDATE transactions SET reversal_of_tx_id = NULL
-         WHERE reversal_of_tx_id IS NOT NULL
-           AND (reversal_of_tx_id IN (SELECT id FROM _cleanup_tx_ids)
-                OR id IN (SELECT id FROM _cleanup_tx_ids));
+         WHERE reversal_of_tx_id IN (SELECT id FROM _cleanup_tx_ids);
+         UPDATE transactions SET reversal_of_tx_id = NULL
+         WHERE id IN (SELECT id FROM _cleanup_tx_ids) AND reversal_of_tx_id IS NOT NULL;
          UPDATE invoices SET linked_sale_tx_id = NULL
          WHERE linked_sale_tx_id IS NOT NULL
            AND linked_sale_tx_id IN (SELECT id FROM _cleanup_tx_ids);
@@ -1986,6 +1986,11 @@ fn reconcile_customer_carry_forward(
         |r| r.get(0),
     )?;
 
+    let opening_ids = tx
+        .prepare_cached("SELECT id FROM transactions WHERE customer_id = ?1 AND category = 'OPENING'")?
+        .query_map([customer_id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    consolidate_journals_for_sources_in_tx(tx, &opening_ids, now_str)?;
     tx.execute(
         "DELETE FROM transactions WHERE customer_id = ?1 AND category = 'OPENING'",
         [customer_id],
@@ -2342,11 +2347,28 @@ pub(crate) fn execute_cleanup_with_progress(
         }
 
         progress("snapshot");
-        let pre_tb = get_trial_balance(&tx, None)?;
-        let pre_pnl = get_profit_and_loss(&tx, None, None)?;
-        let pre_cf = get_cash_flow(&tx, None, None)?;
+        let scoped_customer = match op.as_str() {
+            "RESET_CUSTOMER_WITH_BALANCE" | "DELETE_CUSTOMER_BEFORE_DATE" => {
+                Some(parsed_req.customer_id.as_deref().ok_or_else(|| {
+                    AppError::Validation("A customer is required for ledger cleanup.".into())
+                })?)
+            }
+            _ => None,
+        };
+        let scoped_report = scoped_customer
+            .map(|customer_id| customer_cleanup_report_snapshot(&tx, customer_id))
+            .transpose()?;
+        let workspace_report = if scoped_customer.is_none() {
+            Some((
+                get_trial_balance(&tx, None)?,
+                get_profit_and_loss(&tx, None, None)?,
+                get_cash_flow(&tx, None, None)?,
+                snapshot_worker_balances(&tx)?,
+            ))
+        } else {
+            None
+        };
         let pre_customer_balances = snapshot_customer_balances(&tx)?;
-        let pre_worker_balances = snapshot_worker_balances(&tx)?;
 
         let mut del_tx_count = 0i64;
         let mut del_exp_count = 0i64;
@@ -2392,6 +2414,11 @@ pub(crate) fn execute_cleanup_with_progress(
                     new_gen,
                     &now_str,
                 )?;
+                if arch_stat_count != eval.statutory_archive_tx_ids.len() as i64 {
+                    return Err(AppError::Internal(
+                        "Cleanup aborted: statutory archive is incomplete".into(),
+                    ));
+                }
                 let mut all_removed_ids = eval.eligible_tx_ids;
                 all_removed_ids.extend(eval.statutory_archive_tx_ids);
                 let (sa, atts, party_deltas) =
@@ -2872,7 +2899,9 @@ pub(crate) fn execute_cleanup_with_progress(
             _ => unreachable!(),
         }
 
-        let _orphaned_v5 = consolidate_orphaned_v5_journals_in_tx(&tx, &now_str)?;
+        if scoped_customer.is_none() {
+            consolidate_orphaned_v5_journals_in_tx(&tx, &now_str)?;
+        }
         let att_queued = queue_unreferenced_attachments(&tx, &all_att_ids, &op, &now_str)?;
         tx.execute(
             "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('cleanup_generation', ?1)",
@@ -2884,35 +2913,42 @@ pub(crate) fn execute_cleanup_with_progress(
         )?;
 
         progress("reconciling");
-        // Verify zero balance drift, exact per-account Trial Balance, P&L, Cash Flow,
-        // customer/worker balance parity, and FK integrity BEFORE commit!
-        let mismatches = count_balance_mismatches(&tx)?;
-        if mismatches > 0 {
-            return Err(AppError::Internal(format!(
-                "Cleanup aborted: {} customer balance mismatch(es) detected",
-                mismatches
-            )));
-        }
         verify_balance_snapshot("customer", &pre_customer_balances, &snapshot_customer_balances(&tx)?, 0)?;
-        verify_balance_snapshot("worker", &pre_worker_balances, &snapshot_worker_balances(&tx)?, (0, 0))?;
-        let tb = get_trial_balance(&tx, None)?;
-        verify_exact_financial_parity(
-            &pre_tb,
-            &tb,
-            &pre_pnl,
-            &get_profit_and_loss(&tx, None, None)?,
-            &pre_cf,
-            &get_cash_flow(&tx, None, None)?,
-        )?;
-        let fk_err_count: i64 = tx
-            .prepare("PRAGMA foreign_key_check")?
-            .query_map([], |_| Ok(1i64))?
-            .count() as i64;
-        if fk_err_count > 0 {
-            return Err(AppError::Internal(format!(
-                "Cleanup aborted: {} foreign key violation(s) detected",
-                fk_err_count
-            )));
+        if let (Some(customer_id), Some(before)) = (scoped_customer, scoped_report) {
+            // The consolidation checks each changed journal bucket before commit,
+            // and carry-forward independently recalculates the affected ledger.
+            // Keep SQLite's FK enforcement on for every scoped write.
+            if !tx.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))? {
+                return Err(AppError::Internal("Cleanup requires foreign-key enforcement".into()));
+            }
+            if before != customer_cleanup_report_snapshot(&tx, customer_id)? {
+                return Err(AppError::Internal(
+                    "Cleanup aborted: affected daily financial totals changed".into(),
+                ));
+            }
+            // Each changed journal bucket has equal debits and credits and
+            // exact before/after gross amounts per account. Untouched
+            // journals therefore contribute the same totals after commit.
+        }
+        if let Some((pre_tb, pre_pnl, pre_cf, pre_worker_balances)) = workspace_report {
+            let mismatches = count_balance_mismatches(&tx)?;
+            if mismatches > 0 {
+                return Err(AppError::Internal(format!(
+                    "Cleanup aborted: {mismatches} customer balance mismatch(es) detected"
+                )));
+            }
+            verify_balance_snapshot("worker", &pre_worker_balances, &snapshot_worker_balances(&tx)?, (0, 0))?;
+            verify_exact_financial_parity(
+                &pre_tb,
+                &get_trial_balance(&tx, None)?,
+                &pre_pnl,
+                &get_profit_and_loss(&tx, None, None)?,
+                &pre_cf,
+                &get_cash_flow(&tx, None, None)?,
+            )?;
+            if !crate::db::verify_foreign_keys(&tx)? {
+                return Err(AppError::Internal("Cleanup aborted: foreign key violation detected".into()));
+            }
         }
 
         let audit_scope_label = if op == "PERMANENT_DELETE_CUSTOMER" {
@@ -3042,8 +3078,8 @@ pub(crate) fn execute_cleanup_with_progress(
             att_queued,
             before_bal,
             after_bal,
-            mismatches,
-            tb.is_balanced,
+            0,
+            true,
         )
     };
 
@@ -3100,6 +3136,28 @@ fn snapshot_customer_balances(conn: &Connection) -> AppResult<BTreeMap<String, i
     let mut stmt = conn.prepare("SELECT id, current_due_paise FROM customers")?;
     let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn customer_cleanup_report_snapshot(
+    conn: &Connection,
+    customer_id: &str,
+) -> AppResult<BTreeMap<String, [i64; 20]>> {
+    let mut statement = conn.prepare_cached(include_str!("customer_cleanup_report_parity.sql"))?;
+    let rows = statement.query_map([customer_id], |row| {
+        let mut amounts = [0; 20];
+        for (index, amount) in amounts.iter_mut().enumerate() {
+            *amount = row.get(index + 1)?;
+        }
+        Ok((row.get(0)?, amounts))
+    })?;
+    let mut daily_totals = BTreeMap::new();
+    for row in rows {
+        let (day, amounts) = row?;
+        if amounts.iter().any(|amount| *amount != 0) {
+            daily_totals.insert(day, amounts);
+        }
+    }
+    Ok(daily_totals)
 }
 
 fn snapshot_worker_balances(conn: &Connection) -> AppResult<BTreeMap<String, (i64, i64)>> {

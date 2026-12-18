@@ -13,6 +13,7 @@ pub mod db;
 pub mod error;
 pub mod models;
 mod search_projection;
+mod financial_projection;
 pub mod services;
 pub mod shortcuts;
 pub mod single_instance;
@@ -758,6 +759,19 @@ fn cmd_get_analysis(
 ) -> Result<AnalysisResponse, String> {
     state
         .with_report_reader(&token, |conn| analytics::get_analysis(conn, &filter.unwrap_or_default()))
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_analysis_overview(
+    token: String,
+    filter: Option<DateRangeFilter>,
+    state: tauri::State<AppState>,
+) -> Result<crate::models::AnalysisOverviewResponse, String> {
+    state
+        .with_report_reader(&token, |conn| {
+            analytics::get_analysis_overview(conn, &filter.unwrap_or_default())
+        })
         .map_err(|e| e.to_ipc_string())
 }
 
@@ -2130,6 +2144,7 @@ fn cmd_run_maintenance_scheduler(
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn run() {
+    let startup_started = std::time::Instant::now();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -2211,6 +2226,7 @@ pub fn run() {
                 .map_err(|e| format!("Failed isolation check: {e}"))?;
             #[cfg(feature = "qa-instrumentation")]
             qa_trace::initialize(&data_dir)?;
+            let backend_started = std::time::Instant::now();
             let state = AppState::initialize_for_desktop(data_dir.clone()).map_err(|e| {
                 single_instance::append_startup_log(
                     Some(&data_dir),
@@ -2218,6 +2234,7 @@ pub fn run() {
                 );
                 format!("Failed to initialize backend state: {e}")
             })?;
+            let backend_ms = backend_started.elapsed().as_millis();
             app.manage(state);
             app.manage(command_dispatch::CommandDispatch::new()?);
 
@@ -2245,6 +2262,7 @@ pub fn run() {
                 .ok_or_else(|| "Missing main window configuration in tauri.conf.json".to_string())?;
             let wv_dir = single_instance::resolve_webview_data_dir(&data_dir);
             let _ = std::fs::create_dir_all(&wv_dir);
+            let webview_started = std::time::Instant::now();
             let mut last_win_err: Option<String> = None;
             let mut created_win = None;
             for attempt in 0..24u32 {
@@ -2285,6 +2303,14 @@ pub fn run() {
                 )
                 .into());
             }
+            single_instance::append_startup_log(
+                Some(&data_dir),
+                &format!(
+                    "Startup readiness: backend={backend_ms}ms webview={}ms total={}ms",
+                    webview_started.elapsed().as_millis(),
+                    startup_started.elapsed().as_millis()
+                ),
+            );
 
             let maint_handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -2402,6 +2428,7 @@ pub fn run() {
                 cmd_reverse_labour_advance,
                 cmd_get_dashboard_stats,
                 cmd_get_analysis,
+                cmd_get_analysis_overview,
                 cmd_get_sales_trends,
                 cmd_get_trial_balance,
                 cmd_store_attachment_base64,

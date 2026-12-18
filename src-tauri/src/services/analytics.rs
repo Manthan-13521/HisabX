@@ -2,7 +2,7 @@
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AnalysisResponse, CustomerBalancePoint, DashboardStatsResponse, DateRangeFilter,
+    AnalysisOverviewResponse, AnalysisResponse, CustomerBalancePoint, DashboardStatsResponse, DateRangeFilter,
     ExpenseFilter, ProductStatPoint, SalesTrendBucket, SalesTrendsResponse, TransactionFilter,
     TrendPoint,
 };
@@ -37,11 +37,11 @@ fn date_bounds(filter: &DateRangeFilter) -> AppResult<(Option<i64>, Option<i64>)
     Ok((sms, ems))
 }
 
-pub fn get_dashboard_stats(
+fn dashboard_daily_posting_totals(
     conn: &Connection,
-    filter: &DateRangeFilter,
-) -> AppResult<DashboardStatsResponse> {
-    let (sms, ems) = date_bounds(filter)?;
+    sms: Option<i64>,
+    ems: Option<i64>,
+) -> AppResult<(i64, i64, i64, i64)> {
     let mut bounds = Vec::new();
     let mut binds = Vec::new();
     if let Some(s) = sms {
@@ -64,12 +64,7 @@ pub fn get_dashboard_stats(
     };
     let active_where = where_for("bucket_epoch_ms");
     let historical_where = where_for("summary_date_epoch_ms");
-    let (
-        total_sales_sent_paise,
-        total_products_received_paise,
-        payments_received_paise,
-        payments_given_paise,
-    ): (i64, i64, i64, i64) = conn.query_row(
+    conn.query_row(
         &format!(
             "SELECT COALESCE(SUM(sent), 0), COALESCE(SUM(received), 0),
                     COALESCE(SUM(paid_in), 0), COALESCE(SUM(paid_out), 0)
@@ -87,16 +82,19 @@ pub fn get_dashboard_stats(
         ),
         rusqlite::params_from_iter(binds.iter()),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
+    ).map_err(Into::into)
 
-    let (total_receivables_paise, total_payables_paise): (i64, i64) = conn.query_row(
-        "SELECT
-            COALESCE(SUM(CASE WHEN current_due_paise > 0 THEN current_due_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN current_due_paise < 0 THEN -current_due_paise ELSE 0 END), 0)
-         FROM customers",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+}
+
+pub fn get_dashboard_stats(
+    conn: &Connection,
+    filter: &DateRangeFilter,
+) -> AppResult<DashboardStatsResponse> {
+    let (sms, ems) = date_bounds(filter)?;
+    let (total_sales_sent_paise, total_products_received_paise, payments_received_paise, payments_given_paise) =
+        dashboard_daily_posting_totals(conn, sms, ems)?;
+
+    let (total_receivables_paise, total_payables_paise) = get_live_party_balances(conn)?;
 
     let expenses = get_expense_accrual(conn, filter.start_date.as_deref(), filter.end_date.as_deref())?;
     let other_cash_disbursements = get_cash_disbursements(conn, sms, ems)?.total();
@@ -129,21 +127,43 @@ pub fn get_dashboard_stats(
     })
 }
 
-pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<AnalysisResponse> {
+pub fn get_analysis_overview(
+    conn: &Connection,
+    filter: &DateRangeFilter,
+) -> AppResult<AnalysisOverviewResponse> {
     let (sms, ems) = date_bounds(filter)?;
-    let profit_and_loss =
-        get_profit_and_loss(conn, filter.start_date.as_deref(), filter.end_date.as_deref())?;
-    let cash_flow =
-        get_cash_flow(conn, filter.start_date.as_deref(), filter.end_date.as_deref())?;
+    let start = filter.start_date.as_deref();
+    let end = filter.end_date.as_deref();
+    let profit_and_loss = get_profit_and_loss(conn, start, end)?;
+    let (_, _, payments_received, payments_given) = dashboard_daily_posting_totals(conn, sms, ems)?;
+    let disbursements = get_cash_disbursements(conn, sms, ems)?;
+    let (total_receivables_paise, total_payables_paise) = get_live_party_balances(conn)?;
+    Ok(AnalysisOverviewResponse {
+        profit_and_loss,
+        net_cash_flow_paise: payments_received - payments_given - disbursements.total(),
+        total_receivables_paise,
+        total_payables_paise,
+    })
+}
 
-    let (total_receivables_paise, total_payables_paise): (i64, i64) = conn.query_row(
+fn get_live_party_balances(conn: &Connection) -> AppResult<(i64, i64)> {
+    conn.query_row(
         "SELECT
             COALESCE(SUM(CASE WHEN current_due_paise > 0 THEN current_due_paise ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN current_due_paise < 0 THEN -current_due_paise ELSE 0 END), 0)
          FROM customers",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    ).map_err(Into::into)
+}
+
+pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<AnalysisResponse> {
+    let (sms, ems) = date_bounds(filter)?;
+    let start = filter.start_date.as_deref();
+    let end = filter.end_date.as_deref();
+    let profit_and_loss = get_profit_and_loss(conn, start, end)?;
+    let cash_flow = get_cash_flow(conn, start, end)?;
+    let (total_receivables_paise, total_payables_paise) = get_live_party_balances(conn)?;
 
     // Stream transaction rows once to avoid random table reads for each customer's index range.
     // Combines active transactions with permanent party-wise historical summaries scoped to
@@ -167,6 +187,7 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
         cb_tx_clauses.push(format!("tx_date_epoch_ms < ?{idx}"));
         cb_hist_clauses.push(format!("summary_date_epoch_ms < ?{idx}"));
     }
+    let cb_tx_access = if cb_binds.is_empty() { "NOT INDEXED" } else { "INDEXED BY idx_tx_date" };
     let cb_tx_where = cb_tx_clauses.join(" AND ");
     let cb_hist_where = cb_hist_clauses.join(" AND ");
 
@@ -179,7 +200,7 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
                          WHEN category = 'SALE' AND transaction_type = 'sent' THEN paid_amount_paise ELSE 0 END) AS paid_in,
                 SUM(CASE WHEN category = 'PAYMENT' AND transaction_type IN ('paid', 'sent') THEN amount_paise
                          WHEN category = 'SALE' AND transaction_type = 'received' THEN paid_amount_paise ELSE 0 END) AS paid_out
-            FROM transactions NOT INDEXED
+            FROM transactions {cb_tx_access}
             WHERE {cb_tx_where}
             GROUP BY customer_id
          ),
@@ -232,12 +253,13 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
         binds.push(e);
         tx_clauses.push(format!("t.tx_date_epoch_ms < ?{}", binds.len()));
     }
+    let tx_access = if binds.is_empty() { "NOT INDEXED" } else { "INDEXED BY idx_tx_date" };
     let tx_where = tx_clauses.join(" AND ");
 
     let active_products_received_total_paise: i64 = conn.query_row(
         &format!(
             "SELECT COALESCE(SUM(t.amount_paise), 0)
-             FROM transactions t
+             FROM transactions t {tx_access}
              WHERE {tx_where} AND t.category = 'SALE' AND t.transaction_type = 'received'"
         ),
         rusqlite::params_from_iter(binds.iter()),
@@ -270,8 +292,8 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
         "SELECT t.id, t.transaction_type, t.subtotal_paise, ti.name,
                 MAX((((ti.qty_milli * ti.price_paise) + 500) / 1000) - ti.discount_paise, 0) AS line_net,
                 ti.qty_milli
-         FROM transaction_items ti
-         JOIN transactions t ON t.id = ti.transaction_id
+         FROM transactions t {tx_access}
+         CROSS JOIN transaction_items ti INDEXED BY idx_tx_items_tx ON ti.transaction_id = t.id
          WHERE {tx_where}
            AND t.category = 'SALE'
            AND (t.transaction_type = 'sent' OR (t.transaction_type = 'received' AND t.received_kind = 'SALES_RETURN'))
@@ -354,7 +376,7 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
                     WHEN t.category = 'SALE' AND t.transaction_type = 'sent' THEN t.total_direct_cost_paise
                     WHEN t.category = 'SALE' AND t.transaction_type = 'received' AND t.received_kind = 'SALES_RETURN' THEN -t.total_direct_cost_paise
                     ELSE 0 END), 0) AS cogs
-         FROM transactions t
+         FROM transactions t {tx_access}
          WHERE {tx_where}
          GROUP BY t.tx_date
          ORDER BY t.tx_date ASC"

@@ -61,6 +61,68 @@ fn setup_isolated_db() -> (TempDir, DbPaths, Connection, String) {
 }
 
 #[test]
+fn customer_cleanup_rolls_back_when_daily_amount_moves_across_fiscal_years() {
+    let (_dir, paths, mut conn, account_id) = setup_isolated_db();
+    let party = create_customer(
+        &mut conn,
+        CreateCustomerInput {
+            name: "Synthetic fiscal boundary".into(),
+            business_name: None,
+            phone: None,
+            address: None,
+            gst_number: None,
+            opening_balance_paise: None,
+            opening_date: None,
+            notes: None,
+        },
+    ).unwrap();
+    create_adjustment(&mut conn, CreateAdjustmentInput {
+        customer_id: party.id.clone(),
+        direction: "receivable".into(),
+        amount_paise: 500,
+        date: Some("2024-03-31".into()),
+        notes: "Synthetic boundary adjustment".into(),
+        receipt_attachment_id: None,
+        idempotency_key: "scoped-cleanup-boundary-adjustment".into(),
+    }).unwrap();
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER shift_historical_fiscal_year
+         AFTER INSERT ON historical_tx_daily_summaries
+         WHEN NEW.summary_date = '2024-03-31'
+         BEGIN
+           UPDATE historical_tx_daily_summaries
+           SET summary_date_epoch_ms = summary_date_epoch_ms + 86400000
+           WHERE id = NEW.id;
+         END;",
+    ).unwrap();
+    let preview = preview_cleanup(&conn, CleanupPreviewRequest {
+        operation: "RESET_CUSTOMER_WITH_BALANCE".into(),
+        customer_id: Some(party.id.clone()),
+        cutoff_date: None,
+        period_key: None,
+        period_label: None,
+        start_date: None,
+        end_date: None,
+        notes: None,
+    }).unwrap();
+    assert!(preview.can_execute);
+    let result = execute_cleanup(&mut conn, &paths, &account_id, CleanupExecuteRequest {
+        preview_id: preview.preview_id,
+        pin: "OwnerPin@2026".into(),
+        confirmation_phrase: CARRY_FORWARD_CONFIRMATION_PHRASE.into(),
+        acknowledge_backup_copies: true,
+    });
+    assert!(result.unwrap_err().to_string().contains("daily financial totals changed"));
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM transactions WHERE customer_id = ?1 AND doc_kind = 'ADJ_RECEIVABLE'",
+        [&party.id],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(get_cleanup_generation(&conn), 0);
+}
+
+#[test]
 fn customer_and_supplier_ledger_resets_preserve_exact_finances_and_block_invalid_actions() {
     let (_dir, paths, mut conn, account_id) = setup_isolated_db();
 

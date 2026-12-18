@@ -2,6 +2,7 @@
 //! Ensures Trial Balance = 0 and keeps Profit & Loss (accrual) strictly separate from Cash Flow.
 
 use crate::error::{AppError, AppResult};
+use crate::financial_projection::read_amount as read_projected_amount;
 use crate::models::{CashFlowReport, MethodBreakdownPoint, ProfitAndLossReport};
 use crate::services::{ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms};
 use chrono::Utc;
@@ -285,11 +286,23 @@ pub fn consolidate_journals_for_sources_in_tx(
     let mut candidate_je_ids = HashSet::<String>::new();
     {
         let mut st = tx.prepare(
-            "SELECT id FROM journal_entries
-             WHERE consolidation_key IS NULL AND source_id IN (SELECT id FROM _cleanup_src_ids)",
+            "WITH RECURSIVE source_types(source_type) AS (
+                 SELECT MIN(source_type) FROM journal_entries INDEXED BY idx_je_source
+                 UNION ALL
+                 SELECT (SELECT MIN(je.source_type) FROM journal_entries je INDEXED BY idx_je_source
+                         WHERE je.source_type > source_types.source_type)
+                 FROM source_types WHERE source_type IS NOT NULL
+             )
+             SELECT je.id
+             FROM _cleanup_src_ids scope
+             CROSS JOIN source_types sources
+             CROSS JOIN journal_entries je INDEXED BY idx_je_source
+             WHERE sources.source_type IS NOT NULL
+               AND je.source_type = sources.source_type AND je.source_id = scope.id
+               AND je.consolidation_key IS NULL",
         )?;
-        for je_id in st.query_map([], |r| r.get::<_, String>(0))?.flatten() {
-            candidate_je_ids.insert(je_id);
+        for je_id in st.query_map([], |r| r.get::<_, String>(0))? {
+            candidate_je_ids.insert(je_id?);
         }
     }
     tx.execute_batch("DELETE FROM _cleanup_src_ids;")?;
@@ -411,12 +424,10 @@ fn consolidate_candidate_journals_in_tx(
         });
         g.merged_count += 1;
 
-        for r in l_st
-            .query_map([eid], |r| {
+        for r in l_st.query_map([eid], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-            })?
-            .flatten()
-        {
+            })? {
+            let r = r?;
             lines_removed += 1;
             let entry = g.acc_totals.entry(r.0).or_insert((0, 0));
             entry.0 += r.1;
@@ -441,7 +452,7 @@ fn consolidate_candidate_journals_in_tx(
          ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 0, NULL, ?7, ?8, ?8, ?9)",
     )?;
     let mut st_existing_lines = tx.prepare_cached(
-        "SELECT id, account_id, debit_paise FROM journal_lines WHERE entry_id = ?1",
+        "SELECT id, account_id, debit_paise, credit_paise FROM journal_lines WHERE entry_id = ?1",
     )?;
     let mut st_upd_dr = tx.prepare_cached("UPDATE journal_lines SET debit_paise = debit_paise + ?1 WHERE id = ?2")?;
     let mut st_upd_cr = tx.prepare_cached("UPDATE journal_lines SET credit_paise = credit_paise + ?1 WHERE id = ?2")?;
@@ -455,15 +466,20 @@ fn consolidate_candidate_journals_in_tx(
         let existing_id: Option<String> = st_find_cons.query_row([&cons_key], |r| r.get(0)).optional()?;
 
         let mut existing_lines = BTreeMap::new();
+        let mut expected = g.acc_totals.clone();
         let cons_entry_id = if let Some(eid) = existing_id {
             // Load this entry's few lines once. Filtering by account here can make SQLite
             // scan all lines in that account for every consolidated journal.
             let rows = st_existing_lines.query_map([&eid], |row| {
-                Ok(((row.get::<_, String>(1)?, row.get::<_, i64>(2)? > 0), row.get::<_, String>(0)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?, row.get::<_, i64>(3)?))
             })?;
             for row in rows {
-                let (key, id) = row?;
-                existing_lines.entry(key).or_insert(id);
+                let (id, account, debit, credit) = row?;
+                let balance = expected.entry(account.clone()).or_default();
+                balance.0 += debit;
+                balance.1 += credit;
+                existing_lines.entry((account, debit > 0)).or_insert(id);
             }
             eid
         } else {
@@ -505,6 +521,24 @@ fn consolidate_candidate_journals_in_tx(
                 }
             }
         }
+        let mut actual = BTreeMap::<String, (i64, i64)>::new();
+        let rows = l_st.query_map([&cons_entry_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+        })?;
+        for row in rows {
+            let (account, debit, credit) = row?;
+            let balance = actual.entry(account).or_default();
+            balance.0 += debit;
+            balance.1 += credit;
+        }
+        let net: i128 = actual.values()
+            .map(|&(debit, credit)| i128::from(debit) - i128::from(credit))
+            .sum();
+        if actual != expected || net != 0 {
+            return Err(AppError::Internal(format!(
+                "Cleanup aborted: gross journal amounts changed for {cons_key}"
+            )));
+        }
     }
     tx.execute(
         "UPDATE business_profile SET gl_next_entry_seq = ?1 WHERE id = 1",
@@ -523,9 +557,9 @@ fn consolidate_candidate_journals_in_tx(
     }
     tx.execute_batch(
         "UPDATE journal_entries SET reversal_of_entry_id = NULL
-         WHERE reversal_of_entry_id IS NOT NULL
-           AND (reversal_of_entry_id IN (SELECT id FROM _cleanup_je_ids)
-                OR id IN (SELECT id FROM _cleanup_je_ids));
+         WHERE reversal_of_entry_id IN (SELECT id FROM _cleanup_je_ids);
+         UPDATE journal_entries SET reversal_of_entry_id = NULL
+         WHERE id IN (SELECT id FROM _cleanup_je_ids) AND reversal_of_entry_id IS NOT NULL;
          DELETE FROM journal_entries WHERE id IN (SELECT id FROM _cleanup_je_ids);
          DELETE FROM _cleanup_je_ids;",
     )?;
@@ -666,35 +700,40 @@ pub fn supersede_and_post_journal_for_edit_in_tx(
 }
 
 pub fn get_trial_balance(conn: &Connection, as_of_date: Option<&str>) -> AppResult<TrialBalanceResponse> {
-    ensure_system_accounts_in_tx(conn)?;
+    let snapshot = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
+    let result = read_trial_balance(snapshot.as_deref().unwrap_or(conn), as_of_date)?;
+    if let Some(snapshot) = snapshot {
+        snapshot.commit()?;
+    }
+    Ok(result)
+}
+
+fn read_trial_balance(conn: &Connection, as_of_date: Option<&str>) -> AppResult<TrialBalanceResponse> {
+    // Workspace initialization and posting create system accounts. Reports also
+    // run on query-only connections and should never write to the ledger.
     let end_ms = match as_of_date.map(str::trim).filter(|s| !s.is_empty()) {
         Some(d) => Some(ist_end_exclusive_epoch_ms(d)?),
         None => None,
     };
 
-    let sql = if end_ms.is_some() {
-        "SELECT a.id, a.code, a.name, a.account_type,
-                COALESCE(SUM(CASE WHEN je.entry_date_epoch_ms < ?1 THEN jl.debit_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN je.entry_date_epoch_ms < ?1 THEN jl.credit_paise ELSE 0 END), 0)
-         FROM accounts a
-         LEFT JOIN journal_lines jl ON jl.account_id = a.id
-         LEFT JOIN journal_entries je ON je.id = jl.entry_id
-         GROUP BY a.id
-         ORDER BY a.code ASC"
+    let day_filter = if end_ms.is_some() {
+        "WHERE day_ms < ?1"
     } else {
-        "SELECT a.id, a.code, a.name, a.account_type,
-                COALESCE(SUM(jl.debit_paise), 0),
-                COALESCE(SUM(jl.credit_paise), 0)
-         FROM accounts a
-         LEFT JOIN journal_lines jl ON jl.account_id = a.id
-         GROUP BY a.id
-         ORDER BY a.code ASC"
+        ""
     };
-
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&format!(
+        "WITH totals AS (
+             SELECT account_id, SUM(debit_billions) db, SUM(debit_remainder) dr,
+                    SUM(credit_billions) cb, SUM(credit_remainder) cr
+             FROM journal_daily_totals {day_filter} GROUP BY account_id
+         )
+         SELECT a.id, a.code, a.name, a.account_type,
+                COALESCE(t.db, 0), COALESCE(t.dr, 0), COALESCE(t.cb, 0), COALESCE(t.cr, 0)
+         FROM accounts a LEFT JOIN totals t ON t.account_id = a.id ORDER BY a.code"
+    ))?;
     let map_row = |r: &rusqlite::Row| -> rusqlite::Result<TrialBalanceRow> {
-        let dr: i64 = r.get(4)?;
-        let cr: i64 = r.get(5)?;
+        let dr = read_projected_amount(r, 4)?;
+        let cr = read_projected_amount(r, 6)?;
         let net = dr - cr;
         Ok(TrialBalanceRow {
             account_id: r.get(0)?,
@@ -923,36 +962,38 @@ pub fn get_profit_and_loss(
     end_date: Option<&str>,
 ) -> AppResult<ProfitAndLossReport> {
     let (sms, ems) = date_bounds(start_date, end_date)?;
-    let mut tx_clauses = vec![
-        "is_reversed = 0".to_string(),
-        "doc_kind != 'REVERSAL'".to_string(),
-    ];
-    let mut binds: Vec<i64> = Vec::new();
-    if let Some(s) = sms {
-        binds.push(s);
-        tx_clauses.push(format!("tx_date_epoch_ms >= ?{}", binds.len()));
+    let mut daily_clauses = Vec::new();
+    let mut binds = Vec::new();
+    if let Some(start) = sms {
+        binds.push(start);
+        daily_clauses.push("day_ms >= ?1".to_string());
     }
-    if let Some(e) = ems {
-        binds.push(e);
-        tx_clauses.push(format!("tx_date_epoch_ms < ?{}", binds.len()));
+    if let Some(end) = ems {
+        binds.push(end);
+        daily_clauses.push(format!("day_ms < ?{}", binds.len()));
     }
-    let tx_where = tx_clauses.join(" AND ");
-
-    let (active_gross_sales, active_sales_returns, active_freight, active_adj_income): (i64, i64, i64, i64) = conn.query_row(
-        &format!(
-            "SELECT
-                COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN subtotal_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'received' AND received_kind = 'SALES_RETURN' THEN subtotal_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE
-                    WHEN category = 'SALE' AND transaction_type = 'sent' THEN outward_freight_paise
-                    WHEN category = 'SALE' AND transaction_type = 'received' AND received_kind = 'SALES_RETURN' THEN -outward_freight_paise
-                    ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN doc_kind = 'ADJ_RECEIVABLE' THEN amount_paise WHEN doc_kind = 'ADJ_PAYABLE' THEN -amount_paise ELSE 0 END), 0)
-             FROM transactions WHERE {tx_where}"
-        ),
-        rusqlite::params_from_iter(binds.iter()),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
+    let day_filter = if daily_clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", daily_clauses.join(" AND "))
+    };
+    let (active_gross_sales, active_sales_returns, active_freight, active_adj_income,
+        active_direct_cost, active_costed, active_uncosted): (i64, i64, i64, i64, i64, i64, i64) =
+        conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM(gross_billions), 0), COALESCE(SUM(gross_remainder), 0),
+                        COALESCE(SUM(returns_billions), 0), COALESCE(SUM(returns_remainder), 0),
+                        COALESCE(SUM(freight_billions), 0), COALESCE(SUM(freight_remainder), 0),
+                        COALESCE(SUM(adjustments_billions), 0), COALESCE(SUM(adjustments_remainder), 0),
+                        COALESCE(SUM(cost_billions), 0), COALESCE(SUM(cost_remainder), 0),
+                        COALESCE(SUM(costed_count), 0), COALESCE(SUM(uncosted_count), 0)
+                 FROM pnl_daily_totals {day_filter}"
+            ),
+            rusqlite::params_from_iter(binds.iter()),
+            |r| Ok((read_projected_amount(r, 0)?, read_projected_amount(r, 2)?,
+                    read_projected_amount(r, 4)?, read_projected_amount(r, 6)?,
+                    read_projected_amount(r, 8)?, r.get(10)?, r.get(11)?)),
+        )?;
 
     let mut hist_clauses = vec!["1=1".to_string()];
     let mut hist_binds: Vec<i64> = Vec::new();
@@ -996,39 +1037,6 @@ pub fn get_profit_and_loss(
     let adjustments_income_paise = active_adj_income + hist_adj_income;
 
     let net_revenue_paise = sales_revenue_paise + freight_recovered_paise;
-
-    // Recorded direct costs from sales sent minus sales returns with explicit direct_cost_paise
-    // (purchases and non-return product receipts never enter COGS).
-    let mut line_clauses = vec![
-        "t.is_reversed = 0".to_string(),
-        "t.doc_kind != 'REVERSAL'".to_string(),
-        "t.category = 'SALE'".to_string(),
-        "(t.transaction_type = 'sent' OR (t.transaction_type = 'received' AND t.received_kind = 'SALES_RETURN'))".to_string(),
-    ];
-    if sms.is_some() {
-        line_clauses.push("t.tx_date_epoch_ms >= ?1".to_string());
-    }
-    if ems.is_some() {
-        line_clauses.push(format!("t.tx_date_epoch_ms < ?{}", binds.len()));
-    }
-    let (active_direct_cost, active_costed, active_uncosted): (i64, i64, i64) = conn.query_row(
-        &format!(
-            "SELECT
-                COALESCE(SUM(CASE
-                    WHEN ti.direct_cost_paise IS NULL THEN 0
-                    WHEN t.transaction_type = 'received' THEN -(((ti.qty_milli * ti.direct_cost_paise) + 500) / 1000)
-                    ELSE ((ti.qty_milli * ti.direct_cost_paise) + 500) / 1000
-                END), 0),
-                COALESCE(SUM(CASE WHEN ti.direct_cost_paise IS NOT NULL THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN ti.direct_cost_paise IS NULL THEN 1 ELSE 0 END), 0)
-             FROM transaction_items ti
-             JOIN transactions t ON t.id = ti.transaction_id
-             WHERE {}",
-            line_clauses.join(" AND ")
-        ),
-        rusqlite::params_from_iter(binds.iter()),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
 
     let recorded_direct_cost_paise = active_direct_cost + hist_direct_cost;
     let costed_lines_count = active_costed + hist_costed;
@@ -1223,6 +1231,7 @@ pub fn get_cash_flow(
         tx_clauses.push(format!("tx_date_epoch_ms < ?{}", binds.len()));
     }
     let tx_where = tx_clauses.join(" AND ");
+    let tx_access = if binds.is_empty() { "NOT INDEXED" } else { "INDEXED BY idx_tx_date" };
 
     let (
         active_cust_pay_recv,
@@ -1236,7 +1245,7 @@ pub fn get_cash_flow(
                 COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN paid_amount_paise ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN category = 'PAYMENT' AND transaction_type IN ('paid', 'sent') THEN amount_paise ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'received' THEN paid_amount_paise ELSE 0 END), 0)
-             FROM transactions WHERE {tx_where}"
+             FROM transactions {tx_access} WHERE {tx_where}"
         ),
         rusqlite::params_from_iter(binds.iter()),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -1285,7 +1294,7 @@ pub fn get_cash_flow(
                     WHEN category = 'PAYMENT' AND transaction_type = 'received' THEN amount_paise
                     WHEN category = 'SALE' AND transaction_type = 'sent' THEN paid_amount_paise
                     ELSE 0 END), 0) AS total
-         FROM transactions
+         FROM transactions {tx_access}
          WHERE {tx_where}
            AND ((category = 'PAYMENT' AND transaction_type = 'received')
                 OR (category = 'SALE' AND transaction_type = 'sent' AND paid_amount_paise > 0))

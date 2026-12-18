@@ -774,14 +774,13 @@ export function CustomerDetailPage() {
         open={saleOpen}
         onClose={() => setSaleOpen(false)}
         fixedCustomer={{ id: customer.id, name: customer.name }}
-        onSaved={invalidateAll}
       />
 
       <PaymentTransactionModal
         open={paymentOpen}
         onClose={() => setPaymentOpen(false)}
         fixedCustomer={{ id: customer.id, name: customer.name }}
-        onSaved={invalidateAll}
+        onSaved={() => { void qc.invalidateQueries({ queryKey: ["sales-trends"] }); }}
       />
 
       {viewerAttachmentId && (

@@ -165,22 +165,24 @@ pub fn login(
     let expires_at = (now + Duration::hours(SESSION_TTL_HOURS)).to_rfc3339();
     let now_str = now.to_rfc3339();
 
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "UPDATE auth_account SET failed_attempts = 0, locked_until = NULL, last_login_at = ?1, updated_at = ?1,
          must_change_password = ?3 WHERE id = ?2",
         params![now_str, account_id, must_change],
     )?;
-    conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?1", [&now_str])?;
-    conn.execute(
+    tx.execute("DELETE FROM auth_sessions WHERE expires_at <= ?1", [&now_str])?;
+    tx.execute(
         "INSERT INTO auth_sessions (token_hash, account_id, created_at, expires_at, last_seen_at)
          VALUES (?1, ?2, ?3, ?4, ?3)",
         params![token_hash, account_id, now_str, expires_at],
     )?;
-    conn.execute(
+    tx.execute(
         "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
          VALUES ('LOGIN_SUCCESS', 'auth_account', ?1, '{}', ?2)",
         params![account_id, now_str],
     )?;
+    tx.commit()?;
 
     Ok(AuthSessionInfo {
         token,

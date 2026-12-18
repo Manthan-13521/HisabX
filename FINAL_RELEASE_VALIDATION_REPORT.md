@@ -1622,3 +1622,185 @@ Ten scoped interactions passed across the ten modules. The new receipts include 
 The existing `bb91f33` NSIS package installed Hisab **1.0.0** for the current user on Windows 11 ARM. The installer and registered executable matched both SHA-256 values above. The installed x64 executable opened and unlocked the isolated Carry Forward copy. The startup check preserved the **9,816 paise** balance, financial revision, and cleanup audit count. See `resumption/real-user-589a05c/historical-cleanup/approved-install.jsonl`.
 
 Full control and branch coverage remains pending. Large cleanup commits retain the measured durations above. Native Windows AMD/x64 acceptance remains blocked by a timeout at the authorized laptop's SSH endpoint on 16 December, and the validation prerelease remains pending.
+
+## 55. Startup and committed customer cleanup follow-up
+
+The earlier **1,314.296 s** Carry Forward run spent **538.841 s** reaching ledger updates and another **703.894 s** after entering pre-commit reconciliation. Both sides of the transaction read workspace-wide Trial Balance, Profit and Loss, and Cash Flow. The final checks recalculated each customer's balance from ledger records and walked every foreign key. Journal consolidation also looked up source IDs without supplying the leading source-type column of its existing index. The later manual 4,000-record Carry Forward for Synthetic customer 103 has a committed cleanup audit and zero remaining detail records. The operator's run has no instrumented click-to-completion timing.
+
+The two customer-scope operations now reconcile exact daily amounts from indexed party reads and the historical summary buckets. They verify gross debit and credit amounts in each changed journal bucket, preserve the affected opening balance, compare stored customer balances, and retain one sequential journal balance check before commit. SQLite foreign-key enforcement remains active during the transaction. The complete post-maintenance checks read a WAL snapshot, leaving the command writer available for sign-in and posting. Other cleanup scopes continue using full report parity. Backup generation, statutory archival, and queued recovery work remain part of the cleanup transaction.
+
+Desktop initialization keeps interrupted-restore and attachment recovery before the window opens. Routine attendance, Entry and housekeeping work uses the existing scheduler. Successful sign-in now commits the account update, session and audit together. The startup log records backend and WebView creation times for each launch.
+
+Seven targeted cleanup tests and 21 production-integrity tests passed locally, with 64 cases for properties. The new rollback regression detects an unchanged all-time adjustment shifted into the next fiscal year. The targeted cleanup interruption and startup backup-retention tests passed. The seven backup retention tests and five isolation and recovery tests also passed.
+
+The targeted mutation run caught the reversed daily-parity comparison. Its second sample, which removes the customer name from an existing party-day summary, survived the fiscal-boundary regression. This regression verifies money and date buckets. Party-name display requires separate coverage.
+
+The SHA-256 verified Windows x64 NSIS candidate installed as Hisab **1.0.0** in the Windows 11 ARM VM. Installer SHA-256 is `903e50dcfced138dd2934bb05da99cfed3a97c4cf0b17521666387391a1e6315`. The bundled and installed executable matched `4cbe843072a29d8fadaec07d6eec457f45dfeca7925d7581b3da805b568f9cda`.
+
+| 3M test copy | Launch to visible Unlock | Unlock to visible navigation | Confirm to committed, refreshed, usable ledger |
+| --- | ---: | ---: | ---: |
+| Delete Records Before Date, Synthetic customer 2 | 1,335 ms | 381 ms | 55,227 ms |
+| Carry Forward Balance, Synthetic customer 1 | 1,581 ms | 286 ms | 209,758 ms |
+
+An additional launch measured **1,586 ms** to the visible Unlock button, **337 ms** to navigation and **483 ms** from Unlock through the first populated Dashboard financial card. The native startup log attributed **19 ms** to backend initialization and **1,231 ms** to WebView creation in that launch. These samples meet the **3 s** startup and **500 ms** unlock targets on the tested VM profiles.
+
+The startup samples used the existing Windows WebView profiles. The cutoff archived **2,040** eligible records, left the expected **1,960** detail records and preserved **98,176,825 paise** due. The timer stopped after the updated history count and balance were visible and the Delete menu could be opened again. Carry Forward archived **4,000** records, rendered the ledger with zero remaining detail records and verified the exact **98,180,513 paise** receivable. The pre-commit verification phase began at **29.759 s** and dominated this run. The previous backup maintenance rejected four early requests before releasing the gate. From the first rejected click through the refreshed ledger the elapsed time was about **4 min 54 s**. The observed Windows free space before these runs was about **1.02 GB**, and a prior sanitized local replacement remained pending. The original fixture stayed outside the cleanup write scope. Final acceptance remains pending.
+
+The standalone Windows reconciliation compared the two changed copies with the retained original. All **1,254** stored customer balances and **29** fiscal-year/account gross journal buckets matched exactly. Fiscal-year sales, returns, freight, adjustments and cash inflow and outflow had **₹0 drift** on both copies. Both passed the full SQLite foreign-key check. SQLite `quick_check` returned `ok` on both copies. Receipts are in `resumption/real-user-589a05c/historical-cleanup/scoped-execution-ui.jsonl` and `scoped-execution-oracle.jsonl`.
+
+## 56. Scoped historical cleanup and sanitized recovery follow-up
+
+The previous 4,000-record run spent about 180 seconds in pre-commit verification after the ledger update phase. The two customer-scoped operations now verify the exact daily financial buckets, stored customer balances, and each changed journal bucket's gross debit, gross credit and zero net before committing. This removes a duplicate workspace-wide journal scan from the writer transaction. The background maintenance worker still checks all customer balances, the complete journal and SQLite foreign keys on a consistent read snapshot before publishing a sanitized replacement. It releases the historical cleanup gate during the audit, and checks the cleanup generation again before publication. Snapshots and restores remain serialized. Older managed recovery points are retired only after a verified replacement exists. If retirement is blocked, the work stays pending and can resume with the same sealed generation.
+
+Storage on the Windows VM rose from **998,989,824 bytes** free to **10,139,435,008 bytes** at installation. The cleanup removed an incomplete unpublished synthetic backup and relocated a previous cutoff QA database to the Mac after independently verifying its database and WAL SHA-256 values. The retained original 3M fixture stayed in the Windows VM. The Mac cleanup removed **469 MiB** of generated Rust incremental build data. Host free space varies with the sparse VM disk and the preserved QA copies.
+
+The Windows 11 ARM VM installed the x64 Hisab **1.0.0** candidate. Installer SHA-256 is `ea3b179b47b8080a6f3beb8d64e1a1f61c32b3768bca7203dc9e37736cf86876`. The installed executable matched `0a6ae5d6071e34b7a8209c087687111313e87778d9b4c87cfb0fbc9f45ad311e`. The package was built before adding the regression test below. The production payload corresponds to the implementation under test.
+
+Local verification passed **7** Smart Data Management tests, **7** backup retention tests, and **21** production-integrity tests with 32 cases per applicable property. The protected-record, legal-hold and attachment regression passed. The automatic maintenance offline retry, crash recovery and stale restore regression passed using isolated providers. A new local regression blocked removal of an older managed recovery entry, verified that maintenance reported pending and preserved the sealed replacement, retried the same backup ID, and restored the sanitized generation into a fresh test database. The restored rows excluded deleted synthetic data and passed the foreign-key check.
+
+An earlier sealed cutoff recovery point was also relocated to the Mac. Its **5,354,569,728-byte** database and manifest matched independent SHA-256 verification before releasing the Windows copy. Windows then reported **10,632,482,816 bytes** free while the pending replacement's staging database was still present. The Mac reported **17 GiB** free after relocation.
+
+The first installed-app automation attempt reached Hisab's login window, but WebView2 returned HTTP 404 to the local test harness. No deletion was submitted in that attempt. The app resumed an earlier pending generation-4 sanitized replacement. The previous sealed recovery point was present while the **5,359,558,656-byte** new database was staged. During a 140-second sample, Hisab's read counters advanced by **18.73 GB** and its combined CPU time increased by about **121 s**. Write counters were unchanged. Those measurements establish active verification work during the sample. The replacement manifest had yet to publish at that checkpoint. The follow-up runner waits for that backup to finish before taking new Confirm-to-commit-and-refresh measurements.
+
+After the generation-4 replacement completed, Windows reported **15,985,340,416 bytes** free. The new acceptance used an isolated app profile and verified the installed executable again before opening it. The timer stopped only after the cleanup had committed, the new ledger count and unchanged balance were visible, and the Delete menu opened again. The 2,040-record cutoff spent about **26.1 s** in ledger updates and statutory archival and **2.3 s** from entering final reconciliation to a usable ledger. The 4,000-record Carry Forward spent about **9.2 s** in ledger updates and **1.2 s** from final reconciliation to a usable ledger. Both commits advanced the cleanup generation exactly once, preserved the expected retained record IDs and showed no maintenance-gate rejection during the measured pair. The owner accepted **29.153 s** for the 2,040-record cutoff and **11.301 s** for the 4,000-record Carry Forward on 16 December. Both measured large cleanup cases are closed for performance.
+
+<!-- hisabx-cleanup-acceptance-results:begin -->
+
+### Installed Windows acceptance
+
+The earlier generation-4 replacement finished before acceptance began.
+
+| Operation | Confirm to committed and usable | Archived | Records remaining | Change in customer balance | Owner acceptance |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Delete Records Before Date | 29.153 s | 2,040 | 1,960 | 0 paise | Accepted |
+| Carry Forward Balance | 11.301 s | 4,000 | 0 | 0 paise | Accepted |
+
+Sanitized replacement for the new validation scopes remains pending.
+
+Fresh-profile recovery of the new 3M snapshot remains unverified.
+
+The independent Windows SQL oracle matched the preserved original across all stored customer balances, fiscal-year gross journal buckets and fiscal reporting totals. Its standalone foreign-key check returned zero violations.
+
+Windows acceptance and recovery checks continue from the saved QA state. Native x64 hardware acceptance and the commercial release gates remain open.
+
+<!-- hisabx-cleanup-acceptance-results:end -->
+
+## 57. Installed-app interaction follow-up and maintenance status
+
+Eight additional cases passed in the checksum-verified installed Windows app with zero WebView page errors. The isolated synthetic workspace covered creating a customer with a ₹125.43 opening receivable, searching by business name, editing the customer and finding the updated record by mobile number, creating an expense category and a ₹43.21 unpaid expense, filtering and marking it paid, generating native XLSX and PDF files and seeing them in Downloads, cancelling and then confirming an expense reversal, and reopening the customer ledger with the exact ₹125.43 balance. File signatures and zero journal debit-credit drift were checked. This sample does not close exhaustive control coverage.
+
+A committed cleanup immediately changes the ledger, then schedules background work to remove eligible unused attachments, checkpoint and optimize SQLite, and replace outdated managed backups with a verified snapshot of the cleaned database. A second cleanup confirmation may receive a maintenance conflict before any deletion is applied. The command requires a fresh preview and confirmation after the conflicting operation finishes. The user screenshots showed the posted Carry Forward balance and both the in-progress and completed maintenance states for their visible workspace.
+
+A read-only VM check at 15:44 IST showed the separate instrumented generation-6 QA profile still recorded as updating backups. Its staging folder had no published manifest, the sealed generation-4 recovery point remained present, and only **290,619,392 bytes** were free on Windows. The fresh restore profile did not exist. Generation-6 publication and fresh-profile recovery remain unverified. The free-space reading establishes insufficient headroom for the fresh 3M restore and does not establish the cause of the incomplete snapshot. The original fixture and verified recovery copies were preserved.
+
+## 58. Exact desktop Hisab 3M QA workspace
+
+The **Hisab 3M QA** shortcut resolved to `scale-v20/fresh-v20-r2`. The installed Windows x64 payload matched the checksum in §56, and this workspace had **2,980,026 active transaction rows** at the start. The test used the requested workspace and a new customer named **QA 3M Timing 1617**. The measured startup to visible Unlock was **4.915 s**, and unlock to visible navigation was **788 ms** on this run. Both exceeded the earlier startup and unlock targets.
+
+| Operation | Visible completion | Verified result |
+| --- | ---: | --- |
+| Add Sale | 450 ms | ₹100.50 posted and shown on the ledger. |
+| Add Payment | 373 ms | ₹30.25 received. The visible ledger and stored balance matched ₹70.25. |
+| Entry | 217 ms | Both posted records appeared with their expected amounts. |
+| Delete Records Before Date | 39.688 s | Archived 2,070 records before 21 July 2024, retained the expected 1,930 IDs, and preserved ₹9,81,809.57 due. |
+| Carry Forward Balance | 32.245 s | Archived 4,000 records, cleared the detailed ledger, and preserved ₹9,81,774.55 due. |
+| Backup Settings | 549 ms | The new generation-7 sanitized backup was pending. Windows had 5,532,725,248 bytes free against a minimum estimate of 5,469,371,952 bytes before attachments. |
+
+The larger deletion timings in this workspace are separate from the owner's previously accepted §56 samples. Both commits advanced the cleanup generation once and showed zero customer-balance drift. Backup Settings was usable while automatic cleanup was pending. A second manual backup was deferred while the replacement was pending.
+
+**Add Sale on an existing 4,000-record customer.** Customer Details rendered its balance in **1.063 s** while backup maintenance ran. Saving a ₹75.30 sale to visible posted row and refreshed balance took **1.071 s**, above the 500 ms target. The ledger grew from **4,000 to 4,001** detail records. Receivables increased exactly from **₹9,81,734.75 to ₹9,81,810.05**, with zero journal drift for the sale. Timing for the empty-history customer was **450 ms**. The preservation backup was active during the larger customer sample, so the difference does not isolate ledger size from concurrent backup load.
+
+The Business Analysis **Trial Balance Integrity** indicator did not show Balanced during the **120-second wait after Business Overview rendered**. The exact receivables figure was verified separately. Generation 7 was observed updating backups with **3,938,193,408 bytes free**, and the runner was left monitoring publication and checksum.
+
+<!-- exact-3m-follow-up:start -->
+
+### Business Analysis and replacement backup
+
+Business Overview rendered its live receivables in **71,201 ms** from opening Analysis and selecting the overview. The displayed figure matched the independent database sum of **61,357,467,190 paise**.
+
+Trial Balance stayed pending in this original run. The revised build's result appears in §59.
+
+Sanitized backup generation **7** published and the **5,368,152,064-byte** database matched the manifest SHA-256.
+
+<!-- exact-3m-follow-up:end -->
+
+## 59. Exact 3M workspace storage, report reads and maintenance
+
+The exact workspace published sanitized generation **7** after its two historical cleanup commits. The **5,368,152,064-byte** backup matched manifest and independent SHA-256 `a3b16c01a26bd646a4b616d3f86fe83415ea1e0ccb657f3bf38e8d507a18a5c3`. The visible deletion timings recorded in §§56 and 58 are accepted as large historical operations. Their implementations were outside this follow-up.
+
+Disk pressure came from concurrent generations of QA snapshots. The active workspace temporarily needed a full staging copy alongside its previous verified recovery point. The retired cleanup QA profile independently held an abandoned **5,362,053,224-byte** unpublished staging folder in addition to its sealed generation-4 backup. After checking the running app's workspace, folder age, contents and absence of a manifest, the cleanup reclaimed only that abandoned staging folder. Windows free space rose from **5,600,587,776** to **10,962,649,088 bytes**. The active 3M database, both sealed recovery points and previous evidence were preserved.
+
+The retired QA workspace also had a **5,362,008,064-byte** working database and **8,272-byte** WAL. Both were moved to compressed Mac archives and verified by decompressing and comparing the original sizes and SHA-256 digests before the Windows copies were released. With the fresh restore staging still present, measured Windows free space rose from **5,364,072,448** to **10,725,879,808 bytes**. The two verified archives occupy **1,113,883,259 bytes** on the Mac. The retired workspace's sealed generation-4 recovery point remains in place.
+
+Fresh-profile restore of the checksum-verified generation-7 backup completed through Business Settings in the installed Windows application. Preflight recorded **10,962,395,136 bytes free** against **10,757,275,648 bytes** needed. The UI reached **Sealing the recovery snapshot** at **28m 31s**, **Verifying the published recovery snapshot** at **51m 34s**, and **Verifying the installed database** at **66m 46s**. The fresh profile signed back in **81m 10.916s** after confirmation. Independent reconciliation found **5,950,734 journal lines**, **0 paise of drift**, and **zero foreign-key violations**. The three sampled customer scopes matched the backup's exact balances, active transactions and statutory archive membership. The sign-in and source-versus-restored comparisons were completed on the generation-7 test copy while the primary 3M workspace remained separate.
+
+The same synthetic customer's **₹75.30** sale took **1,071 ms** from Save to the visible posting and updated balance during backup, with **4,000** prior records. The matching idle sale took **754 ms** with **4,001** prior records. Both preserved exact due and had zero journal drift. This pair shows measurable contention and an idle path still above 500 ms.
+
+Business Overview previously requested all detailed analyses, including a customer posting scan and per-product item allocation, before showing its financial cards. A baseline read-only Mac probe on the retained 3M backup found **428,695** transactions in the current fiscal interval. The prior unindexed customer aggregate took **26.133 s** on that backup. The new overview uses a single consistent read, indexed date ranges for profit and loss, and the existing exact daily totals for cash flow. It leaves detailed product, customer, expense and payroll breakdowns out of the overview request.
+
+Trial Balance wrote `INSERT OR IGNORE` through the report's read-only connection, and the UI left the resulting failure on “Checking”. An intermediate build removed the write and used a date-indexed aggregate for a historical cutoff. The baseline Mac probe for a date covering the entire journal took **86.018 s** using the date-first plan and **37.142 s** using the sequential aggregate. On the exact Windows 3M QA profile, that intermediate build rendered the default fiscal-year Overview in **13.514 s**, showed a balanced Trial Balance at **53.253 s**, and switched to Today in **83 ms**. It matched independently summed receivables of **61,357,482,250 paise**. The sale on the same ledger took **505 ms** with **4,002** prior records and zero journal drift. The test payment took **316 ms** and left exactly **98,194,051 paise** due.
+
+Migration 22 builds exact daily journal totals by account and daily active profit-and-loss totals using the existing Asia/Kolkata report boundaries. SQLite triggers update the totals in the same transaction as postings, edits, reversals and cascaded deletes. Expense and archived accounting calculations retain their existing source totals.
+
+The first migration-22 candidate exposed a regression in the broader suite. Editing the direction of a valid large payment can make gross account movement exceed signed 64-bit even when the customer's exact balance remains representable. That candidate was withdrawn before installation. The revised projection stores monetary components as integer billions and remainders, reconstructs report amounts with checked wider arithmetic, and evaluates per-item cost without overflowing its pre-rounding product. The focused test verifies two gross journal movements of **5,000,000,000,000,000,000 paise** accumulate exactly and a cost of that size is rounded exactly. The migration-rollback fixture now removes schema-22 objects when it constructs its legacy schema. On the revised source, **21 production-integrity**, **6 accounting**, and **7 cleanup** release-mode tests passed. The rebuilt Windows x64 installer has SHA-256 `6323e6196f99ac6ab6eee5eff704da211619ce98388ee0544e2f97f7fb7b7f2a`.
+
+On an APFS clone of a retained synthetic database, the initial projection matched the independent source queries for all nine journal accounts and all seven active profit-and-loss totals. The ledger had **5,996,284 journal lines** and **0 paise** drift. The host backfill took **188.696 s**. Its journal aggregate took **3.76 ms** versus **31.568 s** from source lines, and its profit-and-loss aggregate took **1.08 ms** versus **29.980 s** for the source postings plus **81.298 s** for source items. These are SQL-only measurements from the initial candidate.
+
+The installed schema-22 executable matched the payload extracted from its bundled installer, SHA-256 `f51784e679dbd8d2b0ba71ff76945eadd8598b0f4e2b72e3701c6274823bf9de`. The first harness compared the installed file against the unbundled executable, which has a different checksum. After checking the packaged payload, the already installed binary was used without reinstalling. Its one-time schema upgrade and first visible Unlock took **393.377 s** on the original 3M QA profile. Unlock then took **425 ms**. The pre-migration recovery snapshot was retained, and Windows had **5,328,519,168 bytes free** after the checks.
+
+| Installed Windows interaction | Visible timing | Result |
+| --- | ---: | --- |
+| Post-migration Analysis navigation and fiscal-year Overview | 803 ms | Matched independent live receivables of 61,357,487,766 paise. |
+| Post-migration Analysis navigation through Trial Balance | 981 ms | Balanced at ₹76,37,73,819.81. |
+| Today after changing the Analysis period | 50 ms | Overview rendered. |
+| Ordinary Analysis route to default Sales Trends | 299 ms | First visible results on that navigation. |
+| Fiscal-year Overview and Trial Balance after clicking the tab | 81 ms each | Measured inside the installed WebView from the actual click. Receivables matched 61,357,493,153 paise after posting. |
+| Immediate repeat of the fiscal-year tab | 9 ms | Overview and balanced Trial Balance rendered. |
+| Save Sale on a customer with 4,004 prior records | 693 ms | ₹75.30 posted once, the ledger grew to 4,005 records, and exact balance and journal reconciliation passed. This first sample exceeded 500 ms. |
+| Save a distinct sale on the same customer with 4,006 prior records | 129 ms | Actual click to the posted ledger row and refreshed balance. The automation measured 363 ms including interaction overhead. The ₹153.46 sale posted once and reconciled with zero journal drift. |
+| Save distinct payment and refresh the same customer's balance | 266 ms | ₹21.43 posted once, leaving 98,199,438 paise due with zero journal drift. |
+| Open Entry and verify both distinct postings | 197 ms | The same customer and the exact ₹153.46 sale and ₹21.43 payment were visible. |
+
+The first payment attempt matched an existing payment and showed **Possible Duplicate Payment Detected**. The database confirmed zero duplicate writes. The subsequent distinct amount completed and reconciled. Backup maintenance read **COMPLETED**, generation **7**, with no local replacement pending. The busy **1,071 ms** and idle **754 ms** numbers above are the matched pre-change sale comparison. The revised UI timings were taken after the replacement finished.
+
+After the fresh-profile restore and reconciliation passed, the **5,368,152,064-byte** restored QA working copy was compressed and verified again against SHA-256 `0c6b2f1d8708ccfe0cb8f5d7abefd76f825339f9f9ab07b4bc7fc86c7ef40b8a` before releasing the Windows copy. The Mac archive occupies **1,113,329,269 bytes**. Final Windows free space rose from **5,329,825,792** to **10,697,846,784 bytes**, above the earlier **5,469,371,952-byte** backup estimate for this dataset. The exact active profile, its sealed generation-7 backup, the schema-upgrade snapshot, and the retired workspace's sealed recovery point were preserved.
+
+## 60. Final installed-app acceptance follow-up
+
+The four frontend failures were stale mocks. The Customer Details rendering, compact sale form and grouped product tests lacked the combined `cmd_get_customer_workspace` detail-and-ledger response. The Settings test lacked Tauri's environment detection in its browser mock. Updating these mocks preserved the existing assertions and resolved all four failures without app changes. The full `tests/frontend.test.tsx` suite passed **41/41**.
+
+The checksum-matched installed x64 app opened the original 3M QA workspace on a new process in **2.731 s** to visible Unlock. Unlock to visible navigation took **552 ms** and passes the owner-approved **600 ms** unlock threshold (18 December 2026). The 500 ms ordinary-operation target remains in effect. The environment was the Windows 11 ARM VM running the x64 build, with OS caches left intact. The schema was 22 before and after launch, and the recovery-snapshot inventory was unchanged. The **393.377 s** reported in §59 measured the one-time schema upgrade together with its safety snapshot and first startup.
+
+A single manual backup was started from Business Settings to exercise concurrent posting. While the same 3M snapshot was being staged, a **₹117.62** sale on a customer with **4,007** prior records reached the visible ledger and updated balance in **278 ms**. A **₹17.79** cash receipt reached its updated balance in **168 ms**. The same staging directory existed before and after both commits. Each posting appeared exactly once, with **₹0 journal drift**, and the customer's final receivable was **₹9,82,247.67**. Entry showed both exact amounts. The WebView reported zero page errors in the initial pass.
+
+The new **5,368,152,064-byte** test backup published in about **20 minutes** and appeared in Business Settings. A read-only inspection confirmed that it included both test transactions and the exact resulting receivable of **98,224,767 paise**. That snapshot reflects a consistent state after both postings. The earlier verified sanitized generation and pre-migration snapshot remained available. The already-accepted fresh-profile restore in §59 was used as the recovery evidence for this follow-up.
+
+The new QA-only backup and manifest were retained as a compressed Mac archive. Decompression independently verified database SHA-256 `5d806101e327d624e6388638ec5528ceb3e92f37d9405b2cfe6604ca479054be` before its VM copy was released. Windows finished with **10,703,597,568 bytes free**. Detailed session evidence is in `hisabx-qa-exchange-20261216/final-acceptance-ui.jsonl`.
+
+The installed Windows control follow-up verified Customer Details search, sort, filter and Next/Prev, required-field validation and draft discard in Adjustment, reopening and cancelling Entry sale and payment editors, opening and cancelling reversal confirmation, Payments notes search and cash/bank filtering, Expenses category and method selection, Analysis custom dates and Trial Balance, previewing an invoice linked to the existing sale without posting it again, and the typed confirmation and password guard on the restore dialog. The read-only and cancelled follow-ups preserved financial revision **183,123**, cleanup audit count **7** and the customer's receivable. No WebView page errors were recorded.
+
+The full Payments notes, bank exclusion and cash inclusion sequence completed in **16.470 s** during backup. Shorter test waits expired while exercising that sequence. The later run verified the expected cash receipt and the bank exclusion. This is a functional pass, with no individual timing claim for the combined search-and-filter path. The pass applies to the listed paths. Conditional controls outside recorded scenarios, native x64 acceptance of this build, signing and the prior hardware and cloud release gates remain open. Commercial release remains on hold.
+
+The revised build also passed **7 backup-retention** and **5 isolation/recovery** release tests. Frontend regressions confirmed the selected fiscal dates, the dedicated Overview request, visible Trial Balance errors and a successful retry. The broader frontend selection had **10 passing tests and 4 failures**. All four failures reproduced on the unchanged Git baseline, involving two Customer Details fixtures, the sale-modal fixture and the Settings mock. They are outside this follow-up.
+
+A checkpoint in background cleanup now uses SQLite's PASSIVE mode so a report holding a read snapshot cannot make it wait while holding the ordinary command writer. The customer page relies on the posting dialogs' existing invalidation of the ledger and financial cards. It no longer immediately invalidates those same active queries a second time after a sale or payment. When startup has exclusive access to a workspace with an openable database, it reclaims abandoned staging before migrations and other startup writes. Failed immediate staging removal now surfaces the storage error. Sealed recovery points keep their existing retention protections.
+
+## 61. Targeted Payments search and method-filter performance (18 December 2026)
+
+The exact existing 3M test profile (`scale-v20/fresh-v20-r2`) was used in the Windows 11 ARM VM with the installed x64 executable. A daily local backup was actively staging the 5,368,152,064-byte database throughout each measured interaction. The same known ₹17.79 receipt for Synthetic customer 243 was searched using its unique notes. The bank filter excluded it, and cash included it. The financial revision stayed at 183,123.
+
+| Interaction | Installed baseline | Installed candidate | Result (≤500 ms) |
+| --- | ---: | ---: | --- |
+| Notes search | 164 ms | 162 ms | PASS |
+| Bank filter with search | 13,292 ms | 124 ms | PASS |
+| Cash filter with search | 22,576 ms | 49 ms | PASS |
+
+Confirmed root cause: `active_search_page` in `src-tauri/src/services/ledger.rs` rejected every nonempty payment-method filter, forcing the general search through the full active payment index. On a decompressed copy of the previously checksum-verified 3M snapshot, the legacy bank and cash queries took 27,465 and 35,122 ms. Applying the same filter to the existing bounded indexed search matches took 8 and 11 ms respectively, with identical zero/one-row results. These were host SQL measurements, independent of the installed UI timings. The issue is a query-path selection defect reproduced during backup, rather than evidence of backup lock contention.
+
+The correction allows the Payments method filter in the existing indexed first-page query, applies the exact normalized method constraint before totals and ordering, and incorporates the normalized method in the existing cache key. The candidate cap and existing fallbacks remain; Sales, paging, exports and unrelated filters retain their existing behavior. The focused release-mode integration test `register_search_and_payment_queries_preserve_legacy_results` passed, comparing rows, counts and both exact money totals against the legacy query for bank/cash, case/whitespace normalization and repeated method changes. `git diff --check` passed. No new dependencies or database schema changes were needed.
+
+The Windows x64 candidate installer built successfully. Installer SHA-256 `53683e509c87c3d1ab08ded56906827cae15cc87945f6d402fee29fb295bfa67`, extracted payload SHA-256 `371595a7645985005ef99984d312ee6a4275e4338ef880743364a5af3cec96df`. The installed payload matched this checksum and opened the same QA profile. The candidate was exercised through actual WebView control interactions during a manual backup on the same database. The backup stage grew from 38,367,232 to 78,786,560 bytes across the three measured interactions, demonstrating active snapshot copying. The baseline daily backup was in a later stage, so these are independent concurrent-backup samples. The cash filter and notes search both displayed the exact ₹17.79 receipt; the bank filter displayed zero matching records. The financial revision remained 183,123. All three observed interaction timings passed the 500 ms target.
+
+The earlier daily backup published successfully. Its verified SHA-256 was `8cdc6e898fb68f818feb98116792e70c6fe56531782cb544e608e484f654cf98`. An attempt at transparent NTFS compression preserved the digest but reduced free space, so the test-only database and manifest were moved to `hisabx-qa-exchange-20261216/verified-payments-daily-20261218` after a full decompression checksum and length check on the Mac. The original generation-7 backup and pre-migration snapshot remained in the VM. Windows free space increased from 3,626,864,640 to 10,752,094,208 bytes after relocation. The candidate manual backup was left running through its normal completion process. No fresh restoration or unrelated stress campaign was repeated.
+
+Evidence is recorded in `hisabx-qa-exchange-20261216/payments-filter-ui.jsonl`. The Payments issue is resolved for the measured workflow. Native AMD/Intel Windows hardware acceptance, physical power-loss recovery, genuine Google Drive quota rejection, deferred restricted cybersecurity validation, code signing and final release gates remain pending. Commercial release remains NO-GO.

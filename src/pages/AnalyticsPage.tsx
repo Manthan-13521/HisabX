@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Loader2 } from "lucide-react";
-import { formatDateDDMMYYYY, formatMilli, formatRupees, ipc } from "../lib/ipc";
+import { formatDateDDMMYYYY, formatMilli, formatRupees, ipc, parseIpcError, type ProfitAndLossReport } from "../lib/ipc";
 import {
   localTodayDate,
   resolveDatePreset,
@@ -78,18 +78,27 @@ export function AnalyticsPage() {
   }, [datePreset, customStart, customEnd, fyStart, selectedFyYear, selectedCalYear, localToday]);
 
   const isTrendsTab = activeTab === "trends";
+  const isOverview = activeTab === "overview";
 
-  const { data, isLoading } = useQuery({
+  const analysis = useQuery({
     queryKey: ["hisab-analysis", dateRange],
     queryFn: () => ipc.getAnalysis(dateRange),
-    enabled: !isTrendsTab,
+    enabled: !isTrendsTab && !isOverview,
   });
-
-  const { data: tb } = useQuery({
-    queryKey: ["trial-balance-check", dateRange.endDate],
+  const overview = useQuery({
+    queryKey: ["hisab-analysis", "overview", dateRange],
+    queryFn: () => ipc.getAnalysisOverview(dateRange),
+    enabled: isOverview,
+  });
+  const trialBalance = useQuery({
+    queryKey: ["hisab-analysis", "trial-balance", dateRange.endDate],
     queryFn: () => ipc.getTrialBalance(dateRange.endDate),
-    enabled: !isTrendsTab,
+    enabled: isOverview && overview.isSuccess,
+    retry: false,
   });
+  const { data } = analysis;
+  const overviewData = overview.data;
+  const report = isOverview ? overview : analysis;
 
   return (
     <div className="space-y-5">
@@ -218,30 +227,22 @@ export function AnalyticsPage() {
         <div role="tabpanel" aria-labelledby="tab-trends">
           <SalesTrendsTab />
         </div>
-      ) : isLoading || !data ? (
-        <div className="p-12 flex items-center justify-center gap-2 text-sm text-muted">
-          <Loader2 className="w-4 h-4 animate-spin text-brand" /> Loading financial analysis...
+      ) : report.isError ? (
+        <div role="alert" className="p-4 text-sm text-rose-500">
+          {parseIpcError(report.error)}
+          {" "}
+          <button type="button" className="underline" onClick={() => void report.refetch()}>
+            Retry financial analysis
+          </button>
         </div>
-      ) : (
-        <div role="tabpanel" aria-labelledby={`tab-${activeTab}`} className="space-y-5">
-          {/* Missing Direct Cost Disclosure when incomplete */}
-          {!data.profitAndLoss.hasCompleteCostData && (
-            <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-300 flex items-start gap-2.5">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
-              <div>
-                <strong>Direct Cost Completeness Disclosure:</strong>{" "}
-                {data.profitAndLoss.uncostedLinesCount} product sale line(s) do not have a recorded unit cost
-                ({data.profitAndLoss.costedLinesCount} costed). Hisab does not fabricate COGS or treat &quot;Product Received&quot; as COGS.
-              </div>
-            </div>
-          )}
-
-          {activeTab === "overview" && (
+      ) : isOverview && overviewData ? (
+        <div role="tabpanel" aria-labelledby="tab-overview" className="space-y-5">
+          <CostDisclosure report={overviewData.profitAndLoss} />
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div className="p-4 rounded-2xl bg-surface border border-border">
                 <div className="text-xs text-muted">Net Revenue</div>
                 <div className="text-xl font-bold tabular-nums mt-1">
-                  {formatRupees(data.profitAndLoss.netRevenuePaise)}
+                  {formatRupees(overviewData.profitAndLoss.netRevenuePaise)}
                 </div>
                 <div className="text-[11px] text-muted mt-0.5">
                   Net sales + freight (excl. GST &amp; opening)
@@ -249,20 +250,20 @@ export function AnalyticsPage() {
               </div>
               <div className="p-4 rounded-2xl bg-surface border border-border">
                 <div className="text-xs text-muted">
-                  {data.profitAndLoss.hasCompleteCostData
+                  {overviewData.profitAndLoss.hasCompleteCostData
                     ? "Net Profit (Accrual)"
                     : "Net Profit (Incomplete — Missing Cost)"}
                 </div>
                 <div
                   className={`text-xl font-bold tabular-nums mt-1 ${
-                    data.profitAndLoss.netProfitPaise >= 0 ? "text-emerald-500" : "text-rose-500"
+                    overviewData.profitAndLoss.netProfitPaise >= 0 ? "text-emerald-500" : "text-rose-500"
                   }`}
                 >
-                  {formatRupees(data.profitAndLoss.netProfitPaise)}
+                  {formatRupees(overviewData.profitAndLoss.netProfitPaise)}
                 </div>
-                {!data.profitAndLoss.hasCompleteCostData && (
+                {!overviewData.profitAndLoss.hasCompleteCostData && (
                   <div className="text-[11px] text-amber-400 mt-0.5">
-                    Excludes unrecorded unit costs on {data.profitAndLoss.uncostedLinesCount} item(s)
+                    Excludes unrecorded unit costs on {overviewData.profitAndLoss.uncostedLinesCount} item(s)
                   </div>
                 )}
               </div>
@@ -270,34 +271,51 @@ export function AnalyticsPage() {
                 <div className="text-xs text-muted">Net Cash Flow (Cash / Bank / UPI)</div>
                 <div
                   className={`text-xl font-bold tabular-nums mt-1 ${
-                    data.cashFlow.netCashFlowPaise >= 0 ? "text-emerald-500" : "text-rose-500"
+                    overviewData.netCashFlowPaise >= 0 ? "text-emerald-500" : "text-rose-500"
                   }`}
                 >
-                  {formatRupees(data.cashFlow.netCashFlowPaise)}
+                  {formatRupees(overviewData.netCashFlowPaise)}
                 </div>
               </div>
               <div className="p-4 rounded-2xl bg-surface border border-border">
                 <div className="text-xs text-muted">Customer Receivables (Live)</div>
                 <div className="text-xl font-bold text-emerald-500 tabular-nums mt-1">
-                  {formatRupees(data.totalReceivablesPaise)}
+                  {formatRupees(overviewData.totalReceivablesPaise)}
                 </div>
               </div>
               <div className="p-4 rounded-2xl bg-surface border border-border">
                 <div className="text-xs text-muted">Customer Payables (Live)</div>
                 <div className="text-xl font-bold text-rose-500 tabular-nums mt-1">
-                  {formatRupees(data.totalPayablesPaise)}
+                  {formatRupees(overviewData.totalPayablesPaise)}
                 </div>
               </div>
               <div className="p-4 rounded-2xl bg-surface border border-border">
                 <div className="text-xs text-muted">Trial Balance Integrity</div>
                 <div className="text-sm font-semibold text-foreground mt-1">
-                  {tb?.isBalanced
-                    ? `Balanced (${formatRupees(tb.totalDebitPaise)})`
-                    : "Checking..."}
+                  {trialBalance.isError ? (
+                    <span role="alert">
+                      {parseIpcError(trialBalance.error)}
+                      {" "}
+                      <button type="button" className="underline" onClick={() => void trialBalance.refetch()}>
+                        Retry Trial Balance
+                      </button>
+                    </span>
+                  ) : trialBalance.data ? (
+                    trialBalance.data.isBalanced
+                      ? `Balanced (${formatRupees(trialBalance.data.totalDebitPaise)})`
+                      : "Unbalanced"
+                  ) : "Checking..."}
                 </div>
               </div>
             </div>
-          )}
+        </div>
+      ) : !data || isOverview ? (
+        <div className="p-12 flex items-center justify-center gap-2 text-sm text-muted">
+          <Loader2 className="w-4 h-4 animate-spin text-brand" /> Loading financial analysis...
+        </div>
+      ) : (
+        <div role="tabpanel" aria-labelledby={`tab-${activeTab}`} className="space-y-5">
+          <CostDisclosure report={data.profitAndLoss} />
 
           {activeTab === "pnl" && (
             <div className="bg-surface border border-border rounded-2xl overflow-hidden">
@@ -624,6 +642,21 @@ export function AnalyticsPage() {
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+
+function CostDisclosure({ report }: { report: ProfitAndLossReport }) {
+  if (report.hasCompleteCostData) return null;
+  return (
+    <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-300 flex items-start gap-2.5">
+      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+      <div>
+        <strong>Direct Cost Completeness Disclosure:</strong>{" "}
+        {report.uncostedLinesCount} product sale line(s) do not have a recorded unit cost
+        ({report.costedLinesCount} costed). Hisab does not fabricate COGS or treat &quot;Product Received&quot; as COGS.
+      </div>
     </div>
   );
 }

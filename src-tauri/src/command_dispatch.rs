@@ -86,7 +86,7 @@ impl CommandDispatch {
             "cmd_list_sales_register" => 5,
             "cmd_list_transactions" => 6,
             "cmd_execute_data_cleanup" => 7,
-            "cmd_get_analysis" | "cmd_get_sales_trends" | "cmd_get_trial_balance"
+            "cmd_get_analysis" | "cmd_get_analysis_overview" | "cmd_get_sales_trends" | "cmd_get_trial_balance"
             | "cmd_get_profit_and_loss" | "cmd_get_cash_flow"
             | "cmd_save_and_register_download" | "cmd_preview_data_cleanup"
             | "cmd_open_downloaded_file" | "cmd_show_downloaded_file_in_folder"

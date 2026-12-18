@@ -1166,6 +1166,15 @@ pub struct CashFlowReport {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AnalysisOverviewResponse {
+    pub profit_and_loss: ProfitAndLossReport,
+    pub net_cash_flow_paise: i64,
+    pub total_receivables_paise: i64,
+    pub total_payables_paise: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AnalysisResponse {
     pub start_date: Option<String>,
     pub end_date: Option<String>,

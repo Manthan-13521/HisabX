@@ -1528,6 +1528,10 @@ export const ipc = {
     authedReadInvoke<DashboardStatsResponse>("cmd_get_dashboard_stats", { filter }),
   getAnalysis: (filter: DateRangeFilter = {}) =>
     authedReadInvoke<AnalysisResponse>("cmd_get_analysis", { filter }),
+  getAnalysisOverview: (filter: DateRangeFilter = {}) =>
+    authedReadInvoke<Pick<AnalysisResponse, "profitAndLoss" | "totalReceivablesPaise" | "totalPayablesPaise"> & { netCashFlowPaise: number }>(
+      "cmd_get_analysis_overview", { filter },
+    ),
   getSalesTrends: (granularity: SalesTrendGranularity) =>
     authedReadInvoke<SalesTrendsResponse>("cmd_get_sales_trends", { granularity }),
   getTrialBalance: (asOfDate?: string) =>

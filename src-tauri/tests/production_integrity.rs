@@ -1137,6 +1137,7 @@ fn rejected_migration_keeps_legacy_schema_and_allows_a_repaired_retry() {
     )
     .unwrap()
     .tx_id;
+    conn.execute_batch(include_str!("fixtures/drop_v22_financial_daily_totals.sql")).unwrap();
     conn.execute_batch(include_str!("fixtures/drop_v20_search_projections.sql")).unwrap();
     conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql"))
         .unwrap();

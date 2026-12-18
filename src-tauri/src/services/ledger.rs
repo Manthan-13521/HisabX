@@ -1138,7 +1138,7 @@ struct ActiveSearchPage {
     second_count: i64,
 }
 
-type ActiveSearchCacheKey = (i64, u64, u8, String, String, i64);
+type ActiveSearchCacheKey = (i64, u64, u8, String, String, i64, Option<String>);
 type ActiveSearchCache = (ActiveSearchCacheKey, Option<ActiveSearchPage>);
 const ACTIVE_SEARCH_CACHE: &std::ffi::CStr = c"hisab.active_register_search";
 
@@ -1186,6 +1186,10 @@ fn active_search_page(
         return Ok(None);
     };
     let amount_sort = matches!(register, ActiveRegister::Sales) && filter.sort_by.as_deref() == Some("amount");
+    let payment_method = filter.payment_method.as_deref()
+        .map(str::trim)
+        .filter(|method| !method.is_empty() && !method.eq_ignore_ascii_case("all"))
+        .map(str::to_lowercase);
     if all_matches
         || filter.include_reversed.unwrap_or(true)
         || filter.only_payments.unwrap_or(false)
@@ -1200,10 +1204,11 @@ fn active_search_page(
             &filter.start_date,
             &filter.end_date,
             &filter.transaction_type,
-            &filter.payment_method,
         ]
         .iter()
         .any(|value| value.as_deref().is_some_and(|value| !value.trim().is_empty()))
+        || (matches!(register, ActiveRegister::Sales)
+            && filter.payment_method.as_deref().is_some_and(|method| !method.trim().is_empty()))
     {
         return Ok(None);
     }
@@ -1232,6 +1237,7 @@ fn active_search_page(
                  CROSS JOIN transactions t INDEXED BY idx_tx_active_payment_id ON t.id = m.id
                  WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
                    AND (t.category = 'PAYMENT' OR (t.category = 'SALE' AND t.paid_amount_paise > 0))
+                   AND (?4 IS NULL OR LOWER(COALESCE(t.payment_method, '')) = ?4)
              ), totals AS (
                  SELECT COUNT(*) AS match_count,
                     COALESCE(SUM(CASE
@@ -1265,7 +1271,7 @@ fn active_search_page(
     };
     let data_version = || conn.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0));
     let cache_key = if cache_allowed {
-        Some((data_version()?, conn.total_changes(), reg_kind, pattern.clone(), dir.to_string(), limit))
+        Some((data_version()?, conn.total_changes(), reg_kind, pattern.clone(), dir.to_string(), limit, payment_method.clone()))
     } else {
         None
     };
@@ -1274,7 +1280,12 @@ fn active_search_page(
     }
 
     let mut statement = conn.prepare(&sql)?;
-    let binds = [SqlValue::Text(pattern), SqlValue::Integer(limit), SqlValue::Integer(i64::from(narrow_reference))];
+    let binds = [
+        SqlValue::Text(pattern),
+        SqlValue::Integer(limit),
+        SqlValue::Integer(i64::from(narrow_reference)),
+        payment_method.map(SqlValue::Text).unwrap_or(SqlValue::Null),
+    ];
     let parameter_count = statement.parameter_count();
     let result = statement.query_row(rusqlite::params_from_iter(binds.iter().take(parameter_count)), |r| {
         Ok(ActiveSearchPage {

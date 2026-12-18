@@ -240,6 +240,7 @@ pub struct AppState {
     pub backup_lock: Mutex<()>,
     pub cloud_sync_lock: Mutex<()>,
     pub maintenance_lock: Mutex<()>,
+    pub(crate) pending_maintenance_worker: Mutex<()>,
     pub export_lock: Mutex<()>,
     pub secrets: Arc<dyn SecretStore>,
     pub db_integrity_ok: Mutex<bool>,
@@ -263,14 +264,14 @@ impl AppState {
     pub(crate) fn initialize_for_desktop(data_dir: PathBuf) -> AppResult<Self> {
         ensure_isolated_data_dir(&data_dir, None)?;
         let secrets = build_isolated_secret_store(&data_dir)?;
-        Self::initialize_core(data_dir, secrets)
+        Self::initialize_core(data_dir, secrets, true)
     }
 
     pub fn initialize_with_secrets(
         data_dir: PathBuf,
         secrets: Arc<dyn SecretStore>,
     ) -> AppResult<Self> {
-        let state = Self::initialize_core(data_dir, secrets)?;
+        let state = Self::initialize_core(data_dir, secrets, false)?;
         if state.db_integrity_ok.lock().is_ok_and(|valid| *valid) {
             if let Err(error) = state.run_startup_backup_maintenance() {
                 if let Ok(mut warnings) = state.startup_warnings.lock() {
@@ -281,7 +282,11 @@ impl AppState {
         Ok(state)
     }
 
-    fn initialize_core(data_dir: PathBuf, secrets: Arc<dyn SecretStore>) -> AppResult<Self> {
+    fn initialize_core(
+        data_dir: PathBuf,
+        secrets: Arc<dyn SecretStore>,
+        defer_scheduled_work: bool,
+    ) -> AppResult<Self> {
         ensure_isolated_data_dir(&data_dir, None)?;
         let mut dataset_lock = DatasetLock::shared(&data_dir)?;
         if backup::restore_pending(&data_dir)? {
@@ -311,10 +316,51 @@ impl AppState {
             }
             open_connection(&paths.db_path)
         };
+        // An interrupted backup can occupy the space required by migration or
+        // SQLite startup writes. Reclaim staging only with exclusive dataset access.
+        if opened.is_ok() {
+            dataset_lock = match dataset_lock.release() {
+                Ok(()) => match DatasetLock::exclusive(&paths.data_dir) {
+                    Ok(ex) => {
+                        match backup::cleanup_orphaned_staging_dirs(&paths) {
+                            Ok(cleaned) if cleaned > 0 => {
+                                tracing::info!(
+                                    "Removed {cleaned} orphaned backup staging directory(ies) at startup"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => startup_warnings.push(format!("Backup staging cleanup could not finish: {error}")),
+                        }
+                        if let Ok(entries) = fs::read_dir(&paths.data_dir) {
+                            for e in entries.flatten() {
+                                let p = e.path();
+                                let Ok(meta) = fs::symlink_metadata(&p) else {
+                                    continue;
+                                };
+                                if meta.file_type().is_symlink() || !meta.is_dir() {
+                                    continue;
+                                }
+                                let n = e.file_name().to_string_lossy().to_string();
+                                if n.starts_with(".cloud-staging-") || n.starts_with(".cloud-restore-stage-")
+                                {
+                                    let _ = fs::remove_dir_all(&p);
+                                }
+                            }
+                        }
+                        let _ = ex.release();
+                        DatasetLock::shared(&paths.data_dir)?
+                    }
+                    Err(_) => DatasetLock::shared(&paths.data_dir)?,
+                },
+                Err(e) => return Err(e),
+            };
+        }
         match opened {
             Ok(mut conn) => {
                 run_migrations(&mut conn, &paths.db_path, &paths.backups_dir)?;
-                seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH)?;
+                let seed = conn.transaction()?;
+                seed_defaults(&seed, DEFAULT_BOOTSTRAP_ARGON2_HASH)?;
+                seed.commit()?;
                 mark_initialized(&initialized_marker)?;
 
                 match reconcile_attachments(&conn, &paths) {
@@ -322,18 +368,21 @@ impl AppState {
                     Err(e) => startup_warnings.push(format!("Attachment reconciliation warning: {e}")),
                 }
 
-                if let Err(err) = crate::services::labour::reconcile_and_prune_attendance_retention(&mut conn) {
-                    let warn = format!("Attendance retention cleanup could not complete: {err}");
-                    let _ = crate::services::labour::set_retention_warning(&conn, Some(&warn));
-                    startup_warnings.push(warn);
-                }
-
-                if let Err(err) = crate::services::housekeeping::run_automatic_housekeeping(&conn, &paths) {
-                    startup_warnings.push(format!("Automatic housekeeping warning: {err}"));
-                }
-
-                if let Err(err) = crate::services::ledger::purge_expired_entry_activity_if_needed(&conn) {
-                    startup_warnings.push(format!("Entry metadata cleanup warning: {err}"));
+                // The desktop scheduler already runs these jobs after opening
+                // the window. Attachment and interrupted-restore recovery stay
+                // synchronous because they establish a usable dataset.
+                if !defer_scheduled_work {
+                    if let Err(err) = crate::services::labour::reconcile_and_prune_attendance_retention(&mut conn) {
+                        let warn = format!("Attendance retention cleanup could not complete: {err}");
+                        let _ = crate::services::labour::set_retention_warning(&conn, Some(&warn));
+                        startup_warnings.push(warn);
+                    }
+                    if let Err(err) = crate::services::housekeeping::run_automatic_housekeeping(&conn, &paths) {
+                        startup_warnings.push(format!("Automatic housekeeping warning: {err}"));
+                    }
+                    if let Err(err) = crate::services::ledger::purge_expired_entry_activity_if_needed(&conn) {
+                        startup_warnings.push(format!("Entry metadata cleanup warning: {err}"));
+                    }
                 }
 
                 active_conn = Some(conn);
@@ -350,41 +399,6 @@ impl AppState {
             Err(e) => return Err(e),
         }
 
-        let cleanup_exclusive = match dataset_lock.release() {
-            Ok(()) => match DatasetLock::exclusive(&paths.data_dir) {
-                Ok(ex) => {
-                    if let Ok(cleaned) = backup::cleanup_orphaned_staging_dirs(&paths) {
-                        if cleaned > 0 {
-                            tracing::info!(
-                                "Removed {cleaned} orphaned backup staging directory(ies) at startup"
-                            );
-                        }
-                    }
-                    if let Ok(entries) = fs::read_dir(&paths.data_dir) {
-                        for e in entries.flatten() {
-                            let p = e.path();
-                            let Ok(meta) = fs::symlink_metadata(&p) else {
-                                continue;
-                            };
-                            if meta.file_type().is_symlink() || !meta.is_dir() {
-                                continue;
-                            }
-                            let n = e.file_name().to_string_lossy().to_string();
-                            if n.starts_with(".cloud-staging-") || n.starts_with(".cloud-restore-stage-")
-                            {
-                                let _ = fs::remove_dir_all(&p);
-                            }
-                        }
-                    }
-                    let _ = ex.release();
-                    DatasetLock::shared(&paths.data_dir)?
-                }
-                Err(_) => DatasetLock::shared(&paths.data_dir)?,
-            },
-            Err(e) => return Err(e),
-        };
-        dataset_lock = cleanup_exclusive;
-
         Ok(Self {
             paths,
             conn: Mutex::new(active_conn),
@@ -397,6 +411,7 @@ impl AppState {
             backup_lock: Mutex::new(()),
             cloud_sync_lock: Mutex::new(()),
             maintenance_lock: Mutex::new(()),
+            pending_maintenance_worker: Mutex::new(()),
             export_lock: Mutex::new(()),
             secrets,
             db_integrity_ok: Mutex::new(db_integrity_ok),
@@ -573,7 +588,7 @@ impl AppState {
         let Ok(_maint_guard) = self.maintenance_lock.try_lock() else {
             return;
         };
-        let Ok(_bkp_guard) = self.backup_lock.lock() else {
+        let Ok(_bkp_guard) = self.backup_lock.try_lock() else {
             return;
         };
         if !self.db_integrity_ok.lock().map(|g| *g).unwrap_or(false) {
@@ -684,6 +699,7 @@ impl AppState {
             }
         }
         if let Err(err) = self.with_conn(|conn| {
+            crate::services::ledger::purge_expired_entry_activity_if_needed(conn)?;
             crate::services::housekeeping::run_due_maintenance_tasks(conn, &self.paths)
         }) {
             tracing::warn!("Scheduled maintenance failed and remains due: {err}");
@@ -907,6 +923,7 @@ mod daily_backup_tests {
         let initialize = || AppState::initialize_core(
             workspace.path().to_path_buf(),
             Arc::new(MemorySecretStore::new()),
+            true,
         ).unwrap();
         let state = initialize();
         state.with_conn(|conn| {

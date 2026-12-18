@@ -180,9 +180,6 @@ pub(crate) fn create_backup_with_progress(
     let final_dir = base_dir.join(&backup_id);
 
     crate::db::ensure_real_dir(&temp_dir)?;
-    let cleanup = |dir: &Path| {
-        let _ = fs::remove_dir_all(dir);
-    };
 
     let result = (|| -> AppResult<BackupEntry> {
         let db_dst_path = temp_dir.join("hisab.db");
@@ -281,8 +278,14 @@ pub(crate) fn create_backup_with_progress(
         })
     })();
 
-    if result.is_err() {
-        cleanup(&temp_dir);
+    if let Err(error) = &result {
+        if let Err(cleanup_error) = fs::remove_dir_all(&temp_dir) {
+            if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                return Err(AppError::Storage(format!(
+                    "{error}. Unpublished backup staging could not be removed: {cleanup_error}"
+                )));
+            }
+        }
     }
     result
 }
@@ -1342,42 +1345,147 @@ pub fn replace_local_backups_with_sanitized(
     conn: &Connection,
     paths: &DbPaths,
 ) -> AppResult<SanitizedLocalBackupResult> {
-    let entry = create_backup(conn, paths, None, "sanitized")?;
-    let cleanup_generation: i64 = conn
-        .query_row(
-            "SELECT value FROM app_metadata WHERE key = 'cleanup_generation'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+    replace_sanitized_local_backup(conn, paths, None)
+}
 
-    let mut removed_local_backups = 0usize;
-    let mut removed_pre_restores = 0usize;
-    if let Ok(entries) = fs::read_dir(&paths.backups_dir) {
-        for item in entries.flatten() {
-            let p = item.path();
-            let name = item.file_name().to_string_lossy().to_string();
-            if name == entry.backup_id {
+pub(crate) fn resume_sanitized_local_backup(
+    conn: &Connection,
+    paths: &DbPaths,
+    generation: i64,
+) -> AppResult<SanitizedLocalBackupResult> {
+    replace_sanitized_local_backup(conn, paths, Some(generation))
+}
+
+fn replace_sanitized_local_backup(
+    conn: &Connection,
+    paths: &DbPaths,
+    expected_generation: Option<i64>,
+) -> AppResult<SanitizedLocalBackupResult> {
+    require_no_pending_restore(&paths.data_dir)?;
+    let mut replacement = None;
+    if let (Some(generation), true) = (expected_generation, paths.backups_dir.try_exists()?) {
+        for directory in fs::read_dir(&paths.backups_dir)? {
+            let directory = directory?;
+            let path = directory.path();
+            if !directory.file_name().to_string_lossy().starts_with("hisab_backup_")
+                || regular_directory(&path).is_err()
+            {
                 continue;
             }
-            if name.starts_with("hisab_backup_") {
-                if fs::remove_dir_all(&p).is_ok() {
-                    removed_local_backups += 1;
-                }
-            } else if name.starts_with("pre_restore_") {
-                if fs::remove_dir_all(&p).is_ok() {
-                    removed_pre_restores += 1;
+            if let Ok(manifest) = read_manifest(&path) {
+                if manifest.label == "sanitized" && manifest.cleanup_generation == generation
+                    && directory.file_name() == std::ffi::OsStr::new(&manifest.backup_id)
+                    && verify_backup_candidate_for_retention(&path).is_some()
+                {
+                    replacement = Some(manifest);
+                    break;
                 }
             }
         }
     }
+    let replacement = match replacement {
+        Some(manifest) => manifest,
+        None => {
+            let entry = create_backup(conn, paths, None, "sanitized")?;
+            read_manifest(Path::new(&entry.path))?
+        }
+    };
+    if expected_generation.is_some_and(|expected| expected != replacement.cleanup_generation) {
+        return Err(AppError::Conflict(
+            "Cleanup generation changed before sanitized backup replacement".into(),
+        ));
+    }
+    let canonical_root = validate_managed_backups_root(paths)?.ok_or_else(|| {
+        AppError::Storage("Managed backup folder disappeared after snapshot publication".into())
+    })?;
+
+    let mut removed_local_backups = 0usize;
+    let mut removed_pre_restores = 0usize;
+    let mut pending = 0usize;
+    for item in fs::read_dir(&paths.backups_dir)? {
+        let item = item?;
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        if name == replacement.backup_id {
+            continue;
+        }
+        let (prefix, removed) = if name.starts_with("hisab_backup_") {
+            ("hisab_backup_", &mut removed_local_backups)
+        } else if name.starts_with("pre_restore_") {
+            ("pre_restore_", &mut removed_pre_restores)
+        } else {
+            continue;
+        };
+        let metadata = fs::symlink_metadata(item.path())?;
+        if !crate::db::is_symlink_or_reparse(&metadata)
+            && safe_remove_managed_dir(&canonical_root, &item.path(), prefix)
+        {
+            *removed += 1;
+        } else {
+            pending += 1;
+        }
+    }
+    if pending > 0 {
+        return Err(AppError::Storage(format!(
+            "Sanitized backup was published, but {pending} older managed backup location(s) remain"
+        )));
+    }
 
     Ok(SanitizedLocalBackupResult {
-        new_backup_id: entry.backup_id,
+        new_backup_id: replacement.backup_id,
         removed_local_backups,
         removed_pre_restores,
-        cleanup_generation,
+        cleanup_generation: replacement.cleanup_generation,
     })
+}
+
+#[cfg(test)]
+mod sanitized_replacement_tests {
+    use super::*;
+
+    #[test]
+    fn resumes_pruning_only_after_a_verified_replacement_exists() {
+        let workspace = tempfile::tempdir().unwrap();
+        let paths = DbPaths::from_data_dir(workspace.path().to_path_buf()).unwrap();
+        let mut conn = crate::db::open_connection(&paths.db_path).unwrap();
+        crate::db::run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
+        conn.execute(
+            "INSERT INTO app_metadata (key, value) VALUES ('qa_deleted_record', 'synthetic')",
+            [],
+        ).unwrap();
+        let previous = create_backup(&conn, &paths, None, "previous").unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('cleanup_generation', '2')",
+            [],
+        ).unwrap();
+        conn.execute("DELETE FROM app_metadata WHERE key = 'qa_deleted_record'", []).unwrap();
+        let replacement = create_backup(&conn, &paths, None, "sanitized").unwrap();
+        let blocked = paths.backups_dir.join("pre_restore_unexpected_file");
+        fs::write(&blocked, b"preserve this file").unwrap();
+
+        let error = resume_sanitized_local_backup(&conn, &paths, 2).unwrap_err();
+        assert!(error.to_string().contains("older managed backup location"));
+        assert!(blocked.is_file());
+        assert!(!Path::new(&previous.path).exists());
+        assert!(Path::new(&replacement.path).is_dir());
+
+        fs::rename(&blocked, paths.backups_dir.join("preserved-note")).unwrap();
+        let retry = resume_sanitized_local_backup(&conn, &paths, 2).unwrap();
+        assert_eq!(retry.new_backup_id, replacement.backup_id);
+        assert_eq!(retry.cleanup_generation, 2);
+        assert_eq!(list_backups(&paths, None).unwrap().len(), 1);
+
+        let restore_root = tempfile::tempdir().unwrap();
+        let restore_paths = DbPaths::from_data_dir(restore_root.path().to_path_buf()).unwrap();
+        validate_and_restore_backup(&restore_paths, Path::new(&replacement.path)).unwrap();
+        let restored = crate::db::open_existing_connection(&restore_paths.db_path).unwrap();
+        let deleted: bool = restored.query_row(
+            "SELECT EXISTS (SELECT 1 FROM app_metadata WHERE key = 'qa_deleted_record')",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(!deleted);
+        assert_eq!(crate::services::data_management::get_cleanup_generation(&restored), 2);
+        assert!(verify_foreign_keys(&restored).unwrap());
+    }
 }

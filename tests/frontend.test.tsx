@@ -60,6 +60,7 @@ let authStatusOverride: Record<string, unknown> | null = null;
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
+  isTauri: () => false,
   Channel: class {
     constructor(readonly onmessage: (stage: string) => void) {}
   },
@@ -244,6 +245,11 @@ function installDefaultInvokeMocks() {
           limit: 50,
           totalPages: 1,
         });
+      case "cmd_get_customer_workspace":
+        return Promise.all([
+          invokeMock("cmd_get_customer_detail"),
+          invokeMock("cmd_list_transactions"),
+        ]).then(([detail, ledger]) => ({ detail, ledger }));
       case "cmd_get_customer_detail":
         return Promise.resolve({
           customer: {
@@ -633,7 +639,8 @@ function installDefaultInvokeMocks() {
         });
       }
       case "cmd_get_analysis":
-        return Promise.resolve({
+      case "cmd_get_analysis_overview": {
+        const analysis = {
           startDate: "2026-04-01",
           endDate: "2026-12-04",
           profitAndLoss: {
@@ -700,7 +707,14 @@ function installDefaultInvokeMocks() {
             totalAdvancePaise: 10000,
             totalDuePaise: 63000,
           },
+        };
+        return Promise.resolve(cmd === "cmd_get_analysis" ? analysis : {
+          profitAndLoss: analysis.profitAndLoss,
+          netCashFlowPaise: analysis.cashFlow.netCashFlowPaise,
+          totalReceivablesPaise: analysis.totalReceivablesPaise,
+          totalPayablesPaise: analysis.totalPayablesPaise,
         });
+      }
       case "cmd_get_trial_balance":
         return Promise.resolve({
           asOfDate: "2026-12-04",
@@ -1272,6 +1286,24 @@ describe("Hisab primary pages render & core interactions", () => {
     await waitFor(() => {
       expect(screen.getByText(/do not have a recorded unit cost/i)).toBeInTheDocument();
     });
+  });
+
+  it("shows a Trial Balance error without hiding Business Overview and retries the check", async () => {
+    const baseImpl = invokeMock.getMockImplementation()!;
+    let attempts = 0;
+    invokeMock.mockImplementation(async (command: string, args: unknown) => {
+      if (command === "cmd_get_trial_balance" && ++attempts === 1) {
+        throw new Error("Trial Balance read failed");
+      }
+      return baseImpl(command, args);
+    });
+
+    wrap(<AnalyticsPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Business Overview" }));
+    expect(await screen.findByText("Net Revenue")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Trial Balance read failed");
+    fireEvent.click(screen.getByRole("button", { name: "Retry Trial Balance" }));
+    expect(await screen.findByText(/^Balanced \(/)).toBeInTheDocument();
   });
 
   it("renders Business Settings with profile, backups, cloud backup cards, and diagnostics", async () => {
@@ -1864,7 +1896,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     fireEvent.change(periodSelect, { target: { value: "this_year" } });
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith(
-        "cmd_get_analysis",
+        "cmd_get_analysis_overview",
         expect.objectContaining({
           filter: expect.objectContaining({
             startDate: expect.stringMatching(/^\d{4}-01-01$/),
@@ -1909,7 +1941,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
   it("AnalyticsPage omits 'Sales + Recoveries', shows Sales Returns breakdown, and marks incomplete profit", async () => {
     const baseImpl = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (cmd: string, args: unknown) => {
-      if (cmd === "cmd_get_analysis") {
+      if (cmd === "cmd_get_analysis" || cmd === "cmd_get_analysis_overview") {
         return {
           startDate: "2026-04-01",
           endDate: "2027-03-31",
@@ -1945,6 +1977,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
             netCashFlowPaise: 27_000_000,
             methodsBreakdown: [],
           },
+          netCashFlowPaise: 27_000_000,
           totalReceivablesPaise: 20_000_000,
           totalPayablesPaise: 0,
           netOutstandingPaise: 20_000_000,
@@ -2318,12 +2351,12 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     expect(await screen.findByText("Total sales · Last 10 years")).toBeInTheDocument();
     expect(screen.getByText("₹45K")).toBeInTheDocument();
 
-    // Switching to Business Overview brings back period filter and runs cmd_get_analysis
+    // The overview loads its own totals and checks Trial Balance independently.
     fireEvent.click(screen.getByRole("tab", { name: "Business Overview" }));
     expect(await screen.findByLabelText("Analysis period")).toBeInTheDocument();
-    await waitFor(() =>
-      expect(invokeMock.mock.calls.some((c) => c[0] === "cmd_get_analysis")).toBe(true),
-    );
+    expect(await screen.findByText(/^Balanced \(/)).toBeInTheDocument();
+    expect(invokeMock.mock.calls.some(([command]) => command === "cmd_get_analysis_overview")).toBe(true);
+    expect(invokeMock.mock.calls.some(([command]) => command === "cmd_get_analysis")).toBe(false);
 
     // Negative net sales & zero-sales periods render safely in fresh Sales Trends view
     const baseImpl = invokeMock.getMockImplementation()!;

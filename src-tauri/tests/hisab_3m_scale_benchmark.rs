@@ -824,6 +824,36 @@ fn register_search_and_payment_queries_preserve_legacy_results() {
                 }
             }
         }
+        // Method changes must constrain both the indexed page and its totals.
+        // Alternate values on the same connection to cover cache isolation.
+        conn.execute("UPDATE transactions SET notes='unique receipt marker', payment_method='cash' WHERE id='sc-00000006'", [])?;
+        for method in ["bank", "cash", " CASH ", "all", "bank"] {
+            let filter = TransactionFilter {
+                search: Some("unique receipt marker".into()),
+                payment_method: Some(method.into()),
+                include_reversed: Some(false),
+                ..Default::default()
+            };
+            let result = ledger::list_payments_with_summary(conn, &filter)?;
+            let expected = ledger::list_transactions(conn, &TransactionFilter {
+                category: Some("PAYMENT_OR_INLINE".into()), ..filter.clone()
+            })?;
+            assert_eq!(result.total, expected.total, "method {method}");
+            assert_eq!(result.data.iter().map(|row| &row.id).collect::<Vec<_>>(),
+                       expected.data.iter().map(|row| &row.id).collect::<Vec<_>>());
+            let (receipts, disbursements) = expected.data.iter().fold((0, 0), |(receipts, disbursements), row| {
+                let amount = if row.category == "PAYMENT" { row.amount_paise } else { row.paid_amount_paise };
+                if (row.category == "PAYMENT" && row.transaction_type == "received")
+                    || (row.category == "SALE" && row.transaction_type == "sent") {
+                    (receipts + amount, disbursements)
+                } else {
+                    (receipts, disbursements + amount)
+                }
+            });
+            assert_eq!(result.summary.total_receipts_paise, receipts);
+            assert_eq!(result.summary.total_disbursements_paise, disbursements);
+            assert_eq!(result.total, if method == "bank" { 0 } else { 1 });
+        }
         let filter=TransactionFilter {include_reversed:Some(false),limit:Some(15),..Default::default()};
         let first=ledger::list_payments_with_summary(conn,&filter)?;
         assert_eq!(first.total,61);
