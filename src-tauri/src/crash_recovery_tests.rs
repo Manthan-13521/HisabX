@@ -471,6 +471,7 @@ fn prior_schema(paths: &DbPaths) {
     // Reconstruct the v17 schema in a disposable populated database.
     let conn = db::open_existing_connection(&paths.db_path).unwrap();
     conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    conn.execute_batch(include_str!("../tests/fixtures/drop_v22_financial_daily_totals.sql")).unwrap();
     conn.execute_batch(include_str!("../tests/fixtures/drop_v20_search_projections.sql")).unwrap();
     let triggers = conn.prepare(
         "SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'cleanup_revision_%'",
