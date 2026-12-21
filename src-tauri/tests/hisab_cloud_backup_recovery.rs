@@ -922,12 +922,19 @@ fn independent_provider_failures_quota_corrupt_auth_and_pending_recovery_preserv
         g.drive_fail_mode = None;
         g.drive_refresh_should_fail = false;
     }
-    let st1 = Arc::clone(&state);
-    let st2 = Arc::clone(&state);
-    let t1 = thread::spawn(move || sync::run_cloud_sync(&st1, true, None, "concurrent_1").unwrap());
-    let t2 = thread::spawn(move || sync::run_cloud_sync(&st2, true, None, "concurrent_2").unwrap());
-    t1.join().unwrap();
-    t2.join().unwrap();
+    // Occupy the gate deterministically so a duplicate must fail before packaging.
+    let active = state.cloud_sync_lock.lock().unwrap();
+    let other = Arc::clone(&state);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let duplicate = thread::spawn(move || {
+        let result = sync::run_cloud_sync(&other, true, None, "manual");
+        tx.send(result.map(|_| ()).map_err(|err| err.to_string())).unwrap();
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    drop(active);
+    duplicate.join().unwrap();
+    assert!(result.unwrap().unwrap_err().contains("already running"));
+    sync::run_cloud_sync(&state, true, None, "manual").unwrap();
     let final_ov = sync::get_cloud_overview(&state).unwrap();
     assert_eq!(final_ov.google_drive.active_backup_count, 2);
     assert_eq!(final_ov.cloudflare_r2.active_backup_count, 2);

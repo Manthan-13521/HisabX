@@ -46,7 +46,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupManifest {
     pub format_version: u32,
@@ -203,6 +203,7 @@ pub(crate) fn create_backup_with_progress(
             dst_conn.execute("DELETE FROM auth_sessions", [])?;
             dst_conn.execute("DELETE FROM attachments WHERE status = 'STAGING'", [])?;
             phase("Checking snapshot integrity");
+            dst_conn.execute_batch("PRAGMA cache_size=-131072;")?;
             verify_db_integrity(&dst_conn)?;
             let generation = crate::services::data_management::get_cleanup_generation(&dst_conn);
             (committed_backup_attachments(&dst_conn)?, generation)
@@ -1042,7 +1043,7 @@ fn check_receipt(path: &Path, attachment: &BackupAttachmentEntry) -> AppResult<(
     Ok(())
 }
 
-fn verify_snapshot(db: &Path, manifest: &BackupManifest) -> AppResult<()> {
+fn verify_snapshot_bytes(db: &Path, manifest: &BackupManifest) -> AppResult<()> {
     if regular_file(db)?.len() != manifest.db_size_bytes || sha256_file(db)? != manifest.db_sha256 {
         return Err(AppError::Validation("Backup database checksum verification failed".into()));
     }
@@ -1053,12 +1054,14 @@ fn verify_snapshot(db: &Path, manifest: &BackupManifest) -> AppResult<()> {
             return Err(AppError::Validation("Unexpected sidecar in the restore snapshot".into()));
         }
     }
-    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    verify_snapshot_rows(&conn, manifest)
+    Ok(())
 }
 
-fn verify_snapshot_rows(conn: &Connection, manifest: &BackupManifest) -> AppResult<()> {
+fn verify_snapshot_rows(conn: &Connection, manifest: &BackupManifest, phase: &dyn Fn(&'static str)) -> AppResult<()> {
+    phase("Checking SQLite integrity");
+    conn.execute_batch("PRAGMA cache_size=-131072;")?;
     verify_db_integrity(conn)?;
+    phase("Checking foreign keys");
     if !verify_foreign_keys(conn)? {
         return Err(AppError::Validation("Backup failed foreign-key integrity check".into()));
     }
@@ -1130,9 +1133,12 @@ pub(crate) fn prepare_restore(
     };
     let incoming_total = manifest.db_size_bytes.saturating_add(restore_att_bytes);
     let current_db_total = crate::services::housekeeping::estimate_db_with_wal_bytes(&paths.db_path);
-    // Staging + pre-restore safety snapshot on data_dir volume.
+    // Only the private cloud extraction is consumed. Local backup folders stay immutable.
+    let move_extraction = cloud_business_id.is_some();
+    let staging_bytes = if move_extraction { restore_att_bytes } else { incoming_total };
     let needed_restore_bytes = incoming_total
-        .saturating_mul(2)
+        .saturating_add(staging_bytes)
+        .saturating_add(crate::services::housekeeping::dir_size_bytes(&paths.objects_dir))
         .saturating_add(current_db_total)
         .saturating_add(16 * 1024 * 1024);
     crate::services::housekeeping::ensure_disk_space(
@@ -1147,7 +1153,14 @@ pub(crate) fn prepare_restore(
     {
         let db = preparing.join("hisab.db");
         phase("Staging the incoming database");
-        copy_flushed(&folder.join("hisab.db"), &db)?;
+        let source = folder.join("hisab.db");
+        if move_extraction {
+            regular_file(&source)?;
+            File::options().write(true).open(&source)?.sync_all()?;
+            flushed_rename(&source, &db)?;
+        } else {
+            copy_flushed(&source, &db)?;
+        }
         phase("Verifying incoming checksum and SQLite integrity");
         if regular_file(&db)?.len() != manifest.db_size_bytes || sha256_file(&db)? != manifest.db_sha256 {
             return Err(AppError::Validation("Backup database checksum verification failed".into()));
@@ -1155,7 +1168,7 @@ pub(crate) fn prepare_restore(
         {
             let mut conn = Connection::open(&db)?;
             conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
-            verify_snapshot_rows(&conn, &manifest)?;
+            verify_snapshot_rows(&conn, &manifest, phase)?;
             if let Some(business_id) = cloud_business_id {
                 use crate::services::data_management::get_cleanup_generation;
                 if crate::db::get_db_instance_id(&conn)? != business_id
@@ -1166,6 +1179,7 @@ pub(crate) fn prepare_restore(
                     ));
                 }
             }
+            phase("Checking schema and applying migrations");
             let version = crate::db::run_migrations(&mut conn, &db, &paths.backups_dir)?;
             if version != crate::db::SCHEMA_VERSION {
                 return Err(AppError::Validation("Backup schema is newer than this Hisab release".into()));
@@ -1176,10 +1190,13 @@ pub(crate) fn prepare_restore(
         File::options().write(true).open(&db)?.sync_all()?;
         phase("Sealing the recovery snapshot");
         manifest.db_size_bytes = regular_file(&db)?.len();
-        manifest.db_sha256 = sha256_file(&db)?;
-        verify_snapshot_rows(&Connection::open_with_flags(
-            &db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?, &manifest)?;
+        let digest = sha256_file(&db)?;
+        // Session cleanup and migrations may change pages. Revalidate any changed image.
+        if digest != manifest.db_sha256 {
+            manifest.db_sha256 = digest;
+            let sealed = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            verify_snapshot_rows(&sealed, &manifest, phase)?;
+        }
         if manifest.attachments_included {
             let attachments = preparing.join("attachments");
             fs::create_dir(&attachments)?;
@@ -1229,22 +1246,27 @@ pub(crate) fn publish_restore(
     let needed = staged.incoming_bytes.max(staged.manifest.db_size_bytes)
         .saturating_add(current_bytes).saturating_add(16 * 1024 * 1024);
     crate::services::housekeeping::ensure_disk_space(&paths.data_dir, needed, "publishing restore")?;
+    if read_manifest(staged.directory.path())? != staged.manifest {
+        return Err(AppError::Validation("Restore manifest changed during preparation".into()));
+    }
+    verify_snapshot_bytes(&staged.directory.path().join("hisab.db"), &staged.manifest)?;
     phase("Preserving the current workspace");
     let pre = preserve_original(paths)?;
     restore_transition("before-publish");
     flushed_rename(staged.directory.path(), &paths.data_dir.join(PENDING))?;
     restore_transition("after-publish");
-    recover_pending_restore_with_progress(paths, phase)?;
+    recover_pending_restore_with_progress(paths, Some(&staged.manifest), phase)?;
     Ok(pre)
 }
 
 /// Replay never consumes the published snapshot. The desktop holds the exclusive dataset lock.
 pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
-    recover_pending_restore_with_progress(paths, &|_| {})
+    recover_pending_restore_with_progress(paths, None, &|_| {})
 }
 
 fn recover_pending_restore_with_progress(
     paths: &DbPaths,
+    verified: Option<&BackupManifest>,
     phase: &dyn Fn(&'static str),
 ) -> AppResult<()> {
     if !restore_pending(&paths.data_dir)? {
@@ -1255,7 +1277,17 @@ fn recover_pending_restore_with_progress(
         let manifest = read_manifest(&pending)?;
         let db = pending.join("hisab.db");
         phase("Verifying the published recovery snapshot");
-        verify_snapshot(&db, &manifest)?;
+        verify_snapshot_bytes(&db, &manifest)?;
+        // Only the current process can attest to the previously checked bytes.
+        // After a crash the durable manifest alone is never a verification token.
+        if let Some(seal) = verified {
+            if seal != &manifest {
+                return Err(AppError::Validation("Published restore manifest changed".into()));
+            }
+        } else {
+            let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            verify_snapshot_rows(&conn, &manifest, phase)?;
+        }
         if manifest.attachments_included {
             let attachments = pending.join("attachments");
             for att in &manifest.attachments {
@@ -1273,6 +1305,8 @@ fn recover_pending_restore_with_progress(
         fs::create_dir(&install)?;
         let new_db = install.join("hisab.db");
         copy_flushed(&db, &new_db)?;
+        phase("Checking installation copy before replacement");
+        verify_snapshot_bytes(&new_db, &manifest)?;
         restore_transition("after-staging-database");
         if manifest.attachments_included {
             let attachments = pending.join("attachments");
@@ -1303,7 +1337,7 @@ fn recover_pending_restore_with_progress(
         flushed_rename(&new_db, &paths.db_path)?;
         restore_transition("after-database-replacement");
         phase("Verifying the installed database");
-        verify_snapshot(&paths.db_path, &manifest)?;
+        verify_snapshot_bytes(&paths.db_path, &manifest)?;
         if manifest.attachments_included {
             for att in &manifest.attachments {
                 check_receipt(&receipt_path(&paths.attachments_dir, &att.relative_path, false)?, att)?;
@@ -1442,6 +1476,22 @@ fn replace_sanitized_local_backup(
 #[cfg(test)]
 mod sanitized_replacement_tests {
     use super::*;
+
+    #[test]
+    fn restore_rejects_changed_seal_before_installation() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = DbPaths::from_data_dir(root.path().to_owned()).unwrap();
+        let mut conn = crate::db::open_connection(&paths.db_path).unwrap();
+        crate::db::run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
+        let entry = create_backup(&conn, &paths, None, "source").unwrap();
+        drop(conn);
+        let staged = prepare_restore(&paths, Path::new(&entry.path), None, &|_| {}).unwrap();
+        let mut changed = staged.manifest.clone();
+        changed.cleanup_generation += 1;
+        fs::write(staged.directory.path().join("manifest.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(publish_restore(&paths, staged, None, &|_| {}).is_err());
+        assert!(!restore_pending(&paths.data_dir).unwrap());
+    }
 
     #[test]
     fn resumes_pruning_only_after_a_verified_replacement_exists() {

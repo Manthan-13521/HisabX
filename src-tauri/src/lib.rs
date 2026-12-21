@@ -2227,13 +2227,21 @@ pub fn run() {
             #[cfg(feature = "qa-instrumentation")]
             qa_trace::initialize(&data_dir)?;
             let backend_started = std::time::Instant::now();
-            let state = AppState::initialize_for_desktop(data_dir.clone()).map_err(|e| {
+            let mut state = AppState::initialize_for_desktop(data_dir.clone()).map_err(|e| {
                 single_instance::append_startup_log(
                     Some(&data_dir),
                     &format!("AppState::initialize failed: {e}"),
                 );
                 format!("Failed to initialize backend state: {e}")
             })?;
+            let progress_app = app.handle().clone();
+            state.cloud_progress = Some(Box::new(move |operation, phase| {
+                if let Err(error) = progress_app.emit("hisab-cloud-progress", serde_json::json!({
+                    "operation": operation, "phase": phase
+                })) {
+                    tracing::debug!(%error, "Cloud phase could not be delivered");
+                }
+            }));
             let backend_ms = backend_started.elapsed().as_millis();
             app.manage(state);
             app.manage(command_dispatch::CommandDispatch::new()?);

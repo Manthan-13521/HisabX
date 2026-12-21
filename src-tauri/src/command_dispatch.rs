@@ -51,7 +51,16 @@ impl Worker {
     }
 }
 
+struct ActiveTransfer(Arc<AtomicBool>);
+
+impl Drop for ActiveTransfer {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) struct CommandDispatch {
+    transfer_active: Arc<AtomicBool>,
     lanes: Mutex<Option<[Worker; 8]>>,
     latest_searches: Mutex<[Option<Arc<AtomicBool>>; 4]>,
 }
@@ -59,6 +68,7 @@ pub(crate) struct CommandDispatch {
 impl CommandDispatch {
     pub(crate) fn new() -> std::io::Result<Self> {
         Ok(Self {
+            transfer_active: Arc::new(AtomicBool::new(false)),
             latest_searches: Mutex::new([None, None, None, None]),
             lanes: Mutex::new(Some([
                 Worker::new("hisab-commands", 16)?,
@@ -79,6 +89,20 @@ impl CommandDispatch {
         handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool,
     ) {
         let command = invoke.message.command().to_owned();
+        // Reject duplicate transfers before they can queue behind the maintenance worker.
+        let transfer = match command.as_str() {
+            "cmd_run_cloud_backup_now" | "cmd_restore_from_cloud" | "cmd_login_restore_from_cloud"
+            | "cmd_create_backup" | "cmd_validate_and_restore_backup" => {
+                if self.transfer_active.swap(true, Ordering::AcqRel) {
+                    invoke.resolver.reject(crate::AppError::Conflict(
+                        "A backup or restore is already in progress.".into(),
+                    ).to_ipc_string());
+                    return;
+                }
+                Some(ActiveTransfer(self.transfer_active.clone()))
+            }
+            _ => None,
+        };
         let lane = match command.as_str() {
             "cmd_list_customers" | "cmd_get_customer_detail" | "cmd_get_customer_workspace"
             | "cmd_get_entry_activity" | "cmd_get_maintenance_status" => 1,
@@ -139,6 +163,7 @@ impl CommandDispatch {
                 let accepted = lanes[lane].try_submit(Box::new(move || {
                     #[cfg(feature = "qa-instrumentation")]
                     let started = std::time::Instant::now();
+                    let _transfer = transfer;
                     #[cfg(feature = "qa-instrumentation")]
                     crate::qa_trace::event(serde_json::json!({
                         "kind":"ipc_started", "command":command, "queue_us":queued.elapsed().as_micros()

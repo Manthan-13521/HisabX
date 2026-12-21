@@ -1,3 +1,4 @@
+import { useCloudPhase } from "./useCloudPhase";
 import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -230,6 +231,8 @@ export function CloudBackupSection() {
     onError: (e) => toast.error(parseIpcError(e)),
   });
 
+  const backupPhase = useCloudPhase("backup");
+  const backingUp = backupNowMut.isPending || Boolean(backupPhase);
   const gd = overview?.googleDrive;
   const r2 = overview?.cloudflareR2;
   const anyConnected = Boolean(gd?.connected || r2?.connected);
@@ -252,19 +255,20 @@ export function CloudBackupSection() {
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            disabled={backupNowMut.isPending || !anyConnected}
+            disabled={backingUp || !anyConnected}
             onClick={() => backupNowMut.mutate()}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-brand text-white text-xs font-semibold disabled:opacity-50"
           >
-            {backupNowMut.isPending ? (
+            {backingUp ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : (
               <CloudUpload className="w-3.5 h-3.5" />
             )}
-            {backupNowMut.isPending ? "Encrypting & Uploading..." : "Back Up Now"}
+            {backingUp ? backupPhase || "Preparing backup…" : "Back Up Now"}
           </button>
           <button
             type="button"
+            disabled={backingUp}
             onClick={() => setRecoveryModalOpen(true)}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-surface-hover text-xs font-semibold"
           >

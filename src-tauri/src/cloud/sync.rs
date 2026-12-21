@@ -976,16 +976,41 @@ fn provider_needs_sync(
 }
 
 /// Core independent dual-cloud backup + verification + 2-count rotation coordinator.
+struct CloudProgress<'a> {
+    state: &'a AppState,
+    operation: &'static str,
+}
+
+impl CloudProgress<'_> {
+    fn report(&self, phase: &'static str) {
+        if let Some(emit) = &self.state.cloud_progress {
+            emit(self.operation, phase);
+        }
+    }
+}
+
+impl Drop for CloudProgress<'_> {
+    fn drop(&mut self) {
+        self.report("");
+    }
+}
+
+fn begin_cloud_operation(state: &AppState) -> AppResult<std::sync::MutexGuard<'_, ()>> {
+    state.cloud_sync_lock.try_lock().map_err(|error| match error {
+        std::sync::TryLockError::WouldBlock => AppError::Conflict(
+            "A cloud backup or restore is already running. Wait for it to finish.".into(),
+        ),
+        std::sync::TryLockError::Poisoned(_) => AppError::Internal("Cloud sync lock poisoned".into()),
+    })
+}
+
 pub fn run_cloud_sync(
     state: &AppState,
     force_manual: bool,
     providers_filter: Option<Vec<CloudProviderKind>>,
     trigger_reason: &str,
 ) -> AppResult<CloudSyncRunResult> {
-    let _sync_guard = state
-        .cloud_sync_lock
-        .lock()
-        .map_err(|_| AppError::Internal("Cloud sync lock poisoned".into()))?;
+    let _sync_guard = begin_cloud_operation(state)?;
 
     let (gd_san_pending, r2_san_pending) = state
         .with_conn(|conn| {
@@ -1118,6 +1143,8 @@ fn run_cloud_sync_locked(
 
     let mut recovery_password = zeroize::Zeroizing::new(recovery_password);
 
+    let progress = CloudProgress { state, operation: "backup" };
+    progress.report("Preparing cloud backup");
     // Keep the snapshot and existing local recovery generations stable during packaging.
     let stage_dir = state
         .paths
@@ -1131,22 +1158,17 @@ fn run_cloud_sync_locked(
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         let _ = ro_conn.busy_timeout(std::time::Duration::from_millis(5000));
-        let local_entry = if settings.include_attachments {
-            backup::create_backup(
-                &ro_conn,
-                &state.paths,
-                None,
-                if force_manual { "cloud" } else { "cloud_auto" },
-            )?
-        } else {
-            backup::create_backup_with_options(
-                &ro_conn,
-                &state.paths,
-                Some(&stage_dir),
-                if force_manual { "cloud_db" } else { "cloud_auto_db" },
-                false,
-            )?
+        let (destination, label) = match (settings.include_attachments, force_manual) {
+            (true, true) => (None, "cloud"),
+            (true, false) => (None, "cloud_auto"),
+            (false, true) => (Some(stage_dir.as_path()), "cloud_db"),
+            (false, false) => (Some(stage_dir.as_path()), "cloud_auto_db"),
         };
+        let local_entry = backup::create_backup_with_progress(
+            &ro_conn, &state.paths, destination, label, settings.include_attachments,
+            &|stage| progress.report(stage),
+        )?;
+        progress.report("Compressing and encrypting backup");
         let remote_name = format!("{}.hisab.enc", local_entry.backup_id);
         let enc_path = stage_dir.join(&remote_name);
         let enc_result = encrypt_backup_folder_to_file_with_options(
@@ -1180,6 +1202,7 @@ fn run_cloud_sync_locked(
     };
 
     let gd_outcome = if run_gd {
+        progress.report("Uploading and verifying Google Drive backup");
         Some(sync_single_google_drive(
             state,
             &settings,
@@ -1202,6 +1225,7 @@ fn run_cloud_sync_locked(
     };
 
     let r2_outcome = if run_r2 {
+        progress.report("Uploading and verifying R2 backup");
         Some(sync_single_r2(
             state,
             &settings,
@@ -1697,6 +1721,7 @@ pub fn restore_from_cloud_backup(
         ));
     }
 
+    let _sync_guard = begin_cloud_operation(state)?;
     // Use a fresh provider listing instead of trusting the UI's backup metadata.
     match provider {
         CloudProviderKind::GoogleDrive => {
@@ -1754,6 +1779,7 @@ fn restore_listed_cloud_backup(
         .ok_or_else(|| AppError::Conflict(
             "This cloud backup is no longer available as a verified backup. Refresh the backup list.".into(),
         ))?;
+    let progress = CloudProgress { state, operation: "restore" };
     let stage = state.paths.data_dir.join(format!(".cloud-restore-stage-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&stage)?;
     let result = (|| {
@@ -1762,7 +1788,13 @@ fn restore_listed_cloud_backup(
                 return Err(AppError::Validation("Provider could not verify the cloud backup".into()));
             }
             let archive = stage.join("downloaded.hisab.enc");
+            crate::services::housekeeping::ensure_disk_space(
+                &stage, entry.ciphertext_size_bytes.saturating_add(entry.plaintext_size_bytes),
+                "downloading and extracting cloud backup",
+            )?;
+            progress.report("Downloading and verifying encrypted backup");
             download(entry, &archive)?;
+            progress.report("Decrypting and extracting backup");
             let header = decrypt_backup_file_to_folder(&archive, recovery_password.trim(), extracted)?;
             fs::remove_file(archive)?;
             if header.business_id != entry.business_id || header.backup_id != entry.backup_id {
@@ -1793,7 +1825,7 @@ fn restore_listed_cloud_backup(
             }
             fs::remove_dir_all(&comparison)?;
         }
-        state.restore_from_cloud_backup_folder(&extracted, &selected.business_id)
+        state.restore_from_cloud_backup_folder(&extracted, &selected.business_id, &|stage| progress.report(stage))
             .map(|pre_dir| pre_dir.to_string_lossy().into_owned())
     })();
     let _ = fs::remove_dir_all(&stage);

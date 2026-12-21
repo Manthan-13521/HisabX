@@ -238,6 +238,7 @@ pub struct AppState {
     ledger_conn: Mutex<Option<Connection>>,
     report_conn: Mutex<Option<Connection>>,
     pub backup_lock: Mutex<()>,
+    pub(crate) cloud_progress: Option<Box<dyn Fn(&str, &str) + Send + Sync>>,
     pub cloud_sync_lock: Mutex<()>,
     pub maintenance_lock: Mutex<()>,
     pub(crate) pending_maintenance_worker: Mutex<()>,
@@ -409,6 +410,7 @@ impl AppState {
             ledger_conn: Mutex::new(None),
             report_conn: Mutex::new(None),
             backup_lock: Mutex::new(()),
+            cloud_progress: None,
             cloud_sync_lock: Mutex::new(()),
             maintenance_lock: Mutex::new(()),
             pending_maintenance_worker: Mutex::new(()),
@@ -799,8 +801,9 @@ impl AppState {
         &self,
         backup_folder: &Path,
         business_id: &str,
+        phase: &dyn Fn(&'static str),
     ) -> AppResult<PathBuf> {
-        self.restore_backup_folder(backup_folder, Some(business_id), &|_| {})
+        self.restore_backup_folder(backup_folder, Some(business_id), phase)
     }
 
     fn restore_backup_folder(
@@ -809,10 +812,13 @@ impl AppState {
         cloud_business_id: Option<&str>,
         phase: &dyn Fn(&'static str),
     ) -> AppResult<PathBuf> {
-        let _maint_guard = self
-            .maintenance_lock
-            .lock()
-            .map_err(|_| AppError::Internal("Maintenance lock poisoned".into()))?;
+        // Cloud restore already owns the sync gate. Never wait in reverse lock order.
+        let _maint_guard = self.maintenance_lock.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => AppError::Conflict(
+                "Maintenance is running. Retry restoration after it completes.".into(),
+            ),
+            std::sync::TryLockError::Poisoned(_) => AppError::Internal("Maintenance lock poisoned".into()),
+        })?;
         let _bkp_guard = self
             .backup_lock
             .lock()

@@ -1,3 +1,4 @@
+import { useCloudPhase } from "./useCloudPhase";
 import { useState, type FormEvent } from "react";
 import { CloudDownload, KeyRound, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
 import toast from "react-hot-toast";
@@ -65,6 +66,7 @@ export function CloudRecoveryModal({
   const [recoveryPassword, setRecoveryPassword] = useState("");
   const [localPin, setLocalPin] = useState("");
   const [confirmText, setConfirmText] = useState("");
+  const restorePhase = useCloudPhase("restore");
   const [restoring, setRestoring] = useState(false);
 
   const buildR2Override = () =>
@@ -443,7 +445,7 @@ export function CloudRecoveryModal({
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-semibold disabled:opacity-50"
           >
             {restoring && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            {restoring ? "Downloading & Decrypting..." : "Restore from Cloud"}
+            {restoring ? restorePhase || "Preparing restore…" : "Restore from Cloud"}
           </button>
         </div>
       </form>
