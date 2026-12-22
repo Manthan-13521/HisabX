@@ -39,6 +39,9 @@ zeroize = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 rust_xlsxwriter = "=0.100.0"
 pdf-writer = "0.15"
+rustybuzz = "0.20"
+subsetter = { version = "0.2", default-features = false }
+unicode-segmentation = "1"
 base64 = "0.22"
 tar = "0.4"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

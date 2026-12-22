@@ -440,7 +440,7 @@ fn register_downloads_cover_filtered_records_beyond_screen_page_limits() {
                 continue;
             }
         };
-        let document = String::from_utf8_lossy(&bytes);
+        let document = extract_pdf_joined_text(&bytes);
         assert_eq!(document.matches(marker).count(), count, "{name} dropped or repeated data");
     }
 }
@@ -723,30 +723,22 @@ fn extract_xlsx_text(xlsx_bytes: &[u8]) -> String {
 
 fn extract_pdf_joined_text(pdf_bytes: &[u8]) -> String {
     let raw = String::from_utf8_lossy(pdf_bytes);
+    // Read the writer's uncompressed marked runs and WinAnsi Tj operators.
+    // Do not mistake embedded binary font programs for literal PDF strings.
     let mut out = Vec::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'(' {
-            i += 1;
-            let mut cur = String::new();
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    cur.push(bytes[i + 1] as char);
-                    i += 2;
-                } else if bytes[i] == b')' {
-                    i += 1;
-                    break;
-                } else {
-                    cur.push(bytes[i] as char);
-                    i += 1;
-                }
-            }
-            if !cur.trim().is_empty() {
-                out.push(cur);
-            }
-        } else {
-            i += 1;
+    let mut marked = false;
+    for line in raw.lines().map(str::trim) {
+        if line == "EMC" { marked = false; continue; }
+        if line.starts_with("/ActualText ") { marked = true; }
+        else if marked { continue; }
+        if let Some(hex) = line.strip_prefix("/ActualText <FEFF").or_else(|| line.strip_prefix("/Title <FEFF")).and_then(|s| s.strip_suffix('>')) {
+            let units = hex.as_bytes().chunks_exact(4).map(|part|
+                u16::from_str_radix(std::str::from_utf8(part).unwrap(),16).unwrap()
+            ).collect::<Vec<_>>();
+            out.push(String::from_utf16(&units).unwrap());
+        } else if let Some(literal) = line.strip_prefix("/ActualText (").or_else(|| line.strip_prefix("/Title (")).and_then(|s| s.strip_suffix(')'))
+            .or_else(|| line.strip_prefix('(').and_then(|s| s.strip_suffix(") Tj"))) {
+            out.push(literal.replace(r"\(", "(").replace(r"\)", ")"));
         }
     }
     out.join(" ")
@@ -816,7 +808,7 @@ fn customer_statement_includes_polite_balance_settlement_note_for_all_states_and
                 },
             )?;
             let txt_rec = extract_pdf_joined_text(&decode(&pdf_rec));
-            assert!(txt_rec.contains("Dear Manthan, we kindly request you to settle the outstanding balance of Rs. 50,000.00 at your convenience. Thank you for your continued business."));
+            assert!(txt_rec.contains("Dear Manthan, we kindly request you to settle the outstanding balance of ₹50,000.00 at your convenience. Thank you for your continued business."));
             let xlsx_rec = customer_export::export_customer_history_xlsx(
                 conn,
                 &CustomerHistoryExportFilter {
@@ -892,7 +884,7 @@ fn customer_statement_includes_polite_balance_settlement_note_for_all_states_and
                 },
             )?;
             let txt_pay = extract_pdf_joined_text(&decode(&pdf_pay));
-            assert!(txt_pay.contains("Dear Manthan, your account reflects a balance of Rs. 50,000.00 payable to you. Thank you for your continued trust and support."));
+            assert!(txt_pay.contains("Dear Manthan, your account reflects a balance of ₹50,000.00 payable to you. Thank you for your continued trust and support."));
             let xlsx_pay = customer_export::export_customer_history_xlsx(
                 conn,
                 &CustomerHistoryExportFilter {
@@ -915,7 +907,7 @@ fn customer_statement_includes_polite_balance_settlement_note_for_all_states_and
                 },
             )?;
             let txt_period = extract_pdf_joined_text(&decode(&pdf_period));
-            assert!(txt_period.contains("settle the outstanding balance of Rs. 50,000.00"));
+            assert!(txt_period.contains("settle the outstanding balance of ₹50,000.00"));
 
             Ok(())
         })

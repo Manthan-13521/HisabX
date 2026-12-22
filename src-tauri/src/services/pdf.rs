@@ -4,6 +4,8 @@
 //! millimeter geometry, built-in `Helvetica` / `Helvetica-Bold` (`WinAnsiEncoding`)
 //! typography, and deterministic multi-page output matching AquaSync.
 
+mod indic;
+use unicode_segmentation::UnicodeSegmentation;
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 
 const MM_TO_PT: f32 = 72.0 / 25.4;
@@ -55,6 +57,7 @@ const BOLD_WIDTHS: [u16; 224] = [
 ];
 
 pub(crate) fn text_width(font: PdfFont, size: f32, text: &str) -> f32 {
+    if needs_shaping(text) { return indic::layout(None,size,text,0.0,0.0); }
     let safe = sanitize_pdf_text(text);
     let widths = match font {
         PdfFont::Regular => &HELVETICA_WIDTHS,
@@ -91,13 +94,13 @@ pub(crate) fn wrap_text(font: PdfFont, size: f32, width: f32, text: &str) -> Vec
                 used += word_width;
                 continue;
             }
-            for ch in word.chars() {
-                let advance = text_width(font, size, ch.encode_utf8(&mut [0; 4]));
+            for ch in word.graphemes(true) {
+                let advance = text_width(font, size, ch);
                 if !line.is_empty() && used + advance > width {
                     lines.push(std::mem::take(&mut line));
                     used = 0.0;
                 }
-                line.push(ch);
+                line.push_str(ch);
                 used += advance;
             }
         }
@@ -108,18 +111,30 @@ pub(crate) fn wrap_text(font: PdfFont, size: f32, width: f32, text: &str) -> Vec
     lines
 }
 
+fn needs_shaping(text: &str) -> bool {
+    !text.is_ascii() && text.chars().any(|c| c as u32 > 255)
+}
+
 pub struct PdfLayer {
+    used: indic::Inventory,
     content: Content,
 }
 
 impl PdfLayer {
     pub fn new() -> Self {
         Self {
+            used: Default::default(),
             content: Content::new(),
         }
     }
 
     pub fn write_text(&mut self, font: PdfFont, size: f32, x_mm: f32, y_mm: f32, text: &str) {
+        if needs_shaping(text) {
+
+            indic::layout(Some(self), size,text,x_mm,y_mm);
+
+            return;
+        }
         let safe = sanitize_pdf_text(text);
         let bytes: Vec<u8> = safe.chars().map(|ch| ch as u8).collect();
         self.content
@@ -216,6 +231,12 @@ impl PdfLayer {
         gray: f32,
         text: &str,
     ) {
+        if needs_shaping(text) {
+            self.content.save_state().set_fill_gray(gray);
+            indic::layout(Some(self), size,text,x_mm,y_mm);
+            self.content.restore_state();
+            return;
+        }
         let safe = sanitize_pdf_text(text);
         let bytes: Vec<u8> = safe.chars().map(|ch| ch as u8).collect();
         self.content
@@ -242,6 +263,12 @@ impl PdfLayer {
         rgb: [f32; 3],
         text: &str,
     ) {
+        if needs_shaping(text) {
+            self.content.save_state().set_fill_rgb(rgb[0], rgb[1], rgb[2]);
+            indic::layout(Some(self), size,text,x_mm,y_mm);
+            self.content.restore_state();
+            return;
+        }
         let safe = sanitize_pdf_text(text);
         let bytes: Vec<u8> = safe.chars().map(|ch| ch as u8).collect();
         self.content
@@ -437,7 +464,7 @@ impl PdfDoc {
             (210.0, 297.0)
         };
         Self {
-            title: sanitize_pdf_text(&title.into()),
+            title: title.into(),
             pages: Vec::new(),
             width,
             height,
@@ -446,11 +473,11 @@ impl PdfDoc {
 
     pub fn finish_page_and_next(&mut self, layer: PdfLayer) -> PdfLayer {
         self.pages.push(layer.content.finish().to_vec());
-        PdfLayer::new()
+        PdfLayer { used:layer.used, content:Content::new() }
     }
 
     pub fn finish(mut self, last_layer: PdfLayer) -> Vec<u8> {
-        self.pages.push(last_layer.content.finish().to_vec());
+        let used = self.finish_page_and_next(last_layer).used;
 
         let mut alloc = Ref::new(1);
         let catalog_id = alloc.bump();
@@ -472,6 +499,7 @@ impl PdfDoc {
             .base_font(Name(b"Helvetica-Bold"))
             .encoding_predefined(Name(b"WinAnsiEncoding"));
 
+        let embedded = indic::embed(&mut pdf, &mut alloc, used);
         let mut page_ids = Vec::with_capacity(self.pages.len());
         for stream_bytes in &self.pages {
             let page_id = alloc.bump();
@@ -489,7 +517,7 @@ impl PdfDoc {
             page.contents(content_id);
             page.resources()
                 .fonts()
-                .pairs([(Name(b"F1"), font_reg_id), (Name(b"F2"), font_bold_id)]);
+                .pairs([(Name(b"F1"), font_reg_id), (Name(b"F2"), font_bold_id)].into_iter().chain(embedded.iter().copied()));
             page.finish();
 
             pdf.stream(content_id, stream_bytes);
@@ -545,6 +573,7 @@ mod tests {
         layer = doc.finish_page_and_next(layer);
         layer.write_text(PdfFont::Regular, 10.0, 14.0, 280.0, "Page 2 continuation");
 
+        layer.write_text(PdfFont::Regular, 10.0, 14.0, 260.0, "£10");
         let bytes = doc.finish(layer);
         let text = String::from_utf8_lossy(&bytes);
         assert!(bytes.starts_with(b"%PDF-1."));
@@ -558,4 +587,18 @@ mod tests {
         // Non-ASCII WinAnsi string is emitted cleanly as PDF hex literal with byte 0xA3 ('£') + "10"
         assert!(text.contains("A33130>") || text.contains("a33130>"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shaped_indic_inventory() {
+    let mut layer = PdfLayer::new();
+    for (i,t) in ["Hindi हिन्दी ₹236.00", "मराठी", "ગુજરાતી", "తెలుగు", "தமிழ்", "বাংলা", "ಕನ್ನಡ"].iter().enumerate() {
+        layer.write_text(PdfFont::Regular,14.,15.,260.-i as f32*12.,t);
+        assert!(text_width(PdfFont::Regular,14.,t)>0.);
+    }
+    assert_eq!(layer.used.len(),7);
+    for glyphs in layer.used.values() { assert!(glyphs.glyphs.iter().all(|g|g.0!=0)); }
+    let bytes=PdfDoc::new("Test").finish(layer);
+    assert!(String::from_utf8_lossy(&bytes).contains("/ActualText"));
 }
