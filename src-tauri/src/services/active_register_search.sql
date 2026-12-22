@@ -50,13 +50,22 @@ hits(id) AS (
     WHERE LOWER(i.name) LIKE ?1
     UNION ALL
     SELECT t.id
-    FROM (SELECT 1 WHERE ?3 LIMIT 1) multiword
+    FROM (SELECT 1 WHERE ?3 = 1 LIMIT 1) multiword
     CROSS JOIN transactions t INDEXED BY idx_tx_reference_narrow
     WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL' AND (INSTR(t.reference_no, ' ') > 0 OR LENGTH(LOWER(t.reference_no)) >= 20)
       AND LOWER(t.reference_no) LIKE ?1
     UNION ALL
     SELECT t.id
-    FROM (SELECT 1 WHERE NOT ?3 LIMIT 1) single_word
+    FROM (SELECT phrase FROM register_search_trigram
+          WHERE ?3 = 0 AND phrase LIKE ?1) f
+    CROSS JOIN transactions t INDEXED BY idx_tx_duplicate_reference
+        ON LOWER(t.reference_no) = f.phrase
+    WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL' AND t.reference_no != ''
+      AND LOWER(t.reference_no) LIKE ?1
+    UNION ALL
+    -- A short literal or wildcard-only pattern cannot use trigram matching.
+    SELECT t.id
+    FROM (SELECT 1 WHERE ?3 = 2 LIMIT 1) short_pattern
     CROSS JOIN transactions t INDEXED BY idx_tx_duplicate_reference
     WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL' AND t.reference_no != ''
       AND LOWER(t.reference_no) LIKE ?1

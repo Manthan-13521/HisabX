@@ -1275,6 +1275,10 @@ fn active_search_page(
     let folded = term.to_lowercase();
     let narrow_reference = folded.contains(' ')
         || (!folded.contains(['%', '_']) && folded.chars().count() >= 20);
+    // Parameter 3 selects exactly one reference source in active_register_search.sql.
+    let reference_source = if narrow_reference { 1 }
+        else if folded.split(['%', '_']).any(|part| part.chars().count() >= 3) { 0 }
+        else { 2 };
     let pattern = format!("%{folded}%");
     let limit = filter.limit.unwrap_or(50).clamp(1, 200);
     let reg_kind: u8 = match register {
@@ -1296,7 +1300,7 @@ fn active_search_page(
     let binds = [
         SqlValue::Text(pattern),
         SqlValue::Integer(limit),
-        SqlValue::Integer(i64::from(narrow_reference)),
+        SqlValue::Integer(reference_source),
         payment_method.map(SqlValue::Text).unwrap_or(SqlValue::Null),
     ];
     let parameter_count = statement.parameter_count();

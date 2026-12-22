@@ -182,6 +182,16 @@ mod tests {
         ).unwrap();
         let verify = |conn: &Connection| {
             for term in ["alpha", "Alp_a", "alpha%shop", "Šhop", "šhop", "#19", "a", "%", "missing!"] {
+                let payment_filter = TransactionFilter {
+                    category: Some("PAYMENT_OR_INLINE".into()), include_reversed: Some(false),
+                    search: Some(term.into()), limit: Some(200), ..Default::default()
+                };
+                let oracle = ledger::list_transactions(conn, &payment_filter).unwrap();
+                let payments = ledger::list_payments_with_summary(conn, &payment_filter).unwrap();
+                let exported = ledger::payments_register_for_export(conn, &payment_filter).unwrap();
+                let ids = |rows: &[crate::models::TransactionRecord]| rows.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+                assert_eq!(ids(&payments.data), ids(&oracle.data), "{term}");
+                assert_eq!(ids(&exported.data), ids(&oracle.data), "{term}");
                 for (sort_by, dir) in [(None, "asc"), (None, "desc"), (Some("amount"), "asc"), (Some("amount"), "desc")] {
                     let filter = TransactionFilter {
                         category: Some("SALE".into()), include_reversed: Some(false),
