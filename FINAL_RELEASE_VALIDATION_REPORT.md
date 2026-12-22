@@ -1958,3 +1958,90 @@ All six displayed dashboard totals matched. Independent reconciliation resumed a
 | **Total** | **2476.890 (41m 16.890s)** |
 
 High impact remains. Copy time decreased from 268.860s to 145.476s on different profiles, but the integrity phase increased from 1,702.231s to 1,949.695s. From 06:39:59.982 to 07:12:08.402 UTC, Hisab accrued 674.1875 CPU seconds and 59,363,442,688 logical read bytes with only 24,720 bytes written. More than 11 database volumes of reads during a single check. The larger cache did not demonstrate a backup speedup. Cold storage, caching and ARM emulation were not isolated. No evidence attributes the delay to Drive. No fast-check substitution, skipped verification or increased timeout. Lifetime observed peak working set 368,844,800 bytes. Free space fell to 1.207 GB during upload and returned to 2.237 GB. Keep recovery copies and add headroom before more large operations. No unrestricted release, signature, native AMD64, or post-restart key persistence claim.
+
+## 65. Final backup investigation and performance inventory
+
+### Scope and timing conventions
+
+Windows results below are installed x64 on Windows 11 ARM under UTM unless indicated. No native AMD64 timing is inferred. Times are milliseconds unless a unit is given. A dash means no comparable observation. First use means the first recorded action in that process, without purging OS caches. Status applies only to the named measurements. Composite form workflows, headings and storage are not individual latency passes. Missing coverage stays open.
+
+Evidence key uses the numbered sections above. A = §49 installed follow-up, I = §65 99267e9, B = §52 v20, C = §53 3dd646a, D = §§54–58 installed cleanup candidates, E = §§59–60 schema 22, F = §61 66af935, G = §63 a9b49fd, H = §64 1dabb46. The earlier evidence remains tied to its own binaries. M means the synthetic 3M series, with counts changing through controlled cleanup. H has 2,973,972 active postings. S denotes separate small synthetic profiles. Ordinary target 500, unlock and cold PDF 600, Entry and Payments party/wildcard 650. Bulk operations use separate targets.
+
+| # | Operation | Previous | Latest observed | First / repeat | During backup | Data, build and evidence | Target | Status and correctness boundary |
+|---|---|---|---|---|---|---|---|---|
+|1|Install and first startup|—|Installer matched, empty profile opened|— / —|—|S H|3 s startup|UNMEASURED. Installation duration unavailable. B upgrade 462.226 s includes migration|
+|2|Normal startup and unlock|1,586 / 483 D|2,731 / 552 E, 3,654 / 310 I|new process / —|—|M E I|3 s / 600|FAIL latest observed startup, PASS unlock. See harness scope below|
+|3|Dashboard metrics|—|483 from unlock to first populated card D|— / —|—|M D|500|UNMEASURED for all metrics|
+|4|Customer and supplier directory|§48 stalled|373 first customer page|373 / —|—|M A|500|PASS for customer page. Supplier-only timing unavailable|
+|5|Customer detail and ledger|1,071 v19|180 DOM, 300 visible|180 / 28|—|M B|500|PASS. Five cards and ledger rows|
+|6|Create and edit customer|—|641 create with search, 539 edit with search|— / —|—|S D §57 manual-acceptance.jsonl|500 per action|UNMEASURED individually. Opening receivable preserved|
+|7|Add Sale and Product Received|1,071 busy, 754 idle|129 sale after 4,006 records|693 / 129 distinct sale E|278 sale E|M E|500|PASS latest sale, earlier miss retained. Posted once. Receipt of goods unmeasured|
+|8|Receive and give payment|226 received B|266 received E, 148 given B|— / —|168 received E|M B E|500|PASS measured postings. Zero drift|
+|9|Returns and adjustments|—|286 adjustment|— / —|—|M B|500|PASS adjustment. Return timing unmeasured|
+|10|Edit and reverse|—|392 payment edit, 263 reversal|— / —|—|M B|500|PASS measured pair. Reconciliation in §52|
+|11|Receipt upload, preview and download|—|Two restored files matched|— / —|—|M H|500 interactive|UNMEASURED for individual controls|
+|12|Entry Day and Week|217 entry D|197 entry E, 539 combined toggle and sort D|— / —|—|M D E, module-controls.jsonl|650|PASS visible postings. Separate Week latency unavailable|
+|13|Sales and Payments registers|—|Matching results in rows below|— / —|—|M C F|500|UNMEASURED initial full registers|
+|14|Search, filters, sorting, paging|846 broad Sales, 85.004 s amount sort, bank 13,292|Sales rows 370–475, sort 75|Sales 370 / 121, sort 75 / 7|Notes 162, bank 124, cash 49|M C F|500, 650 exceptions|PASS listed searches. First-page IDs and totals matched. Next/Prev exercised without separate timing|
+|15|Invoice and PDF|—|Linked sale preview without reposting|— / —|—|M E|500 / 600 cold|UNMEASURED final creation and PDF|
+|16|Analysis and Sales Trends|~71 s prior report|299 ordinary Trends, Overview 81|post-migration Overview 803 / 9|—|M E|500 ordinary|PASS ordinary route. Migration separated|
+|17|P&L, Cash Flow, Trial Balance|unfinished Trial Balance|81 Trial Balance tab|post-migration 981 / 9|—|M E|500 ordinary|PASS balanced Trial Balance. 8e6c102 Cash Flow 47, P&L visible after 10 s wait expired, exact time unavailable|
+|18|GST and other reports|—|Tax mode controls only|— / —|—|D §54|500 interactive|UNMEASURED for report completion|
+|19|Customer PDF and XLSX|1,985 / 336 B|563 / 241|PDF 563, 289 separate parties / 199|—|M C|600 cold PDF, 500 others|PASS. PDF bytes and 28,053 normalized cells matched|
+|20|Register PDF and XLSX|—|Expense PDF 366, XLSX 442|— / —|—|S D §57 manual-acceptance.jsonl|600 cold PDF, 500 ordinary|PASS expense files and signatures. Sales and Payments exports unmeasured|
+|21|Downloads Manager|—|137 dropdown navigation|— / —|—|D scale-controls.jsonl|500|PASS opening only. Expense publications verified separately|
+|22|Carry Forward|209.758 s §55|11.301 s accepted §56, 32.245 s §58|preview 528 for 4,001 / —|—|M D|600 preview, accepted execution|PASS accepted case. 4,000 rows, unchanged due|
+|23|Delete before date|55.227 s §55|29.153 s accepted §56, 39.688 s §58|preview 487 for 1,990 / —|—|M D|600 preview, accepted execution|PASS accepted case. 2,040 archived, 1,960 retained, zero drift|
+|24|Background maintenance|—|Generation 7 completed|— / —|278 sale, 168 receipt|M E|500 concurrent|PASS concurrent commits. Whole maintenance duration unmeasured|
+|25|Local backup and restore|B 1,378.701 s / 3,495.384 s|I backup 18m 42.112s, E restore 81m 10.916s|— / —|Calculator 131|M B E I|30 min restore|FAIL historical local time. Exact journal and FK checks passed. H cloud recovery separate|
+|26|Google Drive backup and restore|G restore 33m 49.684s|H 41m 16.890s / 29m 16.568s|— / —|—|M G H|<15 / <30 min|FAIL backup, PASS recovery. 35 tables and both files matched|
+|27|R2 backup and restore|—|4.68 s fresh restore|— / —|—|§33 live 25,207,240-byte archive, earlier build|30 min restore|UNMEASURED at M scale. Small restore succeeded|
+|28|Compression, encryption and verification|G 208.6 s combined, 1,702.231 s check|H 218.048 s combined, 1,949.695 s check|— / —|—|M G H|within 15 min backup|FAIL total. Verified encrypted publication|
+|29|System Health and integrity|Settings refresh harness timed out|I refresh 91, H restore integrity 1,099.185 s|— / —|—|M D H|500 refresh, integrity part of recovery|PASS refresh Healthy, 2,973,972 records. Integrity passed|
+|30|Resources and storage|G peak 408,276,992 bytes|H 5,368,152,064 byte database, 1,031,757,678 byte archive|— / —|H 368,844,800 bytes, I 1,267,625,984 bytes sampled|M G H I v-metrics.csv and rc-local.csv|no numeric limit|UNMEASURED long-term growth. Disk pressure observed|
+
+### 22 December, storage and backup profiling
+
+Read-only original check before recovery cleanup (rc-original.jsonl). Compared with the exact Drive A manifest and independent digests from §64. All 35 table digests and both receipt hashes matched, including 2,973,972 transactions, 1,255 customers and 5,950,756 journal lines. Both sides totalled 115,186,630,859 paise. Customer due totalled 57,591,708,491 paise. Zero discrepancy. SQLite integrity returned ok in 1,514.867 s and foreign keys returned zero violations in 96.144 s. This ARM64 Node reader is an independent check, separate from the installed x64 application.
+
+The original and its credentials were left in place. Previous cloud A was independently restored twice, and the last known listing also contained B. The older migration profile differed in last_auto_backup_at. Its financial and receipt data matched. Removed that profile and its launcher, NewB, redundant local cloud snapshots and obsolete QA builds. Archived stage and resource logs before cleanup. No remote deletion requested. Hisab rotates the third managed backup per business, so a fresh upload requires a separate empty QA account. The original daily snapshot and the separate sanitized generation are retained pending proof of redundancy.
+
+**High impact, backup verification.** In src-tauri/src/backup.rs, create_backup_with_progress checks the standalone private destination once after releasing the source read transaction. No second full check was found on this path. A read-only x64 diagnostic linked with the same bundled SQLite 3.54.1 library verified the SHA-256-matched B snapshot. It counted SQLite file reads without logging contents. Out of 7,821,471 4 KiB reads, 6,511,104 returned to pages already read. Only 84,875 immediately followed the preceding page. The 1 GiB diagnostic finished in 812.937 s with 194.812 s user CPU and 162.781 s kernel CPU. The first 700,000 reads had zero repeats. The later scattered index checks dominate rereads. The diagnostic read about 32 GB compared with §64's 59.36 GB process counter over most of the prior phase. These counters differ in scope and cache warmth. They cannot isolate antivirus, storage virtualization or CPU emulation. Evidence in rc-profile.csv and rc-monitor.csv.
+
+Only the private check on Windows snapshots of at least 2 GiB can request a 1 GiB SQLite page cache when both available physical and commit memory reach 2.75 GiB. After the initial candidate observed only 2.77 GiB free, the final budget was graduated from 256 MiB at 2 GiB headroom to 1 GiB at 2.75 GiB. Smaller files or lower headroom keep 256 MiB. This is a per-connection cache suggestion, released before hashing. The memory reading is an admission check, not a reservation. No mapping, second snapshot, parallel archive writer, stale result reuse or shortcut to full verification. The unchanged restore path remains accepted on §64 evidence. SQLite documents [online snapshot semantics](https://www.sqlite.org/backup.html), [index and foreign-key coverage](https://www.sqlite.org/pragma.html#pragma_integrity_check) and [cache limits](https://www.sqlite.org/pragma.html#pragma_cache_size). [Windows mapped file failures](https://learn.microsoft.com/en-us/windows/win32/memory/reading-and-writing-from-a-file-view) and [PostgreSQL backup verification](https://www.postgresql.org/docs/current/app-pgverifybackup.html) informed the decision to retain independent verification and recovery evidence.
+
+Targeted release-mode Rust tests on macOS, isolation on, memory secrets, 64 property cases, one test thread, filters backup / restore / cloud / recovery. Prior §64 candidate logs show 43 passes. Updated library 26, retention 6, isolation and recovery 5, cloud 7, **44 passed**. Includes memory boundaries, interrupted publication and recovery, replay, retention, provider fixtures and R2 parser checks. No live R2 or physical interruption claim.
+
+### Installed candidate 99267e9
+
+Unsigned Windows x64 NSIS 1.0.0, [code CI passed](https://github.com/Manthan-13521/HisabX/actions/runs/51013404729). Local directory HisabX-1.0.0-rc.20261222. SHA256SUMS.txt rechecked. Installer SHA-256 `cb2087dc6fbfe80e1d0f7a8708127ac39384e085ff6fd145e55b7279c6a1de81`. NSIS returned 0 and installed payload matched independently extracted SHA-256 `ad14981a00a725ce7e04ac081fba139a2782e806e9b39915f5fbacd26771d55e`. The 44 targeted tests passed on the final change. No change to restore, UI, schema, accounting, cloud requests, encryption or retention.
+
+Playwright used the installed UI on VerifiedB, the already reconciled 3M recovery. Launch through observing Unlock took 3,654 ms including instrumentation attachment. The native app reported 823 ms readiness. Unlock through navigation took 310 ms. The slower first observation does not invalidate the prior §60 run or isolate a startup regression. System Health refresh returned Healthy in 91 ms with two receipts and 2,973,972 financial records. Calculator opened during copy in 131 ms. Concurrency evidence is limited to this interaction and previous §60 posts, not an exhaustive concurrency pass. On intermediate 8e6c102, P&L displayed ₹11,27,35,841.82 less ₹35,78,730.11 = ₹10,91,57,111.71. The fixture lacks cost data. The P&L readiness wait expired before the later visible check. Cash Flow tab rendered in 47 ms.
+
+| Phase, seconds | §64 H installed Drive | I installed manual local |
+|---|---:|---:|
+| Preparation to copy | 18.310 | 0.071 |
+| Snapshot copy | 145.476 | 236.704 |
+| Full SQLite check | 1,949.695 | 841.594 |
+| SHA-256 | 41.259 | 43.060 |
+| Attachment copy through publication start | 0.077 including publication | 0.058 |
+| Publication, retention and visible completion | included above for local portion | 0.625 |
+| Compression and encryption | 218.048 | unmeasured |
+| Upload and Google verification | 102.467 | unmeasured |
+| Final Drive UI observation | 1.558 | unmeasured |
+| Total | 2,476.890 cloud | 1,122.112 local only |
+
+rc-local.jsonl phase boundaries use the UI observer clock and the completion timer starts just before the click. Last interval includes measurement overhead. The installed check fell 56.8% across these runs. Sampled process reads within the check were 31,125,749,984 bytes, versus 59,363,442,688 previously. Timing and working set vary with disk and free memory. This is consistent with fewer repeated disk requests at a higher memory cost. No claim of a controlled cloud-to-cloud comparison. Even local preparation exceeds the 15-minute cloud goal.
+
+Drive OAuth expired without a confirmed separate account. The cached identity still matched the existing QA account with two managed backups. A third upload could delete one automatically, so no new publication, encrypted archive, Drive recovery or cloud timing is claimed. The final manual run used live networking disabled. Previous cloud backups and pilot assets were not modified.
+
+Independent rc-snapshot.jsonl check of hisab_backup_20261222T084119Z_manual passed. Manifest SHA-256 for the database, both attachment checksums and lengths, all 35 table digests, customer total and journal sides matched the original oracle. Zero mismatches, zero paise drift, zero foreign-key violations (17.589 s). The installed app performed full integrity_check before publishing. The independent reader did not duplicate that check. No restore format or verification changes. Removed the temporary VerifiedB profile and local test archive after clean shutdown, empty WAL, independent verification and evidence capture. The Hisab 3M QA shortcut, 5,368,152,064-byte original and installed payload were rechecked. Other uncertain or unique recovery material and validation evidence were retained.
+
+| Free space | Before | After | Net change |
+|---|---:|---:|---:|
+|Mac host, df available KiB|17,454,008|29,789,544|+12,335,536 KiB (12.63 GB)|
+|Windows C, bytes|2,206,683,136|23,841,132,544|+21,634,449,408 (21.63 GB)|
+
+The guest occupies host storage. Do not add these figures. Net space includes VM allocation and unrelated background filesystem changes. No physical disk compaction or reboot was required.
+
+**Development paused at 99267e9. Commercial release NO-GO.** The live separate-account verification and sub-15-minute backup target remain open. Remaining independent gates are native Windows AMD64 acceptance, authorized physical power loss, isolated live Drive quota rejection and recovery, restricted security review, signing and signature verification, uncovered user controls in the table, and controlled business pilot approval. No merge or publication. Check the report-only commit's Actions run separately from the tested code run.
