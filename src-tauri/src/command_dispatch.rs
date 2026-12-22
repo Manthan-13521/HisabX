@@ -103,43 +103,7 @@ impl CommandDispatch {
             }
             _ => None,
         };
-        let lane = match command.as_str() {
-            "cmd_invoice_sale" | "cmd_list_customers" | "cmd_get_customer_detail" | "cmd_get_customer_workspace"
-            | "cmd_get_entry_activity" | "cmd_get_maintenance_status" => 1,
-            "cmd_list_payments" => 3,
-            "cmd_list_sales_register" => 5,
-            "cmd_list_transactions" => 6,
-            "cmd_execute_data_cleanup" => 7,
-            "cmd_analysis_section" | "cmd_get_analysis" | "cmd_get_analysis_overview" | "cmd_get_sales_trends" | "cmd_get_trial_balance"
-            | "cmd_get_profit_and_loss" | "cmd_get_cash_flow"
-            | "cmd_save_and_register_download" | "cmd_preview_data_cleanup"
-            | "cmd_open_downloaded_file" | "cmd_show_downloaded_file_in_folder"
-            | "cmd_copy_downloaded_file_to_clipboard" => 4,
-            command if command.starts_with("cmd_export_") => 4,
-            "cmd_create_backup"
-            | "cmd_list_backups"
-            | "cmd_list_pre_restores"
-            | "cmd_validate_and_restore_backup"
-            | "cmd_run_system_integrity_check"
-            | "cmd_store_attachment_base64"
-            | "cmd_generate_invoice_pdf"
-            | "cmd_generate_linked_invoice_pdf"
-            | "cmd_get_cloud_storage_usage"
-            | "cmd_connect_google_drive"
-            | "cmd_save_and_test_r2"
-            | "cmd_run_cloud_backup_now"
-            | "cmd_discover_cloud_backups"
-            | "cmd_restore_from_cloud"
-            | "cmd_login_connect_google_drive"
-            | "cmd_login_discover_cloud_backups"
-            | "cmd_login_restore_from_cloud"
-            | "cmd_retry_maintenance"
-            | "cmd_clean_unnecessary_files"
-            | "cmd_optimize_database"
-            | "cmd_replace_backups_with_sanitized"
-            | "cmd_run_maintenance_scheduler" => 2,
-            _ => 0,
-        };
+        let lane = command_lane(&command);
         let replace_previous = matches!(
             invoke.message.payload(),
             tauri::ipc::InvokeBody::Json(args) if args.get("replacePrevious").and_then(|v| v.as_bool()) == Some(true)
@@ -248,5 +212,54 @@ mod tests {
         release_tx.send(()).unwrap();
         worker.drain();
         assert_eq!(observed_rx.try_recv(), Ok(()));
+    }
+}
+
+fn command_lane(command: &str) -> usize {
+    match command {
+        "cmd_invoice_sale" | "cmd_list_customers" | "cmd_get_customer_detail" | "cmd_get_customer_workspace"
+        | "cmd_get_entry_activity" | "cmd_get_maintenance_status" => 1,
+        "cmd_list_payments" => 3,
+        "cmd_list_sales_register" => 5,
+        "cmd_list_transactions" => 6,
+        "cmd_execute_data_cleanup" => 7,
+        "cmd_analysis_section" | "cmd_get_analysis" | "cmd_get_analysis_overview" | "cmd_get_sales_trends" | "cmd_get_trial_balance"
+        | "cmd_get_profit_and_loss" | "cmd_get_cash_flow"
+        | "cmd_save_and_register_download" | "cmd_preview_data_cleanup"
+        | "cmd_open_downloaded_file" | "cmd_show_downloaded_file_in_folder"
+        | "cmd_copy_downloaded_file_to_clipboard" => 4,
+        // Issuance uses the authenticated writer and export guard. It must
+        // not queue behind a long-running snapshot or its inventory refresh.
+        "cmd_generate_invoice_pdf" | "cmd_generate_linked_invoice_pdf" | "cmd_get_invoice_pdf" => 4,
+        command if command.starts_with("cmd_export_") => 4,
+        "cmd_create_backup"
+        | "cmd_list_backups"
+        | "cmd_list_pre_restores"
+        | "cmd_validate_and_restore_backup"
+        | "cmd_run_system_integrity_check"
+        | "cmd_store_attachment_base64"
+        | "cmd_get_cloud_storage_usage"
+        | "cmd_connect_google_drive"
+        | "cmd_save_and_test_r2"
+        | "cmd_run_cloud_backup_now"
+        | "cmd_discover_cloud_backups"
+        | "cmd_restore_from_cloud"
+        | "cmd_login_connect_google_drive"
+        | "cmd_login_discover_cloud_backups"
+        | "cmd_login_restore_from_cloud"
+        | "cmd_retry_maintenance"
+        | "cmd_clean_unnecessary_files"
+        | "cmd_optimize_database"
+        | "cmd_replace_backups_with_sanitized"
+        | "cmd_run_maintenance_scheduler" => 2,
+        _ => 0,
+    }
+}
+
+#[test]
+fn invoice_work_is_independent_of_backup_maintenance() {
+    for cmd in ["cmd_generate_invoice_pdf", "cmd_generate_linked_invoice_pdf", "cmd_get_invoice_pdf"] {
+        assert_ne!(command_lane(cmd), command_lane("cmd_create_backup"));
+        assert_eq!(command_lane(cmd), command_lane("cmd_save_and_register_download"));
     }
 }
