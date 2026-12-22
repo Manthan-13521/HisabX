@@ -752,6 +752,12 @@ fn cmd_get_dashboard_stats(
 }
 
 #[tauri::command]
+fn cmd_analysis_section(token: String, filter: DateRangeFilter, section: String, state: tauri::State<AppState>) -> Result<serde_json::Value, String> {
+    state.with_report_reader(&token, |conn| analytics::analysis_section(conn, &filter, &section))
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
 fn cmd_get_analysis(
     token: String,
     filter: Option<DateRangeFilter>,
@@ -1230,8 +1236,7 @@ fn cmd_export_full_json(
         .to_ipc_string());
     };
     state
-        .with_conn(|conn| {
-            auth::require_session(conn, &token)?;
+        .with_report_reader(&token, |conn| {
             housekeeping::ensure_disk_space(
                 &state.paths.data_dir,
                 8 * 1024 * 1024,
@@ -2436,6 +2441,7 @@ pub fn run() {
                 cmd_reverse_labour_payment,
                 cmd_reverse_labour_advance,
                 cmd_get_dashboard_stats,
+                cmd_analysis_section,
                 cmd_get_analysis,
                 cmd_get_analysis_overview,
                 cmd_get_sales_trends,

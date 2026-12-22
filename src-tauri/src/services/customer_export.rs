@@ -239,7 +239,7 @@ fn entry_matches_filters(
     }
     if let Some(ref tt) = filter.transaction_type {
         let t = tt.trim().to_ascii_uppercase();
-        if !t.is_empty() {
+        if !t.is_empty() && t != "ALL" {
             let matches = match t.as_str() {
                 "SENT" | "PRODUCT_SENT" | "SALE_SENT" => category == "SALE" && tx_type == "sent",
                 "RECEIVED" | "PRODUCT_RECEIVED" | "SALE_RECEIVED" => {
@@ -296,6 +296,9 @@ pub(crate) fn build_customer_history_report(
     conn: &Connection,
     filter: &CustomerHistoryExportFilter,
 ) -> AppResult<CustomerHistoryReportData> {
+    super::ledger::build_transaction_where_clause(&crate::models::TransactionFilter {
+        transaction_type: filter.transaction_type.clone(), ..Default::default()
+    })?;
     let cid = filter.customer_id.trim();
     if cid.is_empty() {
         return Err(AppError::Validation("Customer ID is required".into()));

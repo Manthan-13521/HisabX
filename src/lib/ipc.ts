@@ -1526,6 +1526,8 @@ export const ipc = {
   // Dashboard & Analysis
   getDashboardStats: (filter: DateRangeFilter = {}) =>
     authedReadInvoke<DashboardStatsResponse>("cmd_get_dashboard_stats", { filter }),
+  getAnalysisSection: (filter: DateRangeFilter, section: string) =>
+    authedReadInvoke<AnalysisResponse>("cmd_analysis_section", { filter, section }),
   getAnalysis: (filter: DateRangeFilter = {}) =>
     authedReadInvoke<AnalysisResponse>("cmd_get_analysis", { filter }),
   getAnalysisOverview: (filter: DateRangeFilter = {}) =>

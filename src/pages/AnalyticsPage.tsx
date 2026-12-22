@@ -80,20 +80,21 @@ export function AnalyticsPage() {
   const isTrendsTab = activeTab === "trends";
   const isOverview = activeTab === "overview";
 
+  const datesReady = datePreset !== "custom" || (!!customStart && !!customEnd && customStart <= customEnd);
   const analysis = useQuery({
-    queryKey: ["hisab-analysis", dateRange],
-    queryFn: () => ipc.getAnalysis(dateRange),
-    enabled: !isTrendsTab && !isOverview,
+    queryKey: ["hisab-analysis", activeTab, dateRange],
+    queryFn: () => ipc.getAnalysisSection(dateRange, activeTab),
+    enabled: datesReady && !isTrendsTab && !isOverview,
   });
   const overview = useQuery({
     queryKey: ["hisab-analysis", "overview", dateRange],
     queryFn: () => ipc.getAnalysisOverview(dateRange),
-    enabled: isOverview,
+    enabled: datesReady && isOverview,
   });
   const trialBalance = useQuery({
     queryKey: ["hisab-analysis", "trial-balance", dateRange.endDate],
     queryFn: () => ipc.getTrialBalance(dateRange.endDate),
-    enabled: isOverview && overview.isSuccess,
+    enabled: datesReady && isOverview && overview.isSuccess,
     retry: false,
   });
   const { data } = analysis;
@@ -167,13 +168,13 @@ export function AnalyticsPage() {
             </span>
           )}
 
-          <ExportActionButtons
+          {datesReady && <ExportActionButtons
             onExport={(kind) =>
               kind === "xlsx"
                 ? ipc.exportAnalysisXlsx({ section: activeTab, ...dateRange })
                 : ipc.exportAnalysisPdf({ section: activeTab, ...dateRange })
             }
-          />
+          />}
           </div>
         )}
       </div>
@@ -227,7 +228,7 @@ export function AnalyticsPage() {
         <div role="tabpanel" aria-labelledby="tab-trends">
           <SalesTrendsTab />
         </div>
-      ) : report.isError ? (
+      ) : !datesReady ? <p>Choose a valid start and end date.</p> : report.isError ? (
         <div role="alert" className="p-4 text-sm text-rose-500">
           {parseIpcError(report.error)}
           {" "}

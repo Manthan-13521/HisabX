@@ -599,11 +599,11 @@ export function SettingsPage() {
                 }
                 try {
                   await runTrackedExport(
-                    "Full JSON snapshot",
+                    "Business summary and counts (JSON)",
                     () => ipc.exportFullJson(),
                     (r) => r
                   );
-                  toast.success("JSON snapshot exported");
+                  toast.success("Business summary exported");
                 } catch (e) {
                   toast.error(parseIpcError(e));
                 } finally {
@@ -612,7 +612,7 @@ export function SettingsPage() {
               }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-surface-hover text-xs font-medium"
             >
-              <Download className="w-3.5 h-3.5" /> Export Full JSON
+              <Download className="w-3.5 h-3.5" /> Export JSON summary (transaction counts, not a backup)
             </button>
           </div>
 
@@ -635,7 +635,7 @@ export function SettingsPage() {
                     <div className="font-medium truncate">{b.backupId}</div>
                     <div className="text-muted">
                       {formatDateTimeDDMMYYYY(b.createdAt)} • {(b.dbSizeBytes / 1024).toFixed(0)} KB •{" "}
-                      {b.manifestValid ? "Verified" : "Invalid"}
+                      {b.manifestValid ? "Database checksum matched" : "Verification failed"}
                     </div>
                   </div>
                   {b.manifestValid && (

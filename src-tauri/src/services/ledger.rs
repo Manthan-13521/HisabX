@@ -591,21 +591,22 @@ pub fn build_transaction_where_clause(
 
     if let Some(ref tt) = filter.transaction_type {
         match tt.trim().to_lowercase().as_str() {
-            "sent" | "product_sent" => {
+            "sent" | "product_sent" | "sale_sent" => {
                 clauses.push("t.category = 'SALE' AND t.transaction_type = 'sent'".to_string());
             }
-            "received" | "product_received" => {
+            "received" | "product_received" | "sale_received" => {
                 clauses.push("t.category = 'SALE' AND t.transaction_type = 'received'".to_string());
             }
             "payment_received" => {
                 clauses.push("t.category = 'PAYMENT' AND t.transaction_type = 'received'".to_string());
             }
-            "payment_given" | "paid" => {
+            "payment_given" | "payment_paid" | "paid" => {
                 clauses.push("t.category = 'PAYMENT' AND t.transaction_type IN ('paid', 'sent')".to_string());
             }
-            "opening" => clauses.push("t.category = 'OPENING'".to_string()),
+            "opening" | "opening_balance" => clauses.push("t.category = 'OPENING'".to_string()),
             "adjustment" => clauses.push("t.category = 'ADJUSTMENT'".to_string()),
-            _ => {}
+            "" | "all" => (),
+            _ => return Err(AppError::Validation("Unknown transaction type".into())),
         }
     }
 
@@ -853,6 +854,11 @@ fn query_transactions(
     } else {
         transaction_input(filter, prefer_sales_order)?
     };
+    // recent_transactions is the only caller skipping count with a non-empty result.
+    let recent = known_total == Some(0) && matching_ids.is_none()
+        && !filter.include_reversed.unwrap_or(true) && is_date_sort
+        && filter.category.is_none() && filter.customer_id.is_none();
+    let from_sql = if recent { "FROM transactions t INDEXED BY idx_tx_active_all_sort".to_owned() } else { from_sql };
     let total: i64 = if let Some(t) = known_total {
         t
     } else {
@@ -1010,7 +1016,7 @@ fn query_transactions(
              ORDER BY {order_sql}"
         )
     } else {
-        let customer_join = if matching_ids.is_some()
+        let customer_join = if recent || matching_ids.is_some()
             || filter.customer_id.as_deref().is_some_and(|id| !id.trim().is_empty())
         {
             "CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id"
@@ -1190,8 +1196,15 @@ fn active_search_page(
         .map(str::trim)
         .filter(|method| !method.is_empty() && !method.eq_ignore_ascii_case("all"))
         .map(str::to_lowercase);
-    if all_matches
-        || filter.include_reversed.unwrap_or(true)
+    if all_matches {
+        // Reuse only complete bounded result sets. Larger exports use the full SQL path.
+        let mut first = filter.clone();
+        first.page = Some(1);
+        first.limit = Some(200);
+        return Ok(active_search_page(conn, &first, false, register, cache_allowed)?
+            .filter(|page| page.count <= 200));
+    }
+    if filter.include_reversed.unwrap_or(true)
         || filter.only_payments.unwrap_or(false)
         || filter.page.unwrap_or(1) > 1
         || filter.cursor_epoch_ms.is_some()
@@ -2139,5 +2152,19 @@ mod page_hydration_plan_tests {
         assert!(plan.iter().any(|step| step.contains("SEARCH t USING INDEX sqlite_autoindex_transactions_1") || step.contains("SEARCH t USING COVERING INDEX sqlite_autoindex_transactions_1")), "{plan:?}");
         assert!(plan.iter().any(|step| step.contains("SEARCH c USING INDEX sqlite_autoindex_customers_1")), "{plan:?}");
         assert!(!plan.iter().any(|step| step == "SCAN t" || step.starts_with("SCAN t ")), "{plan:?}");
+    }
+}
+
+#[cfg(test)]
+mod filter_contract {
+    use super::*;
+    #[test]
+    fn opening_alias_never_broadens_the_ledger() {
+        let clause = |kind: &str| build_transaction_where_clause(&TransactionFilter {
+            transaction_type: Some(kind.into()), ..Default::default()
+        });
+        assert_eq!(clause("opening").unwrap(), clause("opening_balance").unwrap());
+        assert!(clause("opening_balance").unwrap().0.contains("OPENING"));
+        assert!(clause("unknown_kind").is_err());
     }
 }

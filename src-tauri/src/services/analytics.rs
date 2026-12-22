@@ -157,14 +157,8 @@ fn get_live_party_balances(conn: &Connection) -> AppResult<(i64, i64)> {
     ).map_err(Into::into)
 }
 
-pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<AnalysisResponse> {
-    let (sms, ems) = date_bounds(filter)?;
-    let start = filter.start_date.as_deref();
-    let end = filter.end_date.as_deref();
-    let profit_and_loss = get_profit_and_loss(conn, start, end)?;
-    let cash_flow = get_cash_flow(conn, start, end)?;
-    let (total_receivables_paise, total_payables_paise) = get_live_party_balances(conn)?;
 
+fn balance_rows(conn: &Connection, sms: Option<i64>, ems: Option<i64>) -> AppResult<Vec<CustomerBalancePoint>> {
     // Stream transaction rows once to avoid random table reads for each customer's index range.
     // Combines active transactions with permanent party-wise historical summaries scoped to
     // the requested analysis period so FY / Calendar Year / custom customer & supplier totals remain exact.
@@ -240,6 +234,146 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    Ok(customer_balances)
+}
+
+fn product_rows(conn: &Connection, sms: Option<i64>, ems: Option<i64>) -> AppResult<Vec<ProductStatPoint>> {
+    let mut tx_clauses = vec![
+        "t.is_reversed = 0".to_string(),
+        "t.doc_kind != 'REVERSAL'".to_string(),
+    ];
+    let mut binds: Vec<i64> = Vec::new();
+    if let Some(s) = sms {
+        binds.push(s);
+        tx_clauses.push(format!("t.tx_date_epoch_ms >= ?{}", binds.len()));
+    }
+    if let Some(e) = ems {
+        binds.push(e);
+        tx_clauses.push(format!("t.tx_date_epoch_ms < ?{}", binds.len()));
+    }
+    let tx_access = if binds.is_empty() { "NOT INDEXED" } else { "INDEXED BY idx_tx_date" };
+    let tx_where = tx_clauses.join(" AND ");
+
+    // Net product sales breakdown: active sent minus sales returns, with bill-level discounts
+    // distributed cleanly across each transaction's items so totals reconcile with Net Sales (ex-GST).
+    let mut prod_stmt = conn.prepare(&format!(
+        "SELECT t.id, t.transaction_type, t.subtotal_paise, ti.name,
+                MAX((((ti.qty_milli * ti.price_paise) + 500) / 1000) - ti.discount_paise, 0) AS line_net,
+                ti.qty_milli
+         FROM transactions t {tx_access}
+         CROSS JOIN transaction_items ti INDEXED BY idx_tx_items_tx ON ti.transaction_id = t.id
+         WHERE {tx_where}
+           AND t.category = 'SALE'
+           AND (t.transaction_type = 'sent' OR (t.transaction_type = 'received' AND t.received_kind = 'SALES_RETURN'))
+         ORDER BY t.id ASC, ti.line_order ASC, ti.id ASC"
+    ))?;
+    struct TxItemRow {
+        name: String,
+        line_net: i64,
+        qty_milli: i64,
+    }
+    let mut prod_agg = std::collections::BTreeMap::<String, (String, i64, i64)>::new();
+    let mut accumulate = |sign: i64, tx_subtotal: i64, items: Vec<TxItemRow>| {
+        let lines_sum: i64 = items.iter().map(|i| i.line_net).sum();
+        let mut allocated = 0i64;
+        let len = items.len();
+        for (idx, it) in items.into_iter().enumerate() {
+            let net_rev = if lines_sum <= 0 || tx_subtotal == lines_sum {
+                it.line_net
+            } else if idx + 1 == len {
+                tx_subtotal - allocated
+            } else {
+                let share = ((it.line_net as i128 * tx_subtotal as i128) + (lines_sum as i128 / 2))
+                    / (lines_sum as i128);
+                let share_i64 = share as i64;
+                allocated += share_i64;
+                share_i64
+            };
+            let key = it.name.to_lowercase();
+            let entry = prod_agg
+                .entry(key)
+                .or_insert_with(|| (it.name, 0, 0));
+            entry.1 += sign * net_rev;
+            entry.2 += sign * it.qty_milli;
+        }
+    };
+    // The SQL order groups all lines of one transaction. Round only within that group.
+    let mut current: Option<(String, i64, i64, Vec<TxItemRow>)> = None;
+    for r in prod_stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+        ))
+    })? {
+        let (tx_id, ttype, subtotal_paise, name, line_net, qty_milli) = r?;
+        let sign = if ttype == "received" { -1 } else { 1 };
+        if current.as_ref().is_some_and(|group| group.0 != tx_id) {
+            if let Some((_, direction, subtotal, items)) = current.take() {
+                accumulate(direction, subtotal, items);
+            }
+        }
+        current.get_or_insert_with(|| (tx_id, sign, subtotal_paise, Vec::new())).3.push(
+            TxItemRow { name, line_net, qty_milli }
+        );
+    }
+    if let Some((_, direction, subtotal, items)) = current {
+        accumulate(direction, subtotal, items);
+    }
+    let mut top_products: Vec<ProductStatPoint> = prod_agg
+        .into_values()
+        .filter(|(_, rev, qty)| *rev != 0 || *qty != 0)
+        .map(|(name, total_revenue_paise, total_sold_milli)| ProductStatPoint {
+            name,
+            total_revenue_paise,
+            total_sold_milli,
+        })
+        .collect();
+    top_products.sort_by(|a, b| {
+        b.total_revenue_paise
+            .cmp(&a.total_revenue_paise)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    top_products.truncate(12);
+
+    Ok(top_products)
+}
+
+pub fn analysis_section(conn: &Connection, filter: &DateRangeFilter, section: &str) -> AppResult<serde_json::Value> {
+    let (sms, ems) = date_bounds(filter)?;
+    let start = filter.start_date.as_deref();
+    let end = filter.end_date.as_deref();
+    // All sections display the cost completeness warning.
+    let mut data = serde_json::json!({"profitAndLoss": get_profit_and_loss(conn, start, end)?});
+    if matches!(section, "cashflow" | "payroll") {
+        data["cashFlow"] = serde_json::json!(get_cash_flow(conn, start, end)?);
+    }
+    match section {
+        "pnl" | "cashflow" => (),
+        "balances" => data["customerBalances"] = serde_json::json!(balance_rows(conn, sms, ems)?),
+        "sales" => data["topProducts"] = serde_json::json!(product_rows(conn, sms, ems)?),
+        "expenses" => data["expenseSummary"] = serde_json::json!(list_expenses(conn, &ExpenseFilter {
+            start_date: filter.start_date.clone(), end_date: filter.end_date.clone(),
+            page: Some(1), limit: Some(1), ..Default::default()
+        })?),
+        "payroll" => data["payrollSummary"] = serde_json::json!(get_labour_list(conn, None, None, None, Some(1), Some(200))?.summary),
+        _ => return Err(AppError::Validation("Unknown analysis section".into())),
+    }
+    Ok(data)
+}
+
+pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<AnalysisResponse> {
+    let (sms, ems) = date_bounds(filter)?;
+    let start = filter.start_date.as_deref();
+    let end = filter.end_date.as_deref();
+    let profit_and_loss = get_profit_and_loss(conn, start, end)?;
+    let cash_flow = get_cash_flow(conn, start, end)?;
+    let (total_receivables_paise, total_payables_paise) = get_live_party_balances(conn)?;
+
+    let customer_balances = balance_rows(conn, sms, ems)?;
     let mut tx_clauses = vec![
         "t.is_reversed = 0".to_string(),
         "t.doc_kind != 'REVERSAL'".to_string(),
@@ -286,85 +420,7 @@ pub fn get_analysis(conn: &Connection, filter: &DateRangeFilter) -> AppResult<An
     )?;
     let products_received_total_paise = active_products_received_total_paise + hist_products_received_total_paise;
 
-    // Net product sales breakdown: active sent minus sales returns, with bill-level discounts
-    // distributed cleanly across each transaction's items so totals reconcile with Net Sales (ex-GST).
-    let mut prod_stmt = conn.prepare(&format!(
-        "SELECT t.id, t.transaction_type, t.subtotal_paise, ti.name,
-                MAX((((ti.qty_milli * ti.price_paise) + 500) / 1000) - ti.discount_paise, 0) AS line_net,
-                ti.qty_milli
-         FROM transactions t {tx_access}
-         CROSS JOIN transaction_items ti INDEXED BY idx_tx_items_tx ON ti.transaction_id = t.id
-         WHERE {tx_where}
-           AND t.category = 'SALE'
-           AND (t.transaction_type = 'sent' OR (t.transaction_type = 'received' AND t.received_kind = 'SALES_RETURN'))
-         ORDER BY t.id ASC, ti.line_order ASC, ti.id ASC"
-    ))?;
-    struct TxItemRow {
-        name: String,
-        line_net: i64,
-        qty_milli: i64,
-    }
-    let mut by_tx = std::collections::BTreeMap::<String, (i64, i64, Vec<TxItemRow>)>::new();
-    for r in prod_stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, i64>(5)?,
-        ))
-    })? {
-        let (tx_id, ttype, subtotal_paise, name, line_net, qty_milli) = r?;
-        let sign = if ttype == "received" { -1 } else { 1 };
-        let entry = by_tx.entry(tx_id).or_insert((sign, subtotal_paise, Vec::new()));
-        entry.2.push(TxItemRow {
-            name,
-            line_net,
-            qty_milli,
-        });
-    }
-    let mut prod_agg = std::collections::BTreeMap::<String, (String, i64, i64)>::new();
-    for (_tx_id, (sign, tx_subtotal, items)) in by_tx {
-        let lines_sum: i64 = items.iter().map(|i| i.line_net).sum();
-        let mut allocated = 0i64;
-        let len = items.len();
-        for (idx, it) in items.into_iter().enumerate() {
-            let net_rev = if lines_sum <= 0 || tx_subtotal == lines_sum {
-                it.line_net
-            } else if idx + 1 == len {
-                tx_subtotal - allocated
-            } else {
-                let share = ((it.line_net as i128 * tx_subtotal as i128) + (lines_sum as i128 / 2))
-                    / (lines_sum as i128);
-                let share_i64 = share as i64;
-                allocated += share_i64;
-                share_i64
-            };
-            let key = it.name.to_lowercase();
-            let entry = prod_agg
-                .entry(key)
-                .or_insert_with(|| (it.name, 0, 0));
-            entry.1 += sign * net_rev;
-            entry.2 += sign * it.qty_milli;
-        }
-    }
-    let mut top_products: Vec<ProductStatPoint> = prod_agg
-        .into_values()
-        .filter(|(_, rev, qty)| *rev != 0 || *qty != 0)
-        .map(|(name, total_revenue_paise, total_sold_milli)| ProductStatPoint {
-            name,
-            total_revenue_paise,
-            total_sold_milli,
-        })
-        .collect();
-    top_products.sort_by(|a, b| {
-        b.total_revenue_paise
-            .cmp(&a.total_revenue_paise)
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    top_products.truncate(12);
-
+    let top_products = product_rows(conn, sms, ems)?;
     // Daily trend data (net sales excl. GST & returns, minus recorded COGS and operating expenses)
     let mut trend_stmt = conn.prepare(&format!(
         "SELECT t.tx_date,

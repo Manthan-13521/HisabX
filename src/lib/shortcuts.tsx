@@ -206,7 +206,7 @@ export function ShortcutsProvider({
           dispatchPageEvent("new_record");
           break;
         case "print_report":
-          if (location.pathname === "/invoice") {
+          if (location.pathname === "/invoice" || (location.pathname === "/analytics" && document.querySelector('[role="tabpanel"]'))) {
             window.print();
           } else {
             dispatchPageEvent("print_report");
