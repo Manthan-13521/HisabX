@@ -11,6 +11,33 @@ use std::time::SystemTime;
 
 pub const RETENTION_KEEP_COUNT: usize = 3;
 
+// Only the private snapshot connection uses this budget. SQLite allocates
+// pages on demand and releases them when the connection closes before hashing.
+fn snapshot_cache_kib(bytes: u64, available: u64) -> i64 {
+    const GIB: u64 = 1 << 30;
+    if bytes >= 2 * GIB && available >= 3 * GIB {
+        1024 * 1024
+    } else {
+        256 * 1024
+    }
+}
+
+fn snapshot_memory_headroom() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: status is a writable structure with the required size field.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            return status.ullAvailPhys.min(status.ullAvailPageFile);
+        }
+    }
+    0
+}
+
 fn validate_safe_rel_path(rel: &str) -> AppResult<&Path> {
     let p = Path::new(rel);
     if rel.trim().is_empty() || p.is_absolute() {
@@ -210,7 +237,11 @@ pub(crate) fn create_backup_with_progress(
             }
             dst_conn.execute("DELETE FROM attachments WHERE status = 'STAGING'", [])?;
             phase("Checking snapshot integrity");
-            dst_conn.execute_batch("PRAGMA cache_size=-262144;")?;
+            let cache_kib = snapshot_cache_kib(
+                fs::metadata(&db_dst_path)?.len(),
+                snapshot_memory_headroom(),
+            );
+            dst_conn.pragma_update(None, "cache_size", -cache_kib)?;
             verify_db_integrity(&dst_conn)?;
             let generation = crate::services::data_management::get_cleanup_generation(&dst_conn);
             (committed_backup_attachments(&dst_conn)?, generation)
@@ -1489,6 +1520,16 @@ fn replace_sanitized_local_backup(
 #[cfg(test)]
 mod sanitized_replacement_tests {
     use super::*;
+
+    #[test]
+    fn backup_cache_respects_size_and_memory_pressure() {
+        let gib = 1 << 30;
+        assert_eq!(snapshot_cache_kib(gib, 4 * gib), 262144);
+        assert_eq!(snapshot_cache_kib(5 * gib, 0), 262144);
+        assert_eq!(snapshot_cache_kib(5 * gib, 2 * gib), 262144);
+        assert_eq!(snapshot_cache_kib(5 * gib, 3 * gib), 1048576);
+        assert_eq!(snapshot_cache_kib(u64::MAX, u64::MAX), 1048576);
+    }
 
     #[test]
     fn clean_wal_snapshot_needs_one_complete_restore_check() {
