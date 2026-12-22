@@ -1715,8 +1715,10 @@ export const ipc = {
   getNextInvoiceNumber: () => authedInvoke<string>("cmd_get_next_invoice_number"),
   generateInvoicePdf: (input: GenerateInvoiceInput) =>
     authedInvoke<[ExportResult, InvoiceRecord]>("cmd_generate_invoice_pdf", { input }),
-  generateLinkedInvoicePdf: (input: GenerateLinkedInvoiceInput) =>
-    authedInvoke<[ExportResult, InvoiceRecord]>("cmd_generate_linked_invoice_pdf", { input }),
+  invoiceSale: (saleId: string) =>
+    authedReadInvoke<TransactionRecord>("cmd_invoice_sale", { saleId }),
+  generateLinkedInvoicePdf: (input: GenerateLinkedInvoiceInput, expectedRevision: number, expectedTotal: number) =>
+    authedInvoke<[ExportResult, InvoiceRecord]>("cmd_generate_linked_invoice_pdf", { input, expectedRevision, expectedTotal }),
   listInvoices: (limit = 50) => authedReadInvoke<InvoiceRecord[]>("cmd_list_invoices", { limit }),
   listInvoicesPaginated: (page = 1, limit = 50) =>
     authedReadInvoke<PaginatedResponse<InvoiceRecord>>("cmd_list_invoices_paginated", {

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { useRef, useEffect, useMemo, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, FileText, Link2, Plus, Printer, Trash2 } from "lucide-react";
@@ -94,30 +95,18 @@ export function InvoicePage() {
   });
   const history = historyPage?.data ?? [];
 
-  const { data: salesData } = useQuery({
-    queryKey: ["linkable-sales"],
-    queryFn: async () => {
-      const first = await ipc.listSalesRegister({
-        transactionType: "sent",
-        includeReversed: false,
-        page: 1,
-        limit: 200,
-      });
-      if ((first.totalPages ?? 1) <= 1) return first;
-      const allData = [...(first.data ?? [])];
-      const maxPages = Math.min(first.totalPages ?? 1, 10);
-      for (let p = 2; p <= maxPages; p++) {
-        const nextPage = await ipc.listSalesRegister({
-          transactionType: "sent",
-          includeReversed: false,
-          page: p,
-          limit: 200,
-        });
-        if (!nextPage.data?.length) break;
-        allData.push(...nextPage.data);
-      }
-      return { ...first, data: allData };
-    },
+  const [salePage, setSalePage] = useState(1);
+  const [saleTerm, setSaleTerm] = useState("");
+  const saleSearch = useDebouncedValue(saleTerm.trim(), 200);
+  const [linkedRevision, setLinkedRevision] = useState<number | null>(null);
+  const [linkError, setLinkError] = useState("");
+  const request = useRef(0);
+  const { data: salesData, error: salesError } = useQuery({
+    queryKey: ["linkable-sales", salePage, saleSearch],
+    queryFn: () => ipc.listSalesRegister({
+      transactionType: "sent", includeReversed: false, page: salePage, limit: 50,
+      search: saleSearch || undefined,
+    }),
   });
 
   useEffect(() => {
@@ -135,45 +124,58 @@ export function InvoicePage() {
   // Preload from URL ?saleTxId=...
   const paramSaleId = searchParams.get("saleTxId");
   useEffect(() => {
-    if (!paramSaleId || !salesData?.data) return;
-    const tx = salesData.data.find((s) => s.id === paramSaleId);
-    if (tx) {
-      void loadFromSale(tx.id);
-      setSearchParams({}, { replace: true });
-    }
-  }, [paramSaleId, salesData?.data]);
+    if (!paramSaleId) return;
+    void loadFromSale(paramSaleId);
+    setSearchParams({}, { replace: true });
+  }, [paramSaleId]);
+
+  function clearLink() {
+    request.current++;
+    setLinkedSaleId(null);
+    setLinkedRevision(null);
+    setLinkError("");
+    setCustomerId("");
+    setCustName("");
+    setCustAddr1("");
+    setCustAddr2("");
+    setCustBiz("");
+    setCustGst("");
+    setInvoiceDate(todayIST());
+    setDiscount("");
+    setTransport("");
+    setNotes("");
+    setLines([emptyInvLine()]);
+  }
 
   async function loadFromSale(saleId: string) {
-    const tx = salesData?.data.find((s) => s.id === saleId);
-    if (!tx) return;
-    setLinkedSaleId(tx.id);
-    setInvoiceDate(tx.txDate);
-    setCustomerId(tx.customerId);
+    clearLink();
+    const ticket = request.current;
+    setLinkedSaleId(saleId);
     try {
+      const tx = await ipc.invoiceSale(saleId);
       const cd = await ipc.getCustomerDetail(tx.customerId);
-      setCustName(cd.customer.name);
-      setCustBiz(cd.customer.businessName);
-      setCustAddr1(cd.customer.address);
-      setCustAddr2(cd.customer.phone);
-      setCustGst(cd.customer.gstNumber);
-    } catch {
-      setCustName(tx.customerName);
+      if (request.current !== ticket) return;
+      setLinkedRevision(tx.revision);
+      setInvoiceDate(tx.txDate);
+      handleSelectCustomer(cd.customer);
+      setDiscount(tx.discountPaise > 0 ? (tx.discountPaise / 100).toFixed(2) : "");
+      setTransport(tx.transportationCostPaise > 0 ? (tx.transportationCostPaise / 100).toFixed(2) : "");
+      setNotes(tx.notes);
+      setLines(
+        tx.items.map((it, idx) => ({
+          key: `${tx.id}-${idx}`,
+          productId: it.productId,
+          desc: it.name,
+          unit: it.unit || "Pcs",
+          hsn: it.hsnCode || "",
+          qty: (it.qtyMilli / 1000).toFixed(3).replace(/\.?0+$/, ""),
+          rate: (it.pricePaise / 100).toFixed(2).replace(/\.00$/, ""),
+        }))
+      );
+      toast.success("Loaded sale transaction details for linked invoice");
+    } catch (error) {
+      if (request.current === ticket) setLinkError(parseIpcError(error));
     }
-    setDiscount(tx.discountPaise > 0 ? (tx.discountPaise / 100).toFixed(2) : "");
-    setTransport(tx.transportationCostPaise > 0 ? (tx.transportationCostPaise / 100).toFixed(2) : "");
-    setNotes(tx.notes);
-    setLines(
-      tx.items.map((it, idx) => ({
-        key: `${tx.id}-${idx}`,
-        productId: it.productId,
-        desc: it.name,
-        unit: it.unit || "Pcs",
-        hsn: it.hsnCode || "",
-        qty: (it.qtyMilli / 1000).toFixed(3).replace(/\.?0+$/, ""),
-        rate: (it.pricePaise / 100).toFixed(2).replace(/\.00$/, ""),
-      }))
-    );
-    toast.success("Loaded sale transaction details for linked invoice");
   }
 
   const handleSelectCustomer = (c: CustomerRecord | null) => {
@@ -227,9 +229,7 @@ export function InvoicePage() {
       }
       try {
         const numLabel = invoiceNumber.trim() || "Invoice";
-        return await runTrackedExport(
-          `Invoice PDF (${numLabel})`,
-          async () => {
+        const issue = async () => {
             if (linkedSaleId) {
               return ipc.generateLinkedInvoicePdf({
                 invoiceNumber: invoiceNumber.trim() || undefined,
@@ -240,7 +240,7 @@ export function InvoicePage() {
                 igstBps: totals.igstBps,
                 notes: notes.trim() || undefined,
                 terms: terms.trim() || undefined,
-              });
+              }, linkedRevision!, totals.grandTotal);
             }
             return ipc.generateInvoicePdf({
               invoiceNumber: invoiceNumber.trim(),
@@ -273,16 +273,24 @@ export function InvoicePage() {
                 ratePaise: rupeesToPaise(l.rate),
               })),
             });
-          },
-          ([exportRes]) => exportRes
-        );
+        };
+        const issued = await issue();
+        try {
+          await runTrackedExport(`Invoice PDF (${numLabel})`, async () => issued, ([result]) => result);
+          return { invoice: issued[1], downloadError: "" };
+        } catch (error) {
+          return { invoice: issued[1], downloadError: parseIpcError(error) || "Save failed" };
+        }
       } finally {
         releaseGlobalExport();
       }
     },
-    onSuccess: ([, inv]) => {
-      toast.success(`Generated Invoice ${inv.invoiceNumber}`);
-      setLinkedSaleId(null);
+    onSuccess: ({ invoice: inv, downloadError }) => {
+      if (downloadError) {
+        toast.error(`Invoice ${inv.invoiceNumber} issued. Download failed. Retry PDF from invoice history. ${downloadError}`, { duration: 10000 });
+        setInvPage(1);
+      } else toast.success(`Generated Invoice ${inv.invoiceNumber}`);
+      clearLink();
       setLastIssuedNumber(inv.invoiceNumber);
       setInvoiceNumber("");
       void qc.invalidateQueries({ queryKey: ["next-invoice-num"] });
@@ -294,6 +302,7 @@ export function InvoicePage() {
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (genMut.isPending || (linkedSaleId && linkedRevision === null)) return;
     if (!custName.trim()) {
       toast.error("Customer name is required");
       return;
@@ -329,24 +338,34 @@ export function InvoicePage() {
       </div>
 
       {/* Link Existing Sale Banner */}
-      {linkableSales.length > 0 && (
+      {salesError && <p role="alert">{parseIpcError(salesError)}</p>}
+      {linkError && <p role="alert">{linkError} Select another sale or choose standalone.</p>}
+      {(
         <div className="p-3.5 rounded-2xl bg-surface border border-border flex flex-wrap items-center justify-between gap-3 no-print">
           <div className="flex items-center gap-2 text-xs text-muted">
             <Link2 className="w-4 h-4 text-brand" />
             <span>Generate invoice from an existing Sale (no balance duplication):</span>
           </div>
           <div className="flex items-center gap-2">
+            <input type="search" aria-label="Search sales" placeholder="Search sales" value={saleTerm}
+              onChange={(e) => { setSaleTerm(e.target.value); setSalePage(1); }} />
+            <button type="button" disabled={salePage <= 1} onClick={() => setSalePage(salePage - 1)}>Previous</button>
+            <span>{salePage} / {salesData?.totalPages || 1}</span>
+            <button type="button" disabled={salePage >= (salesData?.totalPages || 1)} onClick={() => setSalePage(salePage + 1)}>Next</button>
             <select
+              disabled={genMut.isPending}
               aria-label="Link existing sale transaction"
               value={linkedSaleId || ""}
               onChange={(e) => {
                 const v = e.target.value;
                 if (v) void loadFromSale(v);
-                else setLinkedSaleId(null);
+                else clearLink();
               }}
               className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs text-foreground"
             >
               <option value="">Standalone Invoice (Not linked to a sale)</option>
+              {linkedSaleId && !linkableSales.some(s => s.id === linkedSaleId) &&
+                <option value={linkedSaleId}>{custName || (linkError ? "Unavailable sale" : "Loading sale…")}</option>}
               {linkableSales.map((s) => (
                 <option key={s.id} value={s.id}>
                   {formatDateDDMMYYYY(s.txDate)} — {s.customerName} ({formatRupees(s.amountPaise)})
@@ -401,7 +420,7 @@ export function InvoicePage() {
                   className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm font-mono"
                 />
               </div>
-              <div>
+              <fieldset disabled={!!linkedSaleId}>
                 <label htmlFor="inv-date" className="block text-xs text-muted mb-1">
                   Invoice Date *
                 </label>
@@ -412,10 +431,10 @@ export function InvoicePage() {
                   onChange={setInvoiceDate}
                   className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
                 />
-              </div>
+              </fieldset>
             </div>
 
-            <div>
+            <fieldset disabled={!!linkedSaleId} className="space-y-4"><div>
               <span className="block text-xs text-muted mb-1">Select Saved Customer</span>
               <CustomerSearchSelect value={customerId} onSelect={handleSelectCustomer} />
             </div>
@@ -545,6 +564,7 @@ export function InvoicePage() {
               ))}
             </div>
 
+            </fieldset>
             {isGstInvoice && (
               <div className="grid grid-cols-3 gap-2.5 pt-2 border-t border-border">
                 <select
@@ -591,7 +611,7 @@ export function InvoicePage() {
                   Discount (₹)
                 </label>
                 <input
-                  id="inv-disc"
+                  id="inv-disc" disabled={!!linkedSaleId}
                   type="text"
                   value={discount}
                   onChange={(e) => setDiscount(e.target.value)}
@@ -603,7 +623,7 @@ export function InvoicePage() {
                   Transport (₹)
                 </label>
                 <input
-                  id="inv-trans"
+                  id="inv-trans" disabled={!!linkedSaleId}
                   type="text"
                   value={transport}
                   onChange={(e) => setTransport(e.target.value)}
@@ -614,7 +634,7 @@ export function InvoicePage() {
 
             <button
               type="submit"
-              disabled={genMut.isPending || globalExporting}
+              disabled={genMut.isPending || globalExporting || (!!linkedSaleId && linkedRevision === null)}
               className="w-full py-2.5 rounded-xl bg-brand text-white text-sm font-semibold hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2"
             >
               <FileText className="w-4 h-4" />
@@ -735,7 +755,8 @@ export function InvoicePage() {
                             () => ipc.getInvoicePdf(inv.id),
                             (r) => r
                           );
-                          toast.success(`Exported ${res.filename}`);
+                          if (res.filename.includes("legacy_reconstruction")) toast("Legacy copy uses current profile details. Original details were not stored.");
+                          else toast.success(`Exported ${res.filename}`);
                         } catch (e) {
                           toast.error(parseIpcError(e));
                         } finally {

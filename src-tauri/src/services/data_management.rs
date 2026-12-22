@@ -2466,6 +2466,8 @@ pub(crate) fn execute_cleanup_with_progress(
                     "DELETE FROM historical_party_daily_summaries WHERE customer_id = ?1",
                     [cid],
                 )?;
+                tx.execute("DELETE FROM app_metadata WHERE key IN
+                    (SELECT 'issued_pdf_v1:' || id FROM invoices WHERE customer_id=?1)", [cid])?;
                 tx.execute("DELETE FROM invoices WHERE customer_id = ?1", [cid])?;
                 tx.execute("DELETE FROM customers WHERE id = ?1", [cid])?;
                 tx.execute(
@@ -2525,7 +2527,9 @@ pub(crate) fn execute_cleanup_with_progress(
                         "DELETE FROM historical_party_daily_summaries WHERE customer_id = ?1",
                         [&cid],
                     )?;
-                    tx.execute("DELETE FROM invoices WHERE customer_id = ?1", [&cid])?;
+                    tx.execute("DELETE FROM app_metadata WHERE key IN
+                    (SELECT 'issued_pdf_v1:' || id FROM invoices WHERE customer_id=?1)", [&cid])?;
+                tx.execute("DELETE FROM invoices WHERE customer_id = ?1", [&cid])?;
                     tx.execute("DELETE FROM customers WHERE id = ?1", [&cid])?;
                     tx.execute(
                         "UPDATE data_cleanup_audit

@@ -217,6 +217,18 @@ fn cmd_update_customer(
 }
 
 #[tauri::command]
+fn cmd_invoice_sale(token: String, sale_id: String, state: tauri::State<AppState>) -> Result<TransactionRecord, String> {
+    state.with_report_reader(&token, |conn| {
+        let sale = ledger::get_transaction_by_id(conn, &sale_id)?;
+        if sale.category != "SALE" || sale.transaction_type != "sent" || sale.is_reversed
+            || sale.linked_invoice_number.is_some() || sale.items.is_empty() {
+            return Err(AppError::Conflict("Select an active, uninvoiced Product Sent sale with items.".into()));
+        }
+        Ok(sale)
+    }).map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
 fn cmd_get_customer_detail(
     token: String,
     customer_id: String,
@@ -1167,6 +1179,8 @@ fn cmd_generate_invoice_pdf(
 fn cmd_generate_linked_invoice_pdf(
     token: String,
     input: GenerateLinkedInvoiceInput,
+    expected_revision: i64,
+    expected_total: i64,
     state: tauri::State<AppState>,
 ) -> Result<(ExportResult, InvoiceRecord), String> {
     let Ok(_export_guard) = state.export_lock.try_lock() else {
@@ -1175,7 +1189,7 @@ fn cmd_generate_linked_invoice_pdf(
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
-            exports::generate_linked_invoice_pdf(conn, input)
+            exports::generate_linked_invoice_checked(conn, input, Some(expected_total), Some(expected_revision))
         })
         .map_err(|e| e.to_ipc_string())
 }
@@ -2405,6 +2419,7 @@ pub fn run() {
                 cmd_list_customers,
                 cmd_create_customer,
                 cmd_update_customer,
+                cmd_invoice_sale,
                 cmd_get_customer_detail,
                 cmd_get_customer_workspace,
                 cmd_post_sale,

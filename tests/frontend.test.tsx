@@ -638,6 +638,7 @@ function installDefaultInvokeMocks() {
           })),
         });
       }
+      case "cmd_analysis_section":
       case "cmd_get_analysis":
       case "cmd_get_analysis_overview": {
         const analysis = {
@@ -708,7 +709,7 @@ function installDefaultInvokeMocks() {
             totalDuePaise: 63000,
           },
         };
-        return Promise.resolve(cmd === "cmd_get_analysis" ? analysis : {
+        return Promise.resolve(cmd !== "cmd_get_analysis_overview" ? analysis : {
           profitAndLoss: analysis.profitAndLoss,
           netCashFlowPaise: analysis.cashFlow.netCashFlowPaise,
           totalReceivablesPaise: analysis.totalReceivablesPaise,
@@ -1941,7 +1942,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
   it("AnalyticsPage omits 'Sales + Recoveries', shows Sales Returns breakdown, and marks incomplete profit", async () => {
     const baseImpl = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation(async (cmd: string, args: unknown) => {
-      if (cmd === "cmd_get_analysis" || cmd === "cmd_get_analysis_overview") {
+      if (cmd === "cmd_analysis_section" || cmd === "cmd_get_analysis" || cmd === "cmd_get_analysis_overview") {
         return {
           startDate: "2026-04-01",
           endDate: "2027-03-31",
@@ -2989,14 +2990,18 @@ describe("Audit defect reproductions (UI/UX)", () => {
     const saleCalls: number[] = [];
     invokeMock.mockImplementation(async (cmd: string, args: any) => {
       if (cmd === "cmd_list_sales_register") {
-        saleCalls.push(args?.filter?.limit ?? 0);
+        saleCalls.push(args.filter.page);
+        return { data: args.filter.page === 2 ? [{ id: "sale-51", customerName: "Older buyer", amountPaise: 123, txDate: "2026-04-01" }] : [], totalPages: 2 };
       }
       return baseImpl ? baseImpl(cmd, args) : null;
     });
     try {
       wrap(<InvoicePage />);
       await waitFor(() => expect(saleCalls.length).toBeGreaterThan(0));
-      expect(Math.max(...saleCalls)).toBeGreaterThan(50);
+      expect(saleCalls).toEqual([1]);
+      fireEvent.click(await screen.findByRole("button", { name: "Next" }));
+      expect(await screen.findByRole("option", { name: /Older buyer/ })).toHaveValue("sale-51");
+      expect(saleCalls).toContain(2);
 
       // Hold global export lock -> invoice history PDF export must block
       expect(tryAcquireGlobalExport()).toBe(true);

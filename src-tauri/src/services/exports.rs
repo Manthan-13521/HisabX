@@ -546,12 +546,21 @@ pub fn generate_invoice_pdf(
     let (expected_auto, seq) =
         available_invoice_number(conn, &biz.invoice_prefix, biz.invoice_next_seq)?;
     let auto_seq = (input.invoice_number.trim() == expected_auto).then_some(seq);
-    generate_invoice_pdf_internal(conn, input, None, auto_seq)
+    generate_invoice_pdf_internal(conn, input, None, auto_seq, None, None)
 }
 
 pub fn generate_linked_invoice_pdf(
     conn: &mut Connection,
     input: GenerateLinkedInvoiceInput,
+) -> AppResult<(ExportResult, InvoiceRecord)> {
+    generate_linked_invoice_checked(conn, input, None, None)
+}
+
+pub fn generate_linked_invoice_checked(
+    conn: &mut Connection,
+    input: GenerateLinkedInvoiceInput,
+    expected_total: Option<i64>,
+    expected_revision: Option<i64>,
 ) -> AppResult<(ExportResult, InvoiceRecord)> {
     let existing_inv: Option<String> = conn
         .query_row(
@@ -568,6 +577,9 @@ pub fn generate_linked_invoice_pdf(
     }
 
     let sale = get_transaction_by_id(conn, &input.sale_transaction_id)?;
+    if expected_revision.is_some_and(|r| r != sale.revision) {
+        return Err(AppError::Conflict("Sale changed. Reload before issuing.".into()));
+    }
     if sale.category != "SALE" || sale.transaction_type != "sent" {
         return Err(AppError::Validation(
             "Only Product Sent sales can be linked to an invoice.".into(),
@@ -646,7 +658,7 @@ pub fn generate_linked_invoice_pdf(
         products,
     };
 
-    generate_invoice_pdf_internal(conn, gen_input, Some(sale.id), auto_seq)
+    generate_invoice_pdf_internal(conn, gen_input, Some(sale.id), auto_seq, Some(sale.revision), expected_total)
 }
 
 fn resolve_invoice_customer_id(
@@ -666,15 +678,13 @@ fn resolve_invoice_customer_id(
     }
 
     let name_trimmed = input.customer_name.trim();
-    if let Some(existing) = conn
-        .query_row(
-            "SELECT id FROM customers WHERE name_lower = ?1 LIMIT 1",
-            [name_trimmed.to_lowercase()],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-    {
-        return Ok(existing);
+    let mut parties = conn.prepare("SELECT id FROM customers WHERE name_lower=?1 LIMIT 2")?;
+    let ids = parties.query_map([name_trimmed.to_lowercase()], |r| r.get::<_,String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    match ids.as_slice() {
+        [id] => return Ok(id.clone()),
+        [] => (),
+        _ => return Err(AppError::Validation("Several customers share this name. Select the saved customer.".into())),
     }
 
     let created = create_customer_in_tx(
@@ -699,6 +709,8 @@ fn generate_invoice_pdf_internal(
     input: GenerateInvoiceInput,
     linked_sale_tx_id: Option<String>,
     auto_seq: Option<i64>,
+    linked_revision: Option<i64>,
+    expected_total: Option<i64>,
 ) -> AppResult<(ExportResult, InvoiceRecord)> {
     if input.invoice_number.trim().is_empty() {
         return Err(AppError::Validation("Invoice number is required".into()));
@@ -796,6 +808,9 @@ fn generate_invoice_pdf_internal(
     if input.paid_amount_paise > grand_total_paise {
         return Err(AppError::Validation("Paid amount cannot exceed invoice total".into()));
     }
+    if expected_total.is_some_and(|v| v != grand_total_paise) {
+        return Err(AppError::Conflict("Preview differs from the sale. Refresh before issuing.".into()));
+    }
     let pdf_bytes = render_invoice_pdf_bytes(
         &biz,
         &input,
@@ -821,6 +836,13 @@ fn generate_invoice_pdf_internal(
 
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(ref stx) = linked_sale_tx_id {
+        let unchanged: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transactions WHERE id=?1 AND revision=?2
+             AND is_reversed=0 AND doc_kind!='REVERSAL' AND category='SALE' AND transaction_type='sent')",
+            params![stx, linked_revision], |row| row.get(0))?;
+        if !unchanged {
+            return Err(AppError::Conflict("Sale changed. Reload before issuing.".into()));
+        }
         if let Some(existing_inv) = tx
             .query_row(
                 "SELECT invoice_number FROM invoices WHERE linked_sale_tx_id = ?1",
@@ -921,6 +943,10 @@ fn generate_invoice_pdf_internal(
             [next],
         )?;
     }
+    // Preserve the actual issued bytes, including terms and bank details. Use the
+    // existing transactional key/value store so v22 backups remain readable.
+    tx.execute("INSERT INTO app_metadata(key,value) VALUES ('issued_pdf_v1:' || ?1, ?2)",
+        params![id, BASE64.encode(&pdf_bytes)])?;
     tx.commit()?;
 
     let safe_num: String = input
@@ -1571,6 +1597,16 @@ pub fn list_invoices(conn: &Connection, limit: i64) -> AppResult<Vec<InvoiceReco
 }
 
 pub fn get_invoice_pdf(conn: &Connection, invoice_id: &str) -> AppResult<ExportResult> {
+    let snapshot: Option<(String,String)> = conn.query_row(
+        "SELECT i.invoice_number, m.value FROM invoices i JOIN app_metadata m
+         ON m.key='issued_pdf_v1:' || i.id WHERE i.id=?1", [invoice_id],
+        |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if let Some((number, encoded)) = snapshot {
+        let bytes = BASE64.decode(&encoded)
+            .map_err(|_| AppError::Validation("Unreadable issued PDF".into()))?;
+        let safe: String = number.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' {c} else {'_'}).collect();
+        return Ok(to_export_result(format!("hisab_invoice_{safe}.pdf"), "application/pdf", bytes));
+    }
     let row = conn
         .query_row(
             "SELECT i.invoice_number, i.invoice_date, i.is_gst_invoice,
@@ -1695,7 +1731,7 @@ pub fn get_invoice_pdf(conn: &Connection, invoice_id: &str) -> AppResult<ExportR
         .collect();
 
     Ok(to_export_result(
-        format!("hisab_invoice_{}.pdf", safe_num),
+        format!("hisab_legacy_reconstruction_current_profile_{}.pdf", safe_num),
         "application/pdf",
         pdf_bytes,
     ))

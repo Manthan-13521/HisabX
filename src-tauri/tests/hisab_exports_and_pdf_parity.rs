@@ -260,6 +260,9 @@ fn all_pdf_and_xlsx_exports_succeed_with_expected_columns_and_totals() {
             )?;
             assert_valid_hisab_pdf(&gst_pdf);
             assert_valid_hisab_pdf(&exports::get_invoice_pdf(conn, &gst_inv.id)?);
+            conn.execute_batch("SAVEPOINT reprint; UPDATE business_profile SET bank_name='Changed after issuance';")?;
+            assert_eq!(exports::get_invoice_pdf(conn, &gst_inv.id)?.data_b64, gst_pdf.data_b64);
+            conn.execute_batch("ROLLBACK TO reprint; RELEASE reprint;")?;
 
             let (non_gst_pdf, _) = exports::generate_invoice_pdf(
                 conn,
