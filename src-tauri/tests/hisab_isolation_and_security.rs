@@ -30,6 +30,7 @@ fn backup_excludes_sessions_and_recovery_requires_fresh_sign_in() {
                 [hash],
             )?;
             let session = auth::login(conn, "business", "HisabPass#1".into())?;
+            conn.execute("UPDATE app_metadata SET value='7' WHERE key='cleanup_generation'", [])?;
             let saved = backup::create_backup(conn, &state.paths, None, "signed_in")?;
             auth::require_session(conn, &session.token)?;
             Ok((session, saved))
@@ -63,6 +64,7 @@ fn backup_excludes_sessions_and_recovery_requires_fresh_sign_in() {
     // Pre-restore snapshots preserve physical database state, including old sessions.
     let staged = dir.path().join("validated-previous");
     let import = backup::stage_pre_restore_backup(&state.paths, &previous, &staged).unwrap();
+    assert_eq!(backup::read_backup_cleanup_generation(&import).unwrap(), 7);
     state.restore_from_backup_folder(&import).unwrap();
     state
         .with_conn(|conn| {

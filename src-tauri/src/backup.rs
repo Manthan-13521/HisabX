@@ -337,18 +337,7 @@ pub(crate) fn create_backup_with_progress(
             attachments,
             attachments_included: include_attachments,
         };
-        let manifest_path = temp_dir.join("manifest.json");
-        let manifest_file = File::create_new(&manifest_path)?;
-        let mut buffered = std::io::BufWriter::new(&manifest_file);
-        serde_json::to_writer(&mut buffered, &manifest)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        std::io::Write::flush(&mut buffered)?;
-        drop(buffered);
-        manifest_file.sync_all()?;
-        drop(manifest_file);
-        if read_manifest(&temp_dir)? != manifest {
-            return Err(AppError::Validation("Snapshot manifest did not round-trip".into()));
-        }
+        write_verified_manifest(&temp_dir, &manifest)?;
         sync_directory(&temp_dir)?;
 
         #[cfg(test)]
@@ -554,7 +543,7 @@ pub fn stage_pre_restore_backup(
     }
 
     let verified_db = verified_dir.join("hisab.db");
-    let attachments = {
+    let (attachments, cleanup_generation) = {
         let raw_conn = Connection::open(raw_dir.join("hisab.db"))?;
         raw_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA foreign_keys = ON;")?;
         let mut dst_conn = Connection::open(&verified_db)?;
@@ -568,7 +557,16 @@ pub fn stage_pre_restore_backup(
                 "Pre-restore snapshot failed foreign-key integrity check".into(),
             ));
         }
-        committed_backup_attachments(&dst_conn)?
+        // Only snapshots predating migration 005 lack the generation by design.
+        let version: i64 = dst_conn.query_row(
+            "SELECT MAX(version) FROM schema_migrations", [], |row| row.get(0),
+        )?;
+        let generation = if (1..5).contains(&version) {
+            0
+        } else {
+            crate::services::data_management::get_cleanup_generation(&dst_conn)?
+        };
+        (committed_backup_attachments(&dst_conn)?, generation)
     };
 
     let db_size_bytes = regular_file(&verified_db)?.len();
@@ -595,14 +593,11 @@ pub fn stage_pre_restore_backup(
         created_at: Utc::now().to_rfc3339(),
         db_sha256,
         db_size_bytes,
-        cleanup_generation: 0,
+        cleanup_generation,
         attachments,
         attachments_included: true,
     };
-    fs::write(
-        verified_dir.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).map_err(|e| AppError::Internal(e.to_string()))?,
-    )?;
+    write_verified_manifest(&verified_dir, &manifest)?;
     Ok(verified_dir)
 }
 
@@ -1044,6 +1039,22 @@ fn regular_file(path: &Path) -> AppResult<fs::Metadata> {
 fn regular_directory(path: &Path) -> AppResult<()> {
     if !fs::symlink_metadata(path)?.is_dir() {
         return Err(AppError::Storage(format!("Expected a regular directory: {}", path.display())));
+    }
+    Ok(())
+}
+
+fn write_verified_manifest(root: &Path, manifest: &BackupManifest) -> AppResult<()> {
+    let manifest_path = root.join("manifest.json");
+    let manifest_file = File::create_new(&manifest_path)?;
+    let mut buffered = std::io::BufWriter::new(&manifest_file);
+    serde_json::to_writer(&mut buffered, manifest)
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    std::io::Write::flush(&mut buffered)?;
+    drop(buffered);
+    manifest_file.sync_all()?;
+    drop(manifest_file);
+    if &read_manifest(root)? != manifest {
+        return Err(AppError::Validation("Snapshot manifest did not round-trip".into()));
     }
     Ok(())
 }
@@ -1526,8 +1537,20 @@ fn replace_sanitized_local_backup(
                 if manifest.label == "sanitized" && manifest.cleanup_generation == generation
                     && directory.file_name() == std::ffi::OsStr::new(&manifest.backup_id)
                     && verify_backup_candidate_for_retention(&path).is_some()
-                    && verify_foreign_keys(&Connection::open_with_flags(path.join("hisab.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?)?
+                    && manifest.attachments_included
                 {
+                    // A manifest label alone cannot certify a permanent cleanup.
+                    let sealed = Connection::open_with_flags(
+                        path.join("hisab.db"), OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )?;
+                    if crate::db::get_db_instance_id(&sealed)? != crate::db::get_db_instance_id(conn)?
+                        || crate::services::data_management::get_cleanup_generation(&sealed)? != generation
+                        || !verify_foreign_keys(&sealed)?
+                    {
+                        return Err(AppError::Conflict(
+                            "Sanitized snapshot identity or integrity mismatch. Recovery points retained.".into(),
+                        ));
+                    }
                     replacement = Some(manifest);
                     break;
                 }
@@ -1659,6 +1682,24 @@ mod sanitized_replacement_tests {
         fs::write(staged.directory.path().join("manifest.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
         assert!(publish_restore(&paths, staged, None, &|_| {}).is_err());
         assert!(!restore_pending(&paths.data_dir).unwrap());
+    }
+
+    #[test]
+    fn relabelled_snapshot_cannot_authorize_pruning() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = DbPaths::from_data_dir(root.path().to_owned()).unwrap();
+        let mut conn = crate::db::open_connection(&paths.db_path).unwrap();
+        crate::db::run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
+        let previous = create_backup(&conn, &paths, None, "previous").unwrap();
+        let stale = create_backup(&conn, &paths, None, "sanitized").unwrap();
+        let folder = Path::new(&stale.path);
+        let mut manifest = read_manifest(folder).unwrap();
+        manifest.cleanup_generation += 1;
+        conn.execute("UPDATE app_metadata SET value=?1 WHERE key='cleanup_generation'",
+            [manifest.cleanup_generation.to_string()]).unwrap();
+        fs::write(folder.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(resume_sanitized_local_backup(&conn, &paths, manifest.cleanup_generation).is_err());
+        assert!(Path::new(&previous.path).exists());
     }
 
     #[test]

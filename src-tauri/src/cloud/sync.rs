@@ -1629,7 +1629,7 @@ pub fn discover_cloud_backups(
     let business_filter = if all_businesses {
         None
     } else {
-        state.with_conn(|conn| crate::db::get_db_instance_id(conn)).ok()
+        Some(state.with_conn(|conn| crate::db::get_db_instance_id(conn))?)
     };
 
     match provider {
@@ -1637,7 +1637,7 @@ pub fn discover_cloud_backups(
             let (cid, ep_ov, folder_id) = state.with_conn(|conn| {
                 let s = load_cloud_settings(conn)?;
                 Ok((s.google_client_id, s.google_endpoint_override, s.google_folder_id))
-            }).unwrap_or_default();
+            })?;
             google_drive::list_managed_backups(
                 state.secrets.as_ref(),
                 &cid,
