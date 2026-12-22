@@ -119,7 +119,7 @@ fn customer_cleanup_rolls_back_when_daily_amount_moves_across_fiscal_years() {
         |row| row.get(0),
     ).unwrap();
     assert_eq!(count, 1);
-    assert_eq!(get_cleanup_generation(&conn), 0);
+    assert_eq!(get_cleanup_generation(&conn).unwrap(), 0);
 }
 
 #[test]
@@ -711,7 +711,7 @@ fn financial_period_closing_stale_preview_gst_protection_and_backup_generation()
     )
     .unwrap();
     assert_eq!(res.cleanup_generation, 1);
-    assert_eq!(get_cleanup_generation(&conn), 1);
+    assert_eq!(get_cleanup_generation(&conn).unwrap(), 1);
 
     // Custom date range P&L & Cash Flow remain identical to ₹0.00!
     let pnl_after = get_profit_and_loss(&conn, Some("2024-04-01"), Some("2025-03-31")).unwrap();

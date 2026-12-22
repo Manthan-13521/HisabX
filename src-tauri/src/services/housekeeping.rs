@@ -126,7 +126,7 @@ fn remove_empty_parent_dirs(start: &Path, stop_at: &Path) {
 /// - Expired auth sessions & expired cleanup previews
 /// - Stale STAGING attachments (> 24h)
 /// - Pending crash-safe attachment file deletions
-/// - Abandoned staging/temp directories (> 1h)
+/// - Backup and restore staging are reserved for exclusive startup recovery.
 pub fn run_automatic_housekeeping(
     conn: &Connection,
     paths: &DbPaths,
@@ -197,114 +197,79 @@ fn run_automatic_housekeeping_at(
     // establish actual filing deadlines, extensions or case-specific holds.
 
     // Queue stale STAGING attachments older than 24h for deletion and delete DB rows
-    let mut stale_paths: Vec<(String, String, Option<String>)> = Vec::new();
-    {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, relative_path, thumbnail_path
-             FROM attachments
+    let stale_paths = {
+        let mut stmt = conn.prepare(
+            "SELECT id, relative_path, thumbnail_path FROM attachments a
              WHERE status = 'STAGING' AND created_at < ?1
-             LIMIT 500",
-        ) {
-            if let Ok(rows) = stmt.query_map([&staging_cutoff], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            }) {
-                for r in rows.flatten() {
-                    stale_paths.push(r);
-                }
-            }
-        }
-    }
-
+             AND NOT EXISTS (SELECT 1 FROM transactions WHERE receipt_attachment_id=a.id)
+             AND NOT EXISTS (SELECT 1 FROM expenses WHERE receipt_attachment_id=a.id)
+             LIMIT 500")?;
+        let rows = stmt.query_map([&staging_cutoff], |r| {
+            Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
     let mut stale_staging_attachments_deleted = 0i64;
     for (att_id, rel_path, thumb_path) in stale_paths {
+        if super::data_management::protected_attachment(conn, &att_id)? { continue; }
         let deleted = conn
             .execute(
                 "DELETE FROM attachments WHERE id = ?1 AND status = 'STAGING'",
                 [&att_id],
-            )
-            .unwrap_or(0);
+            )?;
         if deleted > 0 {
             stale_staging_attachments_deleted += deleted as i64;
-            let _ = conn.execute(
+            conn.execute(
                 "INSERT INTO pending_file_deletions (id, relative_path, reason, created_at)
                  VALUES (?1, ?2, 'STALE_STAGING', ?3)",
                 params![uuid::Uuid::new_v4().to_string(), rel_path, now_str],
-            );
+            )?;
             if let Some(tp) = thumb_path {
                 if !tp.trim().is_empty() {
-                    let _ = conn.execute(
+                    conn.execute(
                         "INSERT INTO pending_file_deletions (id, relative_path, reason, created_at)
                          VALUES (?1, ?2, 'STALE_STAGING_THUMB', ?3)",
                         params![uuid::Uuid::new_v4().to_string(), tp, now_str],
-                    );
+                    )?;
                 }
             }
         }
     }
 
     // Drain pending_file_deletions safely (only delete on disk if zero rows still reference path)
-    let mut pending_rows: Vec<(String, String)> = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, relative_path FROM pending_file_deletions ORDER BY created_at ASC LIMIT 500",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))) {
-            for r in rows.flatten() {
-                pending_rows.push(r);
-            }
-        }
-    }
-
+    let mut stmt = tx.prepare(
+        "SELECT id, relative_path FROM pending_file_deletions ORDER BY created_at ASC LIMIT 500")?;
+    let pending_rows = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
     let mut pending_files_deleted = 0i64;
     let mut bytes_reclaimed = 0u64;
-    for (pend_id, rel_path) in pending_rows {
-        let still_referenced: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM attachments WHERE relative_path = ?1 OR thumbnail_path = ?1",
-                [&rel_path],
-                |r| r.get(0),
-            )
-            .unwrap_or(1);
-        if still_referenced == 0 {
-            if let Ok(abs) = safe_resolve_within(&paths.attachments_dir, &rel_path) {
-                if let Ok(meta) = fs::symlink_metadata(&abs) {
-                    if meta.is_file() && !meta.file_type().is_symlink() {
-                        let sz = meta.len();
-                        if fs::remove_file(&abs).is_ok() {
-                            pending_files_deleted += 1;
-                            bytes_reclaimed = bytes_reclaimed.saturating_add(sz);
-                            remove_empty_parent_dirs(&abs, &paths.attachments_dir);
-                        }
+    if !pending_rows.is_empty() {
+        let referenced = attachment_paths(&tx, paths)?;
+        for (pend_id, rel_path) in pending_rows {
+            let abs = safe_resolve_within(&paths.attachments_dir, &rel_path)?;
+            if !referenced.contains(&path_key(&abs)) {
+                match fs::symlink_metadata(&abs) {
+                    Ok(meta) if meta.is_file() => {
+                        fs::remove_file(&abs)?;
+                        pending_files_deleted += 1;
+                        bytes_reclaimed = bytes_reclaimed.saturating_add(meta.len());
+                        remove_empty_parent_dirs(&abs, &paths.attachments_dir);
                     }
+                    Ok(_) => return Err(AppError::Storage("Unexpected receipt file type".into())),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
                 }
             }
-        }
-        let _ = conn.execute("DELETE FROM pending_file_deletions WHERE id = ?1", [&pend_id]);
-    }
-
-    // Clean abandoned staging directories older than 1 hour
-    let mut abandoned_temp_dirs_deleted = 0i64;
-    for parent in [&paths.backups_dir, &paths.data_dir] {
-        if let Ok(entries) = fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if (name.starts_with(".staging_") || name.starts_with(".hisab-restore-preparing-"))
-                    && is_older_than_hours(&entry.path(), 1)
-                {
-                    let sz = dir_size_bytes(&entry.path());
-                    if fs::symlink_metadata(&entry.path()).is_ok_and(|m| m.is_dir() && !crate::db::is_symlink_or_reparse(&m)) && fs::remove_dir_all(entry.path()).is_ok() {
-                        abandoned_temp_dirs_deleted += 1;
-                        bytes_reclaimed = bytes_reclaimed.saturating_add(sz);
-                    }
-                }
-            }
+            tx.execute("DELETE FROM pending_file_deletions WHERE id = ?1", [&pend_id])?;
         }
     }
-
-    let _ = conn.execute(
+    // Only exclusive startup recovery owns abandoned operation directories.
+    let abandoned_temp_dirs_deleted = 0;
+    tx.execute(
         "INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('last_housekeeping_at', ?1)",
         [&now_str],
-    );
-
+    )?;
     tx.commit()?;
     Ok(HousekeepingSummary {
         expired_sessions_deleted,
@@ -318,6 +283,22 @@ fn run_automatic_housekeeping_at(
     })
 }
 
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+fn attachment_paths(conn: &Connection, paths: &DbPaths) -> AppResult<HashSet<String>> {
+    let mut referenced = HashSet::new();
+    let mut stmt = conn.prepare("SELECT relative_path, thumbnail_path FROM attachments")?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<String>>(1)?)))? {
+        let (object, thumb) = row?;
+        for rel in std::iter::once(object).chain(thumb) {
+            referenced.insert(path_key(&paths.attachments_dir.join(validate_safe_rel_path(&rel)?)));
+        }
+    }
+    Ok(referenced)
+}
+
 /// Manual deep clean of unnecessary temporary/orphan files (does NOT delete financial records).
 pub fn clean_unnecessary_files(
     conn: &Connection,
@@ -327,21 +308,7 @@ pub fn clean_unnecessary_files(
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
 
     // Also find orphan files under objects_dir / thumbs_dir not referenced by any attachment row
-    let mut referenced = HashSet::<PathBuf>::new();
-    let mut stmt = tx.prepare("SELECT relative_path, thumbnail_path FROM attachments")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
-    for r in rows.flatten() {
-        if let Ok(rel) = validate_safe_rel_path(&r.0) {
-            referenced.insert(paths.attachments_dir.join(rel));
-        }
-        if let Some(t) = r.1 {
-            if let Ok(rel_t) = validate_safe_rel_path(&t) {
-                referenced.insert(paths.attachments_dir.join(rel_t));
-            }
-        }
-    }
-
-    drop(stmt);
+    let referenced = attachment_paths(&tx, paths)?;
     let mut stack: Vec<_> = ["objects", "thumbs"].into_iter()
         .filter_map(|dir| safe_resolve_within(&paths.attachments_dir, dir).ok())
         .collect();
@@ -360,9 +327,11 @@ pub fn clean_unnecessary_files(
             }
             if meta.is_dir() {
                 stack.push(p);
-            } else if meta.is_file() && !referenced.contains(&p) && is_older_than_hours(&p, 1) {
+            } else if meta.is_file() && !referenced.contains(&path_key(&p))
+                && p.file_stem().and_then(|v| v.to_str()).is_some_and(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit())) && is_older_than_hours(&p, 1) {
                 let sz = meta.len();
-                if fs::remove_file(&p).is_ok() {
+                fs::remove_file(&p)?;
+                {
                     summary.orphan_files_deleted += 1;
                     summary.bytes_reclaimed = summary.bytes_reclaimed.saturating_add(sz);
                     remove_empty_parent_dirs(&p, &paths.attachments_dir);

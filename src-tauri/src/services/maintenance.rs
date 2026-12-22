@@ -143,17 +143,16 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
     // 1. Clean unreferenced attachments, thumbnails, orphaned files & temp dirs
     if initial.pending_attachments {
         update_phase(state, "CLEANING_ATTACHMENTS", "Cleaning unused attachments");
-        let att_res = state.with_conn(|conn| clean_unnecessary_files(conn, &state.paths));
-        if let Err(err) = att_res {
-            tracing::warn!("Attachment cleanup warning during maintenance: {err}");
-        }
-        let _ = state.with_conn(|conn| {
+        let _guard = state.backup_lock.try_lock()
+            .map_err(|_| AppError::Conflict("Backup busy. Receipt cleanup pending retry.".into()))?;
+        state.with_conn(|conn| clean_unnecessary_files(conn, &state.paths))?;
+        state.with_conn(|conn| {
             conn.execute(
                 "UPDATE maintenance_job_state SET pending_attachments = 0, updated_at = ?1 WHERE id = 1",
                 [Utc::now().to_rfc3339()],
             )?;
             Ok(())
-        });
+        })?;
     }
 
     // 2. Checkpoint SQLite WAL and conditionally VACUUM when meaningful space is reclaimable
@@ -162,22 +161,20 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
         let (should_vacuum, _reclaim_bytes, _reclaim_pct) = state.with_conn(|conn| {
             // A report or backup may pin the WAL. Do not wait for it while
             // holding the command writer. SQLite can checkpoint the rest later.
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
+            conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")?;
             Ok(has_meaningful_reclaimable_space(conn))
         })?;
 
         if should_vacuum {
-            if let Err(err) = optimize_database(state) {
-                tracing::warn!("Auto-VACUUM deferred: {err}");
-            }
+            optimize_database(state)?;
         }
-        let _ = state.with_conn(|conn| {
+        state.with_conn(|conn| {
             conn.execute(
                 "UPDATE maintenance_job_state SET pending_optimize = 0, updated_at = ?1 WHERE id = 1",
                 [Utc::now().to_rfc3339()],
             )?;
             Ok(())
-        });
+        })?;
     }
 
     // The read-only audit can run alongside a different cleanup. The backup

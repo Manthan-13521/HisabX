@@ -1267,7 +1267,7 @@ fn cloud_restore_blocks_pre_cleanup_generation_on_origin_and_fresh_profile() {
             "SELECT EXISTS(SELECT 1 FROM transactions WHERE id = ?1)", [&payment], |row| row.get::<_, bool>(0),
         )?;
         let due = customers::get_customer_by_id(conn, &customer)?.current_due_paise;
-        Ok((get_cleanup_generation(conn), present, due))
+        Ok((get_cleanup_generation(conn).unwrap(), present, due))
     }).unwrap();
     let list = |state: &AppState| {
         sync::discover_cloud_backups(state, CloudProviderKind::GoogleDrive, None, true).unwrap()

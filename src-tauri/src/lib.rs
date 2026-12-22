@@ -970,7 +970,7 @@ fn cmd_validate_and_restore_backup(
             .with_conn(|conn| {
                 let account_id = auth::require_session(conn, &tok)?;
                 auth::verify_account_password(conn, &account_id, pw)?;
-                Ok(services::data_management::get_cleanup_generation(conn))
+                services::data_management::get_cleanup_generation(conn)
             })
             .map_err(|e| e.to_ipc_string())?;
     }
@@ -1004,7 +1004,7 @@ fn cmd_validate_and_restore_backup(
                         &staged_db,
                         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                     )?;
-                    let pre_gen = services::data_management::get_cleanup_generation(&conn);
+                    let pre_gen = services::data_management::get_cleanup_generation(&conn)?;
                     if pre_gen < active_gen {
                         return Err(error::AppError::Conflict(format!(
                             "This pre-restore snapshot belongs to an older pre-cleanup generation (snapshot gen {}, active gen {}). Restoring it would reintroduce permanently deleted records.",
@@ -1983,6 +1983,7 @@ fn cmd_clean_unnecessary_files(
     token: String,
     state: tauri::State<AppState>,
 ) -> Result<services::housekeeping::HousekeepingSummary, String> {
+    let _guard = state.backup_lock.try_lock().map_err(|_| "Backup or recovery busy. Retry cleanup later.")?;
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;

@@ -454,7 +454,7 @@ fn cleanup_keeps_rollback_data_and_resumes_queued_file_deletion() {
                 )?;
                     let kept = i64::from(rolled_back);
                     assert_eq!(counts, (kept, 1 - kept, kept, 0));
-                    assert_eq!(get_cleanup_generation(conn), 1 - kept);
+                    assert_eq!(get_cleanup_generation(conn).unwrap(), 1 - kept);
                     Ok(())
                 })
                 .unwrap();

@@ -88,6 +88,7 @@ pub struct BackupManifest {
     pub db_size_bytes: u64,
     #[serde(default)]
     pub cleanup_generation: i64,
+    #[serde(deserialize_with = "read_inventory")]
     pub attachments: Vec<BackupAttachmentEntry>,
     #[serde(default = "default_true")]
     pub attachments_included: bool,
@@ -144,7 +145,11 @@ fn committed_backup_attachments(conn: &Connection) -> AppResult<Vec<BackupAttach
             size_bytes: r.get(3)?,
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let entries: Vec<_> = rows.take(MAX_RECEIPTS + 1).collect::<Result<_, _>>()?;
+    if entries.len() > MAX_RECEIPTS {
+        return Err(AppError::Validation("Backup receipt inventory capacity exceeded".into()));
+    }
+    Ok(entries)
 }
 
 pub fn create_backup(
@@ -221,10 +226,41 @@ pub(crate) fn create_backup_with_progress(
                 let snapshot = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
                 {
                     let source = snapshot.as_deref().unwrap_or(conn);
+                    // BEGIN DEFERRED alone does not pin a WAL read view.
+                    let pinned = crate::services::data_management::get_cleanup_generation(source)?;
+                    let started = std::time::Instant::now();
                     let backup = rusqlite::backup::Backup::new(source, &mut dst_conn)?;
                     // Yield between bounded batches on the private destination. With 4 KiB
                     // pages this copies 4 MiB per step instead of sleeping every 800 KiB.
-                    backup.run_to_completion(1024, std::time::Duration::from_millis(2), None)?;
+                    let mut copied = 0;
+                    let mut retries = 0;
+                    let initial = crate::services::housekeeping::estimate_db_with_wal_bytes(&paths.db_path);
+                    loop {
+                        use rusqlite::backup::StepResult;
+                        let result = backup.step(1024)?;
+                        let p = backup.progress();
+                        let done = p.pagecount - p.remaining;
+                        if done < copied {
+                            return Err(AppError::Conflict("Snapshot restarted during backup".into()));
+                        }
+                        copied = done;
+                        if matches!(result, StepResult::Done) { break; }
+                        if matches!(result, StepResult::Busy | StepResult::Locked) {
+                            retries += 1;
+                            if retries > 8 { return Err(AppError::Conflict("Backup locked, retry later".into())); }
+                        }
+                        if copied % 8192 == 0 {
+                            let bytes = crate::services::housekeeping::estimate_db_with_wal_bytes(&paths.db_path);
+                            let growth = bytes.saturating_sub(initial);
+                            if growth > 1024 * 1024 * 1024 {
+                                return Err(AppError::Storage("Snapshot write pressure too high. Retry when idle.".into()));
+                            }
+                            crate::services::housekeeping::ensure_disk_space(base_dir, attachments_total.saturating_add(8388608), "copying snapshot")?;
+                            tracing::debug!(copied, growth, retries, "Backup progress");
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    tracing::info!(pinned, copied, retries, elapsed_ms = started.elapsed().as_millis() as u64, "Backup snapshot copied");
                 }
                 if let Some(snapshot) = snapshot {
                     snapshot.commit()?;
@@ -245,7 +281,11 @@ pub(crate) fn create_backup_with_progress(
             );
             dst_conn.pragma_update(None, "cache_size", -cache_kib)?;
             verify_db_integrity(&dst_conn)?;
-            let generation = crate::services::data_management::get_cleanup_generation(&dst_conn);
+            phase("Checking snapshot foreign keys");
+            if !verify_foreign_keys(&dst_conn)? {
+                return Err(AppError::Validation("Snapshot contains broken references".into()));
+            }
+            let generation = crate::services::data_management::get_cleanup_generation(&dst_conn)?;
             (committed_backup_attachments(&dst_conn)?, generation)
         };
 
@@ -299,10 +339,16 @@ pub(crate) fn create_backup_with_progress(
         };
         let manifest_path = temp_dir.join("manifest.json");
         let manifest_file = File::create_new(&manifest_path)?;
-        serde_json::to_writer_pretty(&manifest_file, &manifest)
+        let mut buffered = std::io::BufWriter::new(&manifest_file);
+        serde_json::to_writer(&mut buffered, &manifest)
             .map_err(|e| AppError::Internal(e.to_string()))?;
+        std::io::Write::flush(&mut buffered)?;
+        drop(buffered);
         manifest_file.sync_all()?;
         drop(manifest_file);
+        if read_manifest(&temp_dir)? != manifest {
+            return Err(AppError::Validation("Snapshot manifest did not round-trip".into()));
+        }
         sync_directory(&temp_dir)?;
 
         #[cfg(test)]
@@ -359,8 +405,8 @@ pub fn list_backups(paths: &DbPaths, custom_dir: Option<&Path>) -> AppResult<Vec
                 continue;
             }
             let manifest_path = path.join("manifest.json");
-            if let Ok(raw) = fs::read_to_string(&manifest_path) {
-                if let Ok(manifest) = serde_json::from_str::<BackupManifest>(&raw) {
+            if manifest_path.exists() {
+                if let Ok(manifest) = read_manifest(&path) {
                     if manifest.app_id != "hisab" {
                         continue;
                     }
@@ -931,7 +977,27 @@ pub fn cleanup_orphaned_staging_dirs(paths: &DbPaths) -> AppResult<usize> {
 
 const PENDING: &str = ".hisab-restore-pending";
 const INSTALL: &str = ".hisab-restore-install";
-const MANIFEST_LIMIT: u64 = 5 * 1024 * 1024;
+const MANIFEST_LIMIT: u64 = 32 * 1024 * 1024;
+const MAX_RECEIPTS: usize = 100_000;
+
+fn read_inventory<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BackupAttachmentEntry>, D::Error> {
+    struct Inventory;
+    impl<'de> serde::de::Visitor<'de> for Inventory {
+        type Value = Vec<BackupAttachmentEntry>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("bounded receipt inventory") }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while let Some(entry) = seq.next_element::<BackupAttachmentEntry>()? {
+                if entries.len() >= MAX_RECEIPTS || entry.size_bytes < 0 || entry.relative_path.len() > 4096 {
+                    return Err(serde::de::Error::custom("Invalid or excessive receipt inventory"));
+                }
+                entries.push(entry);
+            }
+            Ok(entries)
+        }
+    }
+    d.deserialize_seq(Inventory)
+}
 
 pub(crate) fn restore_pending(root: &Path) -> AppResult<bool> {
     match fs::symlink_metadata(root.join(PENDING)) {
@@ -986,9 +1052,9 @@ fn read_manifest(root: &Path) -> AppResult<BackupManifest> {
     regular_directory(root)?;
     let manifest = root.join("manifest.json");
     if regular_file(&manifest)?.len() > MANIFEST_LIMIT {
-        return Err(AppError::Validation("Backup manifest.json exceeds maximum allowed size (5 MB)".into()));
+        return Err(AppError::Validation("Backup manifest.json exceeds maximum allowed size (32 MiB)".into()));
     }
-    let mut data: BackupManifest = serde_json::from_reader(File::open(&manifest)?)
+    let mut data: BackupManifest = serde_json::from_reader(std::io::BufReader::new(File::open(&manifest)?))
         .map_err(|err| AppError::Validation(format!("Invalid backup manifest.json: {err}")))?;
     if data.format_version != 1 {
         return Err(AppError::Validation("Unsupported backup manifest format".into()));
@@ -999,6 +1065,9 @@ fn read_manifest(root: &Path) -> AppResult<BackupManifest> {
         ));
     }
     data.attachments.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    if data.cleanup_generation < 0 || data.attachments.windows(2).any(|p| p[0].id == p[1].id) {
+        return Err(AppError::Validation("Invalid generation or duplicate attachment ID".into()));
+    }
     Ok(data)
 }
 
@@ -1167,7 +1236,8 @@ pub(crate) fn prepare_restore(
     }
     let mut manifest = read_manifest(folder)?;
     let restore_att_bytes: u64 = if manifest.attachments_included {
-        manifest.attachments.iter().map(|a| a.size_bytes.max(0) as u64).sum()
+        manifest.attachments.iter().try_fold(0u64, |n,a| n.checked_add(a.size_bytes as u64))
+            .ok_or_else(|| AppError::Validation("Attachment sizes overflow".into()))?
     } else {
         0
     };
@@ -1217,7 +1287,7 @@ pub(crate) fn prepare_restore(
             if let Some(business_id) = cloud_business_id {
                 use crate::services::data_management::get_cleanup_generation;
                 if crate::db::get_db_instance_id(&conn)? != business_id
-                    || get_cleanup_generation(&conn) != manifest.cleanup_generation
+                    || get_cleanup_generation(&conn)? != manifest.cleanup_generation
                 {
                     return Err(AppError::Validation(
                         "Cloud backup database does not match its business or cleanup generation".into(),
@@ -1281,7 +1351,7 @@ pub(crate) fn publish_restore(
             &paths.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         if crate::db::get_db_instance_id(&active)? == business_id
-            && crate::services::data_management::get_cleanup_generation(&active) > staged.manifest.cleanup_generation
+            && crate::services::data_management::get_cleanup_generation(&active)? > staged.manifest.cleanup_generation
         {
             return Err(AppError::Conflict(
                 "This cloud backup predates a permanent cleanup on this installation. Select a newer backup.".into(),
@@ -1456,6 +1526,7 @@ fn replace_sanitized_local_backup(
                 if manifest.label == "sanitized" && manifest.cleanup_generation == generation
                     && directory.file_name() == std::ffi::OsStr::new(&manifest.backup_id)
                     && verify_backup_candidate_for_retention(&path).is_some()
+                    && verify_foreign_keys(&Connection::open_with_flags(path.join("hisab.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?)?
                 {
                     replacement = Some(manifest);
                     break;
@@ -1632,7 +1703,43 @@ mod sanitized_replacement_tests {
             |row| row.get(0),
         ).unwrap();
         assert!(!deleted);
-        assert_eq!(crate::services::data_management::get_cleanup_generation(&restored), 2);
+        assert_eq!(crate::services::data_management::get_cleanup_generation(&restored).unwrap(), 2);
         assert!(verify_foreign_keys(&restored).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod inventory_limits {
+    use super::*;
+
+    #[test]
+    fn legacy_and_large_inventories_are_bounded_and_round_trip() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("manifest.json");
+        let mut m = BackupManifest {
+            format_version: 1, app_id: "hisab".into(), backup_id: "qa".into(),
+            label: "qa".into(), created_at: String::new(), db_sha256: "a".repeat(64),
+            db_size_bytes: 1, cleanup_generation: 0, attachments: vec![], attachments_included: true
+        };
+        for count in [18857,18858,25000,50000,MAX_RECEIPTS,MAX_RECEIPTS+1] {
+            for i in m.attachments.len()..count {
+                m.attachments.push(BackupAttachmentEntry {
+                    id: format!("{i:08}"), sha256: "b".repeat(64), size_bytes: 1,
+                    relative_path: format!("objects/{}-{i}-रसीद-తెలుగు.jpg","x".repeat(90))
+                });
+            }
+            let mut writer = std::io::BufWriter::new(File::create(&path).unwrap());
+            if count < 20000 { serde_json::to_writer_pretty(&mut writer,&m).unwrap(); }
+            else { serde_json::to_writer(&mut writer,&m).unwrap(); }
+            std::io::Write::flush(&mut writer).unwrap();
+            drop(writer);
+            assert!(path.metadata().unwrap().len() <= MANIFEST_LIMIT);
+            if count <= MAX_RECEIPTS { assert_eq!(read_manifest(root.path()).unwrap().attachments.len(),count); }
+            else { assert!(read_manifest(root.path()).is_err()); }
+        }
+        fs::write(&path, b"{").unwrap();
+        assert!(read_manifest(root.path()).is_err());
+        File::create(&path).unwrap().set_len(MANIFEST_LIMIT+1).unwrap();
+        assert!(read_manifest(root.path()).is_err());
     }
 }

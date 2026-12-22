@@ -793,8 +793,7 @@ pub fn connect_google_drive_oauth(
         &ep_ov,
         Some(&folder_id),
         Some(&business_id),
-    )
-    .unwrap_or_default();
+    )?;
 
     let now = Utc::now().to_rfc3339();
     state.with_conn(|conn| {
@@ -883,7 +882,7 @@ pub fn save_and_test_r2_config(
         .set_secret(SECRET_R2_SECRET_ACCESS_KEY, &cfg.secret_access_key)?;
 
     let business_id = state.with_conn(|conn| crate::db::get_db_instance_id(conn))?;
-    let existing = r2::list_managed_backups(&cfg, Some(&business_id)).unwrap_or_default();
+    let existing = r2::list_managed_backups(&cfg, Some(&business_id))?;
     let total_bytes: u64 = existing.iter().map(|b| b.ciphertext_size_bytes).sum();
     let enabled = input.enabled.unwrap_or(true);
     let now = Utc::now().to_rfc3339();

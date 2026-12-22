@@ -290,15 +290,12 @@ fn worker_has_retained_payroll(conn: &Connection, worker_id: &str, cutoff: &str)
     )?)
 }
 
-pub fn get_cleanup_generation(conn: &Connection) -> i64 {
-    conn.query_row(
-        "SELECT value FROM app_metadata WHERE key = 'cleanup_generation'",
-        [],
-        |r| r.get::<_, String>(0),
-    )
-    .ok()
-    .and_then(|s| s.parse::<i64>().ok())
-    .unwrap_or(0)
+pub fn get_cleanup_generation(conn: &Connection) -> AppResult<i64> {
+    let value: String = conn.query_row(
+        "SELECT value FROM app_metadata WHERE key = 'cleanup_generation'", [], |r| r.get(0)
+    )?;
+    value.parse::<i64>().ok().filter(|g| *g >= 0)
+        .ok_or_else(|| AppError::Validation("Invalid cleanup generation. Recovery review required.".into()))
 }
 
 fn compute_snapshot_hash(conn: &Connection) -> AppResult<String> {
@@ -310,7 +307,7 @@ fn compute_snapshot_hash(conn: &Connection) -> AppResult<String> {
     let policy = get_retention_policy_snapshot(conn)?;
     let inputs = serde_json::to_vec(&(
         revision,
-        get_cleanup_generation(conn),
+        get_cleanup_generation(conn)?,
         policy.effective_statutory_cutoff_date,
         policy.gst_earliest_deletable_date,
         policy.companies_act_earliest_deletable_date,
@@ -509,7 +506,7 @@ pub fn get_data_management_overview(
         legal_hold_parties_count,
         estimated_removable_tx_count: est_tx,
         estimated_removable_expense_count,
-        cleanup_generation: get_cleanup_generation(conn),
+        cleanup_generation: get_cleanup_generation(conn)?,
         last_cleanup_at: meta_opt("last_cleanup_at"),
         last_optimized_at: meta_opt("last_optimized_at"),
         last_housekeeping_at: meta_opt("last_housekeeping_at"),
@@ -1406,28 +1403,28 @@ pub(crate) fn prepare_cleanup_preview(
     // Estimate attachment unreferencing & bytes (excluding attachments still referenced elsewhere or in statutory archive)
     if attachment_ids.is_empty() && tx_ids_for_att.len() <= 2000 {
         for tid in &tx_ids_for_att {
-            if let Ok(Some(aid)) = conn
+            if let Some(aid) = conn
                 .query_row(
                     "SELECT receipt_attachment_id FROM transactions WHERE id = ?1",
                     [tid],
                     |r| r.get::<_, Option<String>>(0),
                 )
                 .optional()
-                .map(|o| o.flatten())
+                ?.flatten()
             {
                 attachment_ids.insert(aid);
             }
         }
     }
     for eid in &exp_ids_for_att {
-        if let Ok(Some(aid)) = conn
+        if let Some(aid) = conn
             .query_row(
                 "SELECT receipt_attachment_id FROM expenses WHERE id = ?1",
                 [eid],
                 |r| r.get::<_, Option<String>>(0),
             )
             .optional()
-            .map(|o| o.flatten())
+            ?.flatten()
         {
             attachment_ids.insert(aid);
         }
@@ -1435,37 +1432,21 @@ pub(crate) fn prepare_cleanup_preview(
     if !attachment_ids.is_empty() {
         let tx_set: HashSet<&str> = tx_ids_for_att.iter().map(String::as_str).collect();
         let exp_set: HashSet<&str> = exp_ids_for_att.iter().map(String::as_str).collect();
-        attachment_ids.retain(|aid| {
-            let still_in_stat: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM statutory_archived_transactions WHERE receipt_attachment_id = ?1",
-                    [aid],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if still_in_stat > 0 {
-                return false;
-            }
-            if let Ok(mut st) = conn.prepare("SELECT id FROM transactions WHERE receipt_attachment_id = ?1") {
-                if let Ok(rows) = st.query_map([aid], |r| r.get::<_, String>(0)) {
-                    for tid in rows.flatten() {
-                        if !tx_set.contains(tid.as_str()) {
-                            return false;
-                        }
-                    }
+        let mut removable = HashSet::new();
+        'candidate: for aid in &attachment_ids {
+            if protected_attachment(conn, aid)? { continue; }
+            for (sql, removed) in [
+                ("SELECT id FROM transactions WHERE receipt_attachment_id = ?1", &tx_set),
+                ("SELECT id FROM expenses WHERE receipt_attachment_id = ?1", &exp_set),
+            ] {
+                let mut stmt = conn.prepare(sql)?;
+                for id in stmt.query_map([aid], |r| r.get::<_, String>(0))? {
+                    if !removed.contains(id?.as_str()) { continue 'candidate; }
                 }
             }
-            if let Ok(mut st) = conn.prepare("SELECT id FROM expenses WHERE receipt_attachment_id = ?1") {
-                if let Ok(rows) = st.query_map([aid], |r| r.get::<_, String>(0)) {
-                    for eid in rows.flatten() {
-                        if !exp_set.contains(eid.as_str()) {
-                            return false;
-                        }
-                    }
-                }
-            }
-            true
-        });
+            removable.insert(aid.clone());
+        }
+        attachment_ids = removable;
     }
     let mut est_att_bytes = 0u64;
     for aid in &attachment_ids {
@@ -1474,8 +1455,7 @@ pub(crate) fn prepare_cleanup_preview(
                 "SELECT size_bytes FROM attachments WHERE id = ?1",
                 [aid],
                 |r| r.get(0),
-            )
-            .unwrap_or(0);
+            )?;
         est_att_bytes = est_att_bytes.saturating_add(sz.max(0) as u64);
     }
 
@@ -2086,6 +2066,13 @@ fn reconcile_customer_carry_forward(
     Ok(needed_opening)
 }
 
+pub(super) fn protected_attachment(conn: &Connection, id: &str) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM statutory_archived_transactions WHERE receipt_attachment_id=?1)
+         OR EXISTS(SELECT 1 FROM business_profile WHERE logo_attachment_id=?1)",
+        [id], |r| r.get(0))?)
+}
+
 fn queue_unreferenced_attachments(
     tx: &Connection,
     candidate_att_ids: &[String],
@@ -2105,12 +2092,7 @@ fn queue_unreferenced_attachments(
             [aid],
             |r| r.get(0),
         )?;
-        let ref_stat: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM statutory_archived_transactions WHERE receipt_attachment_id = ?1",
-            [aid],
-            |r| r.get(0),
-        )?;
-        if ref_tx > 0 || ref_exp > 0 || ref_stat > 0 {
+        if ref_tx > 0 || ref_exp > 0 || protected_attachment(tx, aid)? {
             continue;
         }
         let paths_row: Option<(String, Option<String>)> = tx
@@ -2313,7 +2295,7 @@ pub(crate) fn execute_cleanup_with_progress(
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         auth::verify_account_password(&tx, account_id, req.pin)?;
         let audit_id = Uuid::new_v4().to_string();
-        let new_gen = get_cleanup_generation(&tx) + 1;
+        let new_gen = get_cleanup_generation(&tx)?.checked_add(1).ok_or_else(|| AppError::Validation("Cleanup generation exhausted".into()))?;
 
         let preview_row: Option<(String, String, String, String)> = tx
             .query_row(

@@ -1510,7 +1510,7 @@ fn acceptance_automatic_maintenance_cloud_sanitization_offline_retry_crash_and_s
     let gen2_status = run_pending_maintenance(&restarted_state).unwrap();
     assert_eq!(gen2_status.phase, "COMPLETED");
     assert_eq!(
-        restarted_state.with_conn(|c| Ok(get_cleanup_generation(c))).unwrap(),
+        restarted_state.with_conn(|c| get_cleanup_generation(c)).unwrap(),
         2
     );
 
