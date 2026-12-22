@@ -1881,3 +1881,80 @@ At 20:37:34 IST a separate Windows process confirmed the recovery-password crede
 The snapshot integrity phase alone exceeded the complete backup target. From 20:07:30 to 20:35:37 UTC, process counters changed by 60,990,107,404 logical read bytes and 612.7 CPU seconds. Includes ~7 s of copying. This indicates heavy read amplification on a 5.37 GB snapshot. It does not measure physical reads or prove a lock wait. The UI reported the stages. Neither a speedup nor an 8–12 minute backup is established. No change to integrity strength. The published local database matched its manifest after compression.
 
 **Fresh B checkpoint.** The old baseline restore profile was offline with a clean exit and a zero-byte WAL. Its database hash matched before and after transparent NTFS compression. A exited cleanly after publication. Windows reported 11.11 GB free. No separate local test disk appeared. A new empty NTFS-compressed directory on C: was used for B to leave room for staging and rollback. This storage difference affects timing comparability. The same installed executable opened with its own data, WebView and Windows vault namespace. Confirmed zero transactions before selecting Recover Business from Cloud Backup and Google Drive. Google consent requested at 20:50:57 UTC. Pending live recovery, financial and attachment comparison, second open and republication. No substitute local restore.
+
+## 64. Fresh recovery and targeted SQLite verification (22 December 2026)
+
+Application B opened at zero postings and connected through the installed recovery UI. Google discovery selected the exact A archive `hisab_backup_20261221T200308Z_cloud` with attachments. A was not backed up again. Entry, confirmation and dashboard timestamps came from opt-b.jsonl. The 8c72aec checkout contained the a9b49fd executable from section 63.
+
+| Stage | Elapsed seconds |
+|---|---:|
+| Request through start of download | 0.797 |
+| Download and remote verification | 73.254 |
+| Authenticated decryption and extraction | 73.066 |
+| Manifest, space check and staging | 0.013 |
+| Incoming checksum | 38.153 |
+| SQLite integrity, first | 693.368 |
+| Foreign keys and attachment metadata, first | 72.616 |
+| Schema check and session cleanup | 0.120 |
+| Seal | 44.401 |
+| SQLite integrity, second | 643.238 |
+| Foreign keys and attachment metadata, second | 110.495 |
+| Preserve empty profile | 0.078 |
+| Published checksum | 41.716 |
+| Installation copy including attachments | 172.346 |
+| Pre-replacement check and activation | 33.296 |
+| Installed verification through UI phase reset | 30.066 |
+| Success notification | 0.694 |
+| Sign-in through usable dashboard | 1.967 |
+| **Total to dashboard** | **2,029.684** |
+
+These are differences between visible phase events, not isolated SQL traces. Confirmation to success was 33m 47.717s and to dashboard 33m 49.684s, above 30 minutes. Process peak working set observed through completion was 166,785,024 bytes. Free storage fell from 16.50 GB to 2.25 GB during installation, recovering to 9.38 GB. B used NTFS compression. Prior elapsed time of ~284 minutes included unmeasured VM idle time, so the entire improvement cannot be attributed to code.
+
+**Reconciliation PASS.** Independent opt-reconcile.jsonl matched all 35 business-table digests including transaction lines, journals, GST-bearing rows, summaries, P&L, sales, payments, customer and attachment links. 2,973,972 transactions, 2,975,376 entries, 5,950,756 journal lines, 1,255 customers, two receipts totaling 3,022 bytes with matching hashes. Debits and credits each 115,186,630,859 paise. Receivables ₹61,35,29,583.53 less payables ₹3,76,12,498.62 matched net 57,591,708,491 paise. Zero unexplained drift. The FY overview displayed Balanced (₹76,37,74,166.19). Reported profit ₹10,91,57,111.71 was explicitly incomplete due to missing unit costs on 285,799 sale lines. Matching data does not fill those missing costs. Separate post-install integrity_check returned ok in 1,239.897s and foreign_key_check returned zero violations in 49.364s. Fingerprinting took 414.703s on the uploaded snapshot and 216.409s on B. The read-only verifier created a zero-byte WAL and shared-memory file next to A's sealed snapshot. After checking creation times and exclusive access, these reader artifacts were moved outside the backup folder.
+
+**Section 63 timing reconciliation.** The four dominant stages account for 2,341.347s. The remaining 51.137s comprise 5.923s initial UI and preparation, 44.613s checksum, 0.064s attachment handling and publication, and 0.537s phase reset through observed success. This accounts for the full 2,392.484s without unexplained wait.
+
+**1dabb46.** The verified cloud image used schema 22, WAL and empty sessions and cleanup previews. Reproduction showed [WAL mode](https://sqlite.org/wal.html) conversion changed header bytes 18, 19, 27 and 95, and [unconditional empty DELETE](https://sqlite.org/lang_delete.html#the_truncate_optimization) changed 27 and 95. The old test counted two integrity passes. New snapshots switch only the private copy to rollback journal mode and omit transient previews. Legacy WAL images are authenticated before normalization and hashed again before the first full check. Empty cleanup writes are avoided. The final image is hashed again and any subsequent change still forces full revalidation. The regression now counts one full integrity and foreign-key pair on clean WAL, two with an expired preview. Larger bounded online copy batches reduce sleeps. A 256 MiB [cache target](https://sqlite.org/pragma.html#pragma_cache_size) on private validation connections addresses random reads. [Memory mapping](https://sqlite.org/mmap.html) was rejected because I/O failures can terminate the process. No encryption or durability changes. Targeted locked release tests passed 25 library, 7 retention, 11 cloud and 5 isolation/recovery. [GitHub integrity](https://github.com/Manthan-13521/HisabX/actions/runs/50982093916) passed.
+
+### Installed x64 verification, 1dabb46
+
+NSIS SHA-256 `8b68a763a4d63f71bfb0bb036670a6ea94519f5cd140ef7f7f928e2725167701`, installer exit 0. Installed SHA-256 matched extracted payload `482b581312ccf544b11ca4de1161bc54664e5de96546579056a19fccbe700031`. Windows 11 ARM VM restarted after approval. The second empty B profile inherited NTFS compression for recovery, with 14.77 GB free. Same Google archive and credentials through the installed login UI, no local restore. The original A backup was not repeated.
+
+| Stage | Optimized restore, seconds |
+|---|---:|
+| Startup of request | 0.868 |
+| Download and verification | 108.464 |
+| Decryption and extraction | 77.705 |
+| Manifest, disk and staging | 0.016 |
+| Original and normalized checksums | 38.262 + 35.947 |
+| Full SQLite integrity | 1099.185 |
+| Foreign keys and attachment metadata | 55.259 |
+| Schema and cleanup | 0.156 |
+| Seal | 64.504 |
+| Preserve profile | 0.080 |
+| Published checksum | 31.978 |
+| Installation | 176.547 |
+| Copy check and replacement | 34.496 |
+| Installed verification and UI reset | 30.223 |
+| Success notification and unlock | 1.050 + 1.828 |
+| **Total to dashboard** | **1756.568 (29m 16.568s)** |
+
+**Restore target met in one observed run.** 273.116 seconds faster end to end. One full check pair, no second check on unchanged normalized contents. The single integrity pass itself ran longer than either earlier pass. Do not extrapolate to other disks or hardware. Observed peak working set through recovery 316,276,736 bytes. Free space briefly reached 487,251,968 bytes during installation due to NTFS reservations. Application-level space estimates cannot guarantee sufficient physical headroom on compressed volumes.
+
+All six displayed dashboard totals matched. Independent reconciliation resumed after a shared-folder checkpoint write failed at table 32. The first 31 table hashes were retained and the four remaining tables completed with a local checkpoint. verified-b-compare.jsonl and verified-b-tail.jsonl confirm 35 matching tables and two matching attachments, 2,973,972 transactions, 1,255 customers, 5,950,756 journal lines, same debit, credit and customer totals and ₹0 drift. The independent standalone PRAGMAs above apply to first B. The optimized B ran full checks inside restore and exact post-install comparison separately.
+
+**B backup publication PASS, duration target FAIL.** The restored B application saved its recovery key in its own Windows credential namespace. Back Up Now required no additional key entry. Windows compression inheritance was turned off for new archive and backup files only to avoid reserving extra storage for incompressible ciphertext. Existing restored data stayed compressed. Google showed the latest two verified archives including the original A and new B `hisab_backup_20261222T063718Z_cloud` (1,031,757,678 bytes). The first view showed stale provider rows until refresh. Measured from the action to verification, not until the later list refresh.
+
+| B backup action | Seconds |
+|---|---:|
+| Preparation through destination check | 18.310 |
+| SQLite online copy | 145.476 |
+| Full snapshot integrity | 1949.695 |
+| SHA-256 | 41.259 |
+| Attachment handling and publication | 0.077 |
+| Compression and encryption | 218.048 |
+| Upload and Google verification | 102.467 |
+| UI reset through verification observation | 1.558 |
+| **Total** | **2476.890 (41m 16.890s)** |
+
+High impact remains. Copy time decreased from 268.860s to 145.476s on different profiles, but the integrity phase increased from 1,702.231s to 1,949.695s. From 06:39:59.982 to 07:12:08.402 UTC, Hisab accrued 674.1875 CPU seconds and 59,363,442,688 logical read bytes with only 24,720 bytes written. More than 11 database volumes of reads during a single check. The larger cache did not demonstrate a backup speedup. Cold storage, caching and ARM emulation were not isolated. No evidence attributes the delay to Drive. No fast-check substitution, skipped verification or increased timeout. Lifetime observed peak working set 368,844,800 bytes. Free space fell to 1.207 GB during upload and returned to 2.237 GB. Keep recovery copies and add headroom before more large operations. No unrestricted release, signature, native AMD64, or post-restart key persistence claim.
