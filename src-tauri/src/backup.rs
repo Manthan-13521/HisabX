@@ -193,17 +193,24 @@ pub(crate) fn create_backup_with_progress(
                 {
                     let source = snapshot.as_deref().unwrap_or(conn);
                     let backup = rusqlite::backup::Backup::new(source, &mut dst_conn)?;
-                    backup.run_to_completion(200, std::time::Duration::from_millis(2), None)?;
+                    // Yield between bounded batches on the private destination. With 4 KiB
+                    // pages this copies 4 MiB per step instead of sleeping every 800 KiB.
+                    backup.run_to_completion(1024, std::time::Duration::from_millis(2), None)?;
                 }
                 if let Some(snapshot) = snapshot {
                     snapshot.commit()?;
                 }
             }
-            dst_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            // Publish a standalone snapshot in the journal mode used during recovery.
+            // The live connection stays in WAL mode.
+            dst_conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
             dst_conn.execute("DELETE FROM auth_sessions", [])?;
+            if dst_conn.table_exists(None, "data_cleanup_previews")? {
+                dst_conn.execute("DELETE FROM data_cleanup_previews", [])?;
+            }
             dst_conn.execute("DELETE FROM attachments WHERE status = 'STAGING'", [])?;
             phase("Checking snapshot integrity");
-            dst_conn.execute_batch("PRAGMA cache_size=-131072;")?;
+            dst_conn.execute_batch("PRAGMA cache_size=-262144;")?;
             verify_db_integrity(&dst_conn)?;
             let generation = crate::services::data_management::get_cleanup_generation(&dst_conn);
             (committed_backup_attachments(&dst_conn)?, generation)
@@ -1059,7 +1066,7 @@ fn verify_snapshot_bytes(db: &Path, manifest: &BackupManifest) -> AppResult<()> 
 
 fn verify_snapshot_rows(conn: &Connection, manifest: &BackupManifest, phase: &dyn Fn(&'static str)) -> AppResult<()> {
     phase("Checking SQLite integrity");
-    conn.execute_batch("PRAGMA cache_size=-131072;")?;
+    conn.execute_batch("PRAGMA cache_size=-262144;")?;
     verify_db_integrity(conn)?;
     phase("Checking foreign keys");
     if !verify_foreign_keys(conn)? {
@@ -1161,13 +1168,18 @@ pub(crate) fn prepare_restore(
         } else {
             copy_flushed(&source, &db)?;
         }
-        phase("Verifying incoming checksum and SQLite integrity");
-        if regular_file(&db)?.len() != manifest.db_size_bytes || sha256_file(&db)? != manifest.db_sha256 {
-            return Err(AppError::Validation("Backup database checksum verification failed".into()));
-        }
+        phase("Verifying incoming checksum");
+        verify_snapshot_bytes(&db, &manifest)?;
         {
             let mut conn = Connection::open(&db)?;
+            let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
             conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+            // Older backups carry a WAL header. Bind the upcoming full checks to
+            // the normalized image, after authenticating the original above.
+            if journal.eq_ignore_ascii_case("wal") {
+                phase("Checksumming normalized recovery snapshot");
+                manifest.db_sha256 = sha256_file(&db)?;
+            }
             verify_snapshot_rows(&conn, &manifest, phase)?;
             if let Some(business_id) = cloud_business_id {
                 use crate::services::data_management::get_cleanup_generation;
@@ -1185,7 +1197,8 @@ pub(crate) fn prepare_restore(
                 return Err(AppError::Validation("Backup schema is newer than this Hisab release".into()));
             }
             // Restoring a snapshot must require a fresh sign-in, including for legacy backups.
-            conn.execute_batch("DELETE FROM auth_sessions; DELETE FROM data_cleanup_previews;")?;
+            // SQLite's unconditional DELETE can rewrite an empty table's header.
+            conn.execute_batch("DELETE FROM auth_sessions WHERE 1; DELETE FROM data_cleanup_previews WHERE 1;")?;
         }
         File::options().write(true).open(&db)?.sync_all()?;
         phase("Sealing the recovery snapshot");
@@ -1476,6 +1489,46 @@ fn replace_sanitized_local_backup(
 #[cfg(test)]
 mod sanitized_replacement_tests {
     use super::*;
+
+    #[test]
+    fn clean_wal_snapshot_needs_one_complete_restore_check() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = DbPaths::from_data_dir(root.path().to_owned()).unwrap();
+        let mut conn = crate::db::open_connection(&paths.db_path).unwrap();
+        crate::db::run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
+        let entry = create_backup(&conn, &paths, None, "source").unwrap();
+        drop(conn);
+        let folder = Path::new(&entry.path);
+        let db = folder.join("hisab.db");
+        // Reproduce the journal header in previous Windows cloud archives.
+        Connection::open(&db).unwrap().execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        let mut manifest = read_manifest(folder).unwrap();
+        manifest.db_sha256 = sha256_file(&db).unwrap();
+        fs::write(folder.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let stages = std::cell::RefCell::new(Vec::new());
+        let staged = prepare_restore(&paths, folder, None, &|s| stages.borrow_mut().push(s)).unwrap();
+        verify_snapshot_bytes(&staged.directory.path().join("hisab.db"), &staged.manifest).unwrap();
+        for phase in ["Checking SQLite integrity", "Checking foreign keys"] {
+            assert_eq!(stages.borrow().iter().filter(|&&s| s == phase).count(), 1, "{phase}");
+        }
+        drop(staged);
+        // A legacy image with transient state must still trigger the second pass.
+        let old = Connection::open(&db).unwrap();
+        old.execute_batch("INSERT INTO data_cleanup_previews
+            (preview_id, operation, payload_json, snapshot_hash, expires_at, created_at)
+            VALUES ('expired', 'test', '{}', 'test', '2000-01-01', '2000-01-01');").unwrap();
+        drop(old);
+        manifest.db_size_bytes = fs::metadata(&db).unwrap().len();
+        manifest.db_sha256 = sha256_file(&db).unwrap();
+        fs::write(folder.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        stages.borrow_mut().clear();
+        let staged = prepare_restore(&paths, folder, None, &|s| stages.borrow_mut().push(s)).unwrap();
+        for phase in ["Checking SQLite integrity", "Checking foreign keys"] {
+            assert_eq!(stages.borrow().iter().filter(|&&s| s == phase).count(), 2, "{phase}");
+        }
+        let clean = Connection::open(staged.directory.path().join("hisab.db")).unwrap();
+        assert_eq!(clean.query_row("SELECT COUNT(*) FROM data_cleanup_previews", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
 
     #[test]
     fn restore_rejects_changed_seal_before_installation() {
