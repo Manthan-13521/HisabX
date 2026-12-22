@@ -17,7 +17,7 @@ export function MaintenanceStatusBanner({ showWhenIdle = false }: Props) {
     queryFn: () => ipc.getMaintenanceStatus(),
     refetchInterval: (query) => {
       const ph = query.state.data?.phase;
-      return ph === "CLEANING_ATTACHMENTS" ||
+      return ph === "VERIFYING" || ph === "CLEANING_ATTACHMENTS" ||
         ph === "OPTIMIZING_DATA" ||
         ph === "UPDATING_BACKUPS"
         ? 1200
@@ -30,12 +30,12 @@ export function MaintenanceStatusBanner({ showWhenIdle = false }: Props) {
     const prev = prevPhaseRef.current;
     prevPhaseRef.current = status.phase;
     const wasRunning =
-      prev === "CLEANING_ATTACHMENTS" ||
+      prev === "VERIFYING" || prev === "CLEANING_ATTACHMENTS" ||
       prev === "OPTIMIZING_DATA" ||
       prev === "UPDATING_BACKUPS";
     if (
       wasRunning &&
-      (status.phase === "COMPLETED" || status.phase === "BACKUP_CLEANUP_PENDING")
+      (status.phase === "COMPLETED" || (status.phase === "BACKUP_CLEANUP_PENDING" || status.phase === "RETRY_PENDING"))
     ) {
       void qc.invalidateQueries({ queryKey: ["cloud-storage-usage"] });
       void qc.invalidateQueries({ queryKey: ["cloud-overview"] });
@@ -65,7 +65,7 @@ export function MaintenanceStatusBanner({ showWhenIdle = false }: Props) {
   if (status.phase === "IDLE" && !showWhenIdle) return null;
 
   const isRunning =
-    status.phase === "CLEANING_ATTACHMENTS" ||
+    status.phase === "VERIFYING" || status.phase === "CLEANING_ATTACHMENTS" ||
     status.phase === "OPTIMIZING_DATA" ||
     status.phase === "UPDATING_BACKUPS";
 
@@ -91,7 +91,7 @@ export function MaintenanceStatusBanner({ showWhenIdle = false }: Props) {
     );
   }
 
-  if (status.phase === "BACKUP_CLEANUP_PENDING") {
+  if ((status.phase === "BACKUP_CLEANUP_PENDING" || status.phase === "RETRY_PENDING")) {
     return (
       <div
         role="status"
@@ -114,7 +114,7 @@ export function MaintenanceStatusBanner({ showWhenIdle = false }: Props) {
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-semibold disabled:opacity-50"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${retryMut.isPending ? "animate-spin" : ""}`} />
-          {retryMut.isPending ? "Retrying..." : "Retry Backup Cleanup"}
+          {retryMut.isPending ? "Retrying..." : status.phase === "RETRY_PENDING" ? "Retry Maintenance" : "Retry Backup Cleanup"}
         </button>
       </div>
     );

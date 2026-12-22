@@ -46,7 +46,9 @@ export function DashboardPage() {
     };
   }, [preset, customStart, customEnd, fyStart]);
 
+  const datesReady = preset !== "custom" || (!!customStart && !!customEnd && customStart <= customEnd);
   const { data: stats, isLoading } = useQuery({
+    enabled: datesReady,
     queryKey: ["dashboard-stats", effectiveRange],
     queryFn: () => ipc.getDashboardStats(effectiveRange),
   });
@@ -162,7 +164,7 @@ export function DashboardPage() {
       </div>
 
       {/* 9 Required Metrics */}
-      {isLoading || !stats ? (
+      {!datesReady ? <p>Choose a valid start and end date.</p> : isLoading || !stats ? (
         <div className="p-12 flex items-center justify-center gap-2 text-muted text-sm">
           <Loader2 className="w-4 h-4 animate-spin text-brand" />
           Calculating figures...

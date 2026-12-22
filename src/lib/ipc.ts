@@ -2134,6 +2134,8 @@ export interface MaintenanceStatusView {
     | "CLEANING_ATTACHMENTS"
     | "OPTIMIZING_DATA"
     | "UPDATING_BACKUPS"
+    | "RETRY_PENDING"
+    | "VERIFYING"
     | "BACKUP_CLEANUP_PENDING"
     | "COMPLETED";
   statusLabel: string;

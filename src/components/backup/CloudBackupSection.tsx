@@ -86,7 +86,7 @@ export function CloudBackupSection() {
   const [recoveryModalOpen, setRecoveryModalOpen] = useState(false);
   const [refreshingStorage, setRefreshingStorage] = useState(false);
 
-  const { data: overview } = useQuery({
+  const { data: overview, isLoading: loadingCloud, error: cloudError } = useQuery({
     queryKey: ["cloud-overview"],
     queryFn: () => ipc.getCloudOverview(),
   });
@@ -218,7 +218,7 @@ export function CloudBackupSection() {
       const okCount = outcomes.filter((o) => o?.success).length;
       const failCount = outcomes.length - okCount;
       if (failCount === 0 && okCount > 0) {
-        toast.success(`Encrypted cloud backup verified on ${okCount} provider(s)`);
+        toast.success(`Encrypted backup uploaded and checked on ${okCount} provider(s)`);
       } else if (okCount > 0 && failCount > 0) {
         toast.error(`Uploaded to ${okCount} provider(s); ${failCount} failed and queued to retry`);
       } else if (failCount > 0) {
@@ -303,15 +303,15 @@ export function CloudBackupSection() {
 
           <div className="grid grid-cols-2 gap-2.5">
             <div className="p-2.5 rounded-xl bg-surface border border-border">
-              <div className="text-[11px] text-muted">Active backups</div>
+              <div className="text-[11px] text-muted">Last known backups</div>
               <div className="text-lg font-bold text-foreground">
-                {gd?.activeBackupCount ?? 0} / {gd?.retentionLimit ?? 2}
+                {loadingCloud ? "Loading…" : cloudError || !gd?.connected || gd.lastError ? "Unknown" : `${gd.activeBackupCount} / ${gd.retentionLimit}`}
               </div>
             </div>
             <div className="p-2.5 rounded-xl bg-surface border border-border">
               <div className="text-[11px] text-muted">Storage used</div>
               <div className="text-lg font-bold text-foreground">
-                {formatStorageSize(gd?.totalBytesUsed ?? 0)}
+                {cloudError || !gd?.connected || gd.lastError ? "Unknown" : formatStorageSize(gd.totalBytesUsed)}
               </div>
               {gd?.quotaTotalBytes ? (
                 <div className="text-[10px] text-muted">
@@ -368,7 +368,7 @@ export function CloudBackupSection() {
                     </div>
                   </div>
                   <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400 shrink-0">
-                    <ShieldCheck className="w-3 h-3" /> Encrypted · Verified
+                    <ShieldCheck className="w-3 h-3" /> Encrypted · Remote listing
                   </span>
                 </div>
               ))}
@@ -460,15 +460,15 @@ export function CloudBackupSection() {
 
           <div className="grid grid-cols-2 gap-2.5">
             <div className="p-2.5 rounded-xl bg-surface border border-border">
-              <div className="text-[11px] text-muted">Active backups</div>
+              <div className="text-[11px] text-muted">Last known backups</div>
               <div className="text-lg font-bold text-foreground">
-                {r2?.activeBackupCount ?? 0} / {r2?.retentionLimit ?? 2}
+                {loadingCloud ? "Loading…" : cloudError || !r2?.connected || r2.lastError ? "Unknown" : `${r2.activeBackupCount} / ${r2.retentionLimit}`}
               </div>
             </div>
             <div className="p-2.5 rounded-xl bg-surface border border-border">
               <div className="text-[11px] text-muted">Storage used</div>
               <div className="text-lg font-bold text-foreground">
-                {formatStorageSize(r2?.totalBytesUsed ?? 0)}
+                {cloudError || !r2?.connected || r2.lastError ? "Unknown" : formatStorageSize(r2.totalBytesUsed)}
               </div>
               <div className="text-[10px] text-muted">10 GB free-tier baseline</div>
             </div>
@@ -520,7 +520,7 @@ export function CloudBackupSection() {
                     </div>
                   </div>
                   <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400 shrink-0">
-                    <ShieldCheck className="w-3 h-3" /> Encrypted · Verified
+                    <ShieldCheck className="w-3 h-3" /> Encrypted · Remote listing
                   </span>
                 </div>
               ))}

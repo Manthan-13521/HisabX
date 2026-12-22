@@ -80,8 +80,8 @@ pub fn get_maintenance_status(conn: &Connection) -> AppResult<MaintenanceStatusV
     }))
 }
 
-fn update_phase(state: &AppState, phase: &str, label: &str) {
-    let _ = state.with_conn(|conn| {
+fn update_phase(state: &AppState, phase: &str, label: &str) -> AppResult<()> {
+    state.with_conn(|conn| {
         conn.execute(
             "UPDATE maintenance_job_state
              SET phase = ?1, status_label = ?2, updated_at = ?3
@@ -89,27 +89,24 @@ fn update_phase(state: &AppState, phase: &str, label: &str) {
             params![phase, label, Utc::now().to_rfc3339()],
         )?;
         Ok(())
-    });
+    })
 }
 
-fn has_meaningful_reclaimable_space(conn: &Connection) -> (bool, u64, u64) {
+fn has_meaningful_reclaimable_space(conn: &Connection) -> AppResult<(bool, u64, u64)> {
     let page_count: u64 = conn
-        .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
-        .unwrap_or(0)
+        .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))?
         .max(1) as u64;
     let freelist_count: u64 = conn
-        .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
-        .unwrap_or(0)
+        .query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))?
         .max(0) as u64;
     let page_size: u64 = conn
-        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
-        .unwrap_or(4096)
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))?
         .max(0) as u64;
     let reclaimable_bytes = freelist_count.saturating_mul(page_size);
     let reclaimable_pct = (freelist_count.saturating_mul(100)) / page_count;
     let should_vacuum = reclaimable_bytes >= VACUUM_MIN_RECLAIMABLE_BYTES
         || (page_count > 256 && reclaimable_pct >= VACUUM_MIN_RECLAIMABLE_PCT);
-    (should_vacuum, reclaimable_bytes, reclaimable_pct)
+    Ok((should_vacuum, reclaimable_bytes, reclaimable_pct))
 }
 
 /// Runs any persisted pending maintenance steps under `maintenance_lock` in strict
@@ -118,6 +115,22 @@ fn has_meaningful_reclaimable_space(conn: &Connection) -> (bool, u64, u64) {
 pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusView> {
     let _worker = state.pending_maintenance_worker.lock()
         .map_err(|_| AppError::Internal("Pending maintenance worker lock poisoned".into()))?;
+    let result = perform_maintenance(state);
+    if let Err(err) = &result {
+        state.with_conn(|conn| {
+            conn.execute(
+                "UPDATE maintenance_job_state SET phase='RETRY_PENDING',
+                 status_label='Financial cleanup committed. Maintenance pending retry.',
+                 last_error=?1, updated_at=?2 WHERE id=1 AND phase IN
+                 ('CLEANING_ATTACHMENTS','OPTIMIZING_DATA','UPDATING_BACKUPS','VERIFYING')",
+                params![err.to_string(), Utc::now().to_rfc3339()])?;
+            Ok(())
+        })?;
+    }
+    result
+}
+
+fn perform_maintenance(state: &AppState) -> AppResult<MaintenanceStatusView> {
     let maint_guard = state
         .maintenance_lock
         .lock()
@@ -142,7 +155,7 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
 
     // 1. Clean unreferenced attachments, thumbnails, orphaned files & temp dirs
     if initial.pending_attachments {
-        update_phase(state, "CLEANING_ATTACHMENTS", "Cleaning unused attachments");
+        update_phase(state, "CLEANING_ATTACHMENTS", "Cleaning unused attachments")?;
         let _guard = state.backup_lock.try_lock()
             .map_err(|_| AppError::Conflict("Backup busy. Receipt cleanup pending retry.".into()))?;
         state.with_conn(|conn| clean_unnecessary_files(conn, &state.paths))?;
@@ -157,12 +170,12 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
 
     // 2. Checkpoint SQLite WAL and conditionally VACUUM when meaningful space is reclaimable
     if initial.pending_optimize {
-        update_phase(state, "OPTIMIZING_DATA", "Optimizing data");
+        update_phase(state, "OPTIMIZING_DATA", "Optimizing data")?;
         let (should_vacuum, _reclaim_bytes, _reclaim_pct) = state.with_conn(|conn| {
             // A report or backup may pin the WAL. Do not wait for it while
             // holding the command writer. SQLite can checkpoint the rest later.
             conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")?;
-            Ok(has_meaningful_reclaimable_space(conn))
+            has_meaningful_reclaimable_space(conn)
         })?;
 
         if should_vacuum {
@@ -177,6 +190,7 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
         })?;
     }
 
+    update_phase(state, "VERIFYING", "Checking balances and references")?;
     // The read-only audit can run alongside a different cleanup. The backup
     // lock protects the active SQLite file from replacement while the read
     // snapshot is open. Release it before taking the maintenance lock again.
@@ -225,7 +239,7 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
     // 3. Replace local and cloud managed backups with verified sanitized snapshots
     let mut local_failed_msg: Option<String> = None;
     if initial.pending_local_backup {
-        update_phase(state, "UPDATING_BACKUPS", "Updating backups");
+        update_phase(state, "UPDATING_BACKUPS", "Updating backups")?;
         let local_res = (|| {
             let _bkp_guard = state
                 .backup_lock
@@ -242,13 +256,13 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
         })();
         match local_res {
             Ok(_) => {
-                let _ = state.with_conn(|conn| {
+                state.with_conn(|conn| {
                     conn.execute(
                         "UPDATE maintenance_job_state SET pending_local_backup = 0, updated_at = ?1 WHERE id = 1",
                         [Utc::now().to_rfc3339()],
                     )?;
                     Ok(())
-                });
+                })?;
             }
             Err(err) => {
                 local_failed_msg = Some(format!("Local sanitized backup pending: {err}"));
@@ -261,8 +275,7 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
         .with_conn(|conn| {
             let s = cloud::sync::load_cloud_settings(conn)?;
             Ok(s.google_drive_enabled || s.r2_enabled)
-        })
-        .unwrap_or(false);
+        })?;
 
     if initial.pending_cloud_backup || initial.cloud_cleanup_pending || any_cloud_enabled {
         let should_run_cloud = state
@@ -272,15 +285,13 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
                         "SELECT google_drive_enabled, r2_enabled FROM cloud_backup_settings WHERE id = 1",
                         [],
                         |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .unwrap_or((0, 0));
+                    )?;
                 let gd_p: i64 = if gd_on != 0 {
                     conn.query_row(
                         "SELECT sanitized_cleanup_pending FROM cloud_provider_state WHERE provider = 'google_drive'",
                         [],
                         |r| r.get(0),
-                    )
-                    .unwrap_or(0)
+                    )?
                 } else {
                     0
                 };
@@ -289,17 +300,15 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
                         "SELECT sanitized_cleanup_pending FROM cloud_provider_state WHERE provider = 'cloudflare_r2'",
                         [],
                         |r| r.get(0),
-                    )
-                    .unwrap_or(0)
+                    )?
                 } else {
                     0
                 };
                 Ok(gd_p != 0 || r2_p != 0 || initial.pending_cloud_backup)
-            })
-            .unwrap_or(false);
+            })?;
 
         if should_run_cloud && any_cloud_enabled {
-            update_phase(state, "UPDATING_BACKUPS", "Updating backups");
+            update_phase(state, "UPDATING_BACKUPS", "Updating backups")?;
             match cloud::sync::replace_cloud_backups_with_sanitized_for_maintenance(state, false) {
                 Ok(res) => {
                     cloud_warnings = res.warnings;
@@ -309,7 +318,7 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
                 }
             }
         } else if !any_cloud_enabled {
-            let _ = state.with_conn(|conn| {
+            state.with_conn(|conn| {
                 conn.execute(
                     "UPDATE maintenance_job_state
                      SET pending_cloud_backup = 0, cloud_cleanup_pending = 0, updated_at = ?1
@@ -317,7 +326,7 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
                     [Utc::now().to_rfc3339()],
                 )?;
                 Ok(())
-            });
+            })?;
         }
     }
 
@@ -327,15 +336,13 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
                 "SELECT google_drive_enabled, r2_enabled FROM cloud_backup_settings WHERE id = 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or((0, 0));
+            )?;
         let gd_pending: i64 = if gd_on != 0 {
             conn.query_row(
                 "SELECT sanitized_cleanup_pending FROM cloud_provider_state WHERE provider = 'google_drive'",
                 [],
                 |r| r.get(0),
-            )
-            .unwrap_or(0)
+            )?
         } else {
             0
         };
@@ -344,8 +351,7 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
                 "SELECT sanitized_cleanup_pending FROM cloud_provider_state WHERE provider = 'cloudflare_r2'",
                 [],
                 |r| r.get(0),
-            )
-            .unwrap_or(0)
+            )?
         } else {
             0
         };
@@ -354,10 +360,10 @@ pub fn run_pending_maintenance(state: &AppState) -> AppResult<MaintenanceStatusV
                 "SELECT pending_local_backup FROM maintenance_job_state WHERE id = 1",
                 [],
                 |r| r.get(0),
-            )
-            .unwrap_or(0);
+            )?;
 
-        let cloud_pending = gd_pending != 0 || r2_pending != 0;
+        let cloud_pending = gd_pending != 0 || r2_pending != 0
+            || cloud_warnings.iter().any(|w| w.starts_with("Cloud backup cleanup pending:"));
         let now_str = Utc::now().to_rfc3339();
 
         if local_pending != 0 || cloud_pending {
