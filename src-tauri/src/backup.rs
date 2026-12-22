@@ -15,8 +15,10 @@ pub const RETENTION_KEEP_COUNT: usize = 3;
 // pages on demand and releases them when the connection closes before hashing.
 fn snapshot_cache_kib(bytes: u64, available: u64) -> i64 {
     const GIB: u64 = 1 << 30;
-    if bytes >= 2 * GIB && available >= 3 * GIB {
-        1024 * 1024
+    if bytes >= 2 * GIB && available > 2 * GIB {
+        // Leave at least 1.5 GiB for Windows and concurrent work, allowing
+        // additional margin for SQLite page headers and allocator overhead.
+        ((available - 2 * GIB) / 1024 + 256 * 1024).min(1024 * 1024) as i64
     } else {
         256 * 1024
     }
@@ -1527,6 +1529,7 @@ mod sanitized_replacement_tests {
         assert_eq!(snapshot_cache_kib(gib, 4 * gib), 262144);
         assert_eq!(snapshot_cache_kib(5 * gib, 0), 262144);
         assert_eq!(snapshot_cache_kib(5 * gib, 2 * gib), 262144);
+        assert_eq!(snapshot_cache_kib(5 * gib, 5 * gib / 2), 786432);
         assert_eq!(snapshot_cache_kib(5 * gib, 3 * gib), 1048576);
         assert_eq!(snapshot_cache_kib(u64::MAX, u64::MAX), 1048576);
     }
