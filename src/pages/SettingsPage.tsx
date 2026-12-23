@@ -105,18 +105,18 @@ export function SettingsPage() {
     queryFn: () => ipc.listProductCatalog(undefined, true),
   });
 
-  const { data: backups = [] } = useQuery({
+  const backupList = useQuery({
     queryKey: ["backups-list"],
     queryFn: () => ipc.listBackups(),
   });
 
-  const { data: preRestores = [] } = useQuery({
+  const snapshotList = useQuery({
     queryKey: ["pre-restores-list"],
     queryFn: () => ipc.listPreRestores(),
   });
 
-  const recentBackups = backups.slice(0, 3);
-  const recentRestores = preRestores.slice(0, 3);
+  const recentBackups = backupList.data?.slice(0, 3) ?? [];
+  const recentRestores = snapshotList.data?.slice(0, 3) ?? [];
 
   const { data: healthSummary, isFetching: healthFetching, refetch: refetchHealth } = useQuery({
     queryKey: ["system-health-summary"],
@@ -623,9 +623,18 @@ export function SettingsPage() {
           <div className="space-y-1.5 text-xs">
             <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-muted">
               <span>Regular Backups (Latest 3)</span>
-              <span>{recentBackups.length} / 3</span>
+              <span>{backupList.isSuccess ? `${recentBackups.length} / 3` : "—"}</span>
             </div>
-            {recentBackups.length === 0 ? (
+            {backupList.isPending ? (
+              <p role="status">Loading regular backups…</p>
+            ) : backupList.isError ? (
+              <div role="alert" className="space-y-1 text-amber-500">
+                <p>Could not read regular backups. Check access to the backup folder.</p>
+                <button type="button" className="underline" onClick={() => void backupList.refetch()}>
+                  Retry regular backups
+                </button>
+              </div>
+            ) : recentBackups.length === 0 ? (
               <div className="p-2.5 rounded-xl bg-background border border-border text-muted">
                 No backups created yet. Click &quot;Create Backup Now&quot; to create one.
               </div>
@@ -661,9 +670,18 @@ export function SettingsPage() {
               <span className="inline-flex items-center gap-1">
                 <History className="w-3 h-3" /> Pre-Restore Snapshots (Latest 3)
               </span>
-              <span>{recentRestores.length} / 3</span>
+              <span>{snapshotList.isSuccess ? `${recentRestores.length} / 3` : "—"}</span>
             </div>
-            {recentRestores.length === 0 ? (
+            {snapshotList.isPending ? (
+              <p role="status">Loading pre-restore snapshots…</p>
+            ) : snapshotList.isError ? (
+              <div role="alert" className="space-y-1 text-amber-500">
+                <p>Could not read pre-restore snapshots. Check access to the backup folder.</p>
+                <button type="button" className="underline" onClick={() => void snapshotList.refetch()}>
+                  Retry pre-restore snapshots
+                </button>
+              </div>
+            ) : recentRestores.length === 0 ? (
               <div className="p-2.5 rounded-xl bg-background border border-border text-muted">
                 No restore snapshots yet. Hisab automatically saves your previous database here before every restore.
               </div>
@@ -837,8 +855,9 @@ export function SettingsPage() {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-muted pt-1">
                   <div>
-                    Local backups: {healthSummary.localBackupCount} (
-                    {(healthSummary.localBackupBytes / (1024 * 1024)).toFixed(2)} MB) • Customers:{" "}
+                    Local backups: {backupList.isSuccess && snapshotList.isSuccess
+                      ? `${healthSummary.localBackupCount} (${(healthSummary.localBackupBytes / (1024 * 1024)).toFixed(2)} MB)`
+                      : "Unavailable"} • Customers:{" "}
                     {healthSummary.customerCount.toLocaleString("en-IN")} • Invoices:{" "}
                     {healthSummary.invoiceCount.toLocaleString("en-IN")}
                   </div>

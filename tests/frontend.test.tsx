@@ -1307,6 +1307,25 @@ describe("Hisab primary pages render & core interactions", () => {
     expect(await screen.findByText(/^Balanced \(/)).toBeInTheDocument();
   });
 
+  it("keeps unreadable recovery lists distinct from empty lists and retries independently", async () => {
+    const base = invokeMock.getMockImplementation()!;
+    const failed = new Set(["cmd_list_backups", "cmd_list_pre_restores"]);
+    invokeMock.mockImplementation(async (command: string, args: unknown) => {
+      if (failed.has(command)) throw new Error("Cannot read folder");
+      return base(command, args);
+    });
+    wrap(<SettingsPage />);
+    const retry = await screen.findByRole("button", { name: "Retry regular backups" });
+    expect(screen.queryByText(/No backups created yet/)).toBeNull();
+    expect(screen.queryByText(/No restore snapshots yet/)).toBeNull();
+    failed.delete("cmd_list_backups");
+    fireEvent.click(retry);
+    expect(await screen.findByText(/No backups created yet/)).toBeInTheDocument();
+    failed.delete("cmd_list_pre_restores");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry pre-restore snapshots" }));
+    expect(await screen.findByText(/No restore snapshots yet/)).toBeInTheDocument();
+  });
+
   it("renders Business Settings with profile, backups, cloud backup cards, and diagnostics", async () => {
     wrap(<SettingsPage />);
     expect(await screen.findByDisplayValue("Sharma Trading Co.")).toBeInTheDocument();
