@@ -2364,3 +2364,14 @@ The disposable large profile's daily setting was turned off for the final restar
 Final unsigned installer for 4849701, Hisab_1.0.0_x64-setup.exe, SHA-256 `162e0fdaf5953eba5304e2cf86611e59b73a61cded120d8e3e7b17f028d8b4b9`. Bundled executable SHA-256 `02f83ad74e9581a3699a345593010ead1e0e872177851b87af765c06cbff5149`.
 
 [Hosted integrity CI for 4849701](https://github.com/Manthan-13521/HisabX/actions/runs/51218783896) passed in 8 min 11 s. The following commit updates only this report.
+
+## 70. Full-size local recovery follow-up — 2026-12-23 UTC
+
+**Local recovery PASS on Windows 11 ARM, x64 emulation. Commercial release remains blocked.** Code 4849701, installer and extracted executable hashes matched §69. Authenticode reported NotSigned. Used the bundled executable in an isolated directory, without running setup again. Hosted integrity checks passed on [44df6dc](https://github.com/Manthan-13521/HisabX/actions/runs/51220223821).
+
+- Read-only SQLite backup of the retained 3M fixture into a disposable profile took 108.849 s. Source and copy both had 2,973,972 transactions totaling 114,821,250,193 paise. Daily snapshot folder timestamps spanned approximately 20m 10s (04:41:02–05:01:12 UTC), 5,368,152,064 database bytes and two attachments. This does not establish a manual backup under 20 minutes.
+- Fresh empty test profile with QA credential setup and mandatory PIN rotation. Through the Windows UI, Restore Path and Confirm Restore at 05:02:15.579 returned to login in 1,527.716 s. Unlock and opening Synthetic customer 139 brought the total to **1,530.217 s (25m 30s)**, within 30 minutes. Five-minute sampling saw SQLite verification and recovery snapshot sealing. Exact individual internal stage durations were unavailable.
+- Independent checks after restore took 1,574.120 s, excluded from UI time. All 35 business tables matched the retained source by count and row values. Both attachment SHA-256 hashes matched. Restored transaction count and amount matched above. 1,255 customers, aggregate current due 57,591,708,491 paise. Debits and credits each 115,186,630,859 paise, ₹0 drift. Foreign-key check returned no rows and full SQLite integrity returned ok.
+- Saved comparison and UI logs outside Git. Removed disposable QA24 profiles and snapshots after shutdown. Original database retained, 27.57 GB free in Windows. Live cloud disabled throughout. No cloud backups changed.
+
+Closes this local recovery case only. Section 69 outstanding cases, separate provider tests, native AMD64, physical interruption, security validation, signing and pilot acceptance still gate release. No merge or publication.
