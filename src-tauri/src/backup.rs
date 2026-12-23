@@ -1179,7 +1179,8 @@ fn verify_snapshot_bytes(db: &Path, manifest: &BackupManifest) -> AppResult<()> 
 
 fn verify_snapshot_rows(conn: &Connection, manifest: &BackupManifest, phase: &dyn Fn(&'static str)) -> AppResult<()> {
     phase("Checking SQLite integrity");
-    conn.execute_batch("PRAGMA cache_size=-262144;")?;
+    let cache_kib = snapshot_cache_kib(manifest.db_size_bytes, snapshot_memory_headroom());
+    conn.pragma_update(None, "cache_size", -cache_kib)?;
     verify_db_integrity(conn)?;
     phase("Checking foreign keys");
     if !verify_foreign_keys(conn)? {

@@ -241,7 +241,10 @@ export function SettingsPage() {
       await refreshStatus();
       toast.success("Backup restored cleanly! Please sign in to continue.");
     },
-    onError: (err) => toast.error(parseIpcError(err)),
+    onError: () => {
+      setRestorePin("");
+      setRestoreConfirmText("");
+    },
   });
 
   const toggleAutoBackupMut = useMutation({
@@ -265,6 +268,7 @@ export function SettingsPage() {
   ) => {
     setRestorePin("");
     setRestoreConfirmText("");
+    restoreMut.reset();
     setPendingRestoreTarget({ path, label, kind });
   };
 
@@ -999,6 +1003,11 @@ export function SettingsPage() {
               {restoreMut.isPending ? "Restoring…" : "Confirm Restore"}
             </button>
           </div>
+          {restoreMut.isError && (
+            <p role="alert" className="text-sm text-rose-500">
+              {parseIpcError(restoreMut.error)}
+            </p>
+          )}
           {restoreMut.isPending && (
             <p role="status" className="text-xs text-muted">
               {backupProgress?.operation === "restore" ? backupProgress.phase : "Waiting for restore access"}

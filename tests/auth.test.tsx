@@ -135,6 +135,7 @@ describe("AuthProvider session sync & backup restore", () => {
   it("clears stale session and returns to LoginPage after backup restore invalidates old DB sessions", async () => {
     let validToken: string | null = null;
 
+    let fullDisk = true;
     invokeMock.mockImplementation((cmd: string, args: Record<string, unknown> = {}) => {
       switch (cmd) {
         case "cmd_login":
@@ -257,6 +258,7 @@ describe("AuthProvider session sync & backup restore", () => {
         case "cmd_validate_and_restore_backup":
           expect(args.password).toBe("1234");
           expect(args.confirmText).toBe("RESTORE");
+          if (fullDisk) return Promise.reject(new Error("Insufficient free disk space"));
           // Restoring an older backup replaces auth_sessions with older DB state
           validToken = null;
           return Promise.resolve("C:\\Backups\\pre_restore_1");
@@ -295,6 +297,14 @@ describe("AuthProvider session sync & backup restore", () => {
       target: { value: "RESTORE" },
     });
     expect(confirmBtn).not.toBeDisabled();
+    fireEvent.click(confirmBtn);
+    expect(await screen.findByText(/Insufficient free disk space/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Enter Current PIN/i)).toHaveValue("");
+    expect(screen.getByPlaceholderText("Type RESTORE")).toHaveValue("");
+    expect(confirmBtn).toBeDisabled();
+    fullDisk = false;
+    fireEvent.change(screen.getByLabelText(/Enter Current PIN/i), { target: { value: "1234" } });
+    fireEvent.change(screen.getByPlaceholderText("Type RESTORE"), { target: { value: "RESTORE" } });
     fireEvent.click(confirmBtn);
 
     await waitFor(() => {
