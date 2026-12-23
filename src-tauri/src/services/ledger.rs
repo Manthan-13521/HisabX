@@ -1129,6 +1129,7 @@ pub(crate) fn sales_register_for_export(
     sales_register(conn, filter, true, false)
 }
 
+#[derive(Clone, Copy)]
 enum ActiveRegister {
     Sales,
     Payments,
@@ -1179,8 +1180,10 @@ fn cache_active_search(conn: &Connection, entry: ActiveSearchCache) {
     }
 }
 
-/// Look up the first indexed page and totals in a single SQLite snapshot.
-/// Other filters, later pages and exports keep their normal path.
+const MAX_SHARED_MATCHES: i64 = 4096;
+
+/// Public page size and the bounded internal ID set serve different purposes.
+/// Only hydrate a direction or export from IDs when the entire set fits.
 fn active_search_page(
     conn: &Connection,
     filter: &TransactionFilter,
@@ -1188,14 +1191,9 @@ fn active_search_page(
     register: ActiveRegister,
     cache_allowed: bool,
 ) -> AppResult<Option<ActiveSearchPage>> {
-    let Some(term) = filter.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+    if filter.search.as_deref().is_none_or(|term| term.trim().is_empty()) {
         return Ok(None);
-    };
-    let amount_sort = matches!(register, ActiveRegister::Sales) && filter.sort_by.as_deref() == Some("amount");
-    let payment_method = filter.payment_method.as_deref()
-        .map(str::trim)
-        .filter(|method| !method.is_empty() && !method.eq_ignore_ascii_case("all"))
-        .map(str::to_lowercase);
+    }
     // Direction is applied by query_transactions when it hydrates these IDs.
     // Keep both directions in the candidate set only if it is complete, since
     // filtering a truncated page would silently omit eligible sales.
@@ -1219,14 +1217,51 @@ fn active_search_page(
             return Ok(Some(page));
         }
     }
-    if all_matches {
-        // Reuse only complete bounded result sets. Larger exports use the full SQL path.
-        let mut first = filter.clone();
-        first.page = Some(1);
-        first.limit = Some(200);
-        return Ok(active_search_page(conn, &first, false, register, cache_allowed)?
-            .filter(|page| page.count <= 200));
+    if !all_matches && filter.page.unwrap_or(1) <= 1 && filter.cursor_epoch_ms.is_none() {
+        let limit = filter.limit.unwrap_or(50).clamp(1, 200);
+        return indexed_candidates(conn, filter, register, cache_allowed, limit);
     }
+
+    // Probe with a public page first. Asking every matching party for 4096
+    // IDs up front would penalize broad queries that must fall back anyway.
+    let mut first = filter.clone();
+    // Only reset the probe. query_transactions seeks within the complete set
+    // using the original page, cursor, order and direction.
+    first.page = Some(1);
+    first.cursor_epoch_ms = None;
+    first.cursor_created_at = None;
+    first.cursor_id = None;
+    first.cursor_dir = None;
+    let Some(page) = indexed_candidates(conn, &first, register, cache_allowed, 200)? else {
+        return Ok(None);
+    };
+    if page.count <= 200 {
+        return Ok(Some(page));
+    }
+    if page.count > MAX_SHARED_MATCHES {
+        return Ok(None);
+    }
+    // Recheck the second query's own count in case the snapshot changed.
+    let limit = page.count;
+    Ok(indexed_candidates(conn, &first, register, cache_allowed, limit)?
+        .filter(|result| result.count <= limit))
+}
+
+fn indexed_candidates(
+    conn: &Connection,
+    filter: &TransactionFilter,
+    register: ActiveRegister,
+    cache_allowed: bool,
+    limit: i64,
+) -> AppResult<Option<ActiveSearchPage>> {
+    let Some(term) = filter.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let amount_sort = matches!(register, ActiveRegister::Sales) && filter.sort_by.as_deref() == Some("amount");
+    let payment_method = filter.payment_method.as_deref()
+        .map(str::trim)
+        .filter(|method| !method.is_empty() && !method.eq_ignore_ascii_case("all"))
+        .map(str::to_lowercase);
     if filter.include_reversed.unwrap_or(true)
         || filter.only_payments.unwrap_or(false)
         || filter.page.unwrap_or(1) > 1
@@ -1303,7 +1338,6 @@ fn active_search_page(
         else if folded.split(['%', '_']).any(|part| part.chars().count() >= 3) { 0 }
         else { 2 };
     let pattern = format!("%{folded}%");
-    let limit = filter.limit.unwrap_or(50).clamp(1, 200);
     let reg_kind: u8 = match register {
         ActiveRegister::Sales if amount_sort => 3,
         ActiveRegister::Sales => 1,
@@ -1421,7 +1455,6 @@ fn sales_register(
         } else if !all_matches && sale_filter.search.as_deref().is_some_and(|s| !s.trim().is_empty()) {
             // Retain a bounded ID set while computing exact totals in the same scan.
             // Large searches only retain their totals and use SQL pagination as before.
-            const MAX_SHARED_MATCHES: i64 = 4096;
             let (where_sql, binds) = build_transaction_where_clause(&sale_filter)?;
             let (total, sent, received, sent_count, received_count, ids):
                 (i64, i64, i64, i64, i64, Option<String>) = conn.query_row(
@@ -2193,5 +2226,73 @@ mod filter_contract {
         assert_eq!(clause("opening").unwrap(), clause("opening_balance").unwrap());
         assert!(clause("opening_balance").unwrap().0.contains("OPENING"));
         assert!(clause("unknown_kind").is_err());
+    }
+}
+
+#[cfg(test)]
+mod bounded_register_tests {
+    use super::*;
+
+    #[test]
+    fn complete_direction_and_export_cross_public_page_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::db::DbPaths::from_data_dir(temp.path().join("profile")).unwrap();
+        let mut conn = crate::db::open_connection(&paths.db_path).unwrap();
+        crate::db::run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
+        crate::db::seed_defaults(&conn, "unused").unwrap();
+        conn.execute("INSERT INTO customers(id,name,name_lower,created_at_epoch_ms,created_at,updated_at) VALUES ('p','Boundary party','boundary party',0,'2026-01-01','2026-01-01')", []).unwrap();
+        let filter = TransactionFilter {
+            search: Some("Boundary party".into()), include_reversed: Some(false),
+            transaction_type: Some("received".into()), ..Default::default()
+        };
+        let tx = conn.transaction().unwrap();
+        for i in 0..=4096 {
+            tx.execute("INSERT INTO transactions(id,customer_id,tx_date,tx_date_epoch_ms,category,transaction_type,
+                amount_paise,paid_amount_paise,created_at,updated_at)
+                VALUES (?1,'p','2026-01-01',?2,'SALE',?3,105,19,'2026-01-01','2026-01-01')",
+                rusqlite::params![format!("t{i}"), i as i64, if i < 201 { "received" } else { "sent" }]).unwrap();
+            if matches!(i, 199 | 200 | 4095 | 4096) {
+                if i == 200 {
+                    let next = TransactionFilter {
+                        category: Some("PAYMENT_OR_INLINE".into()),
+                        transaction_type: None,
+                        page: Some(2),
+                        limit: Some(50),
+                        cursor_epoch_ms: Some(151),
+                        cursor_created_at: Some("2026-01-01".into()),
+                        cursor_id: Some("t151".into()),
+                        cursor_dir: Some("next".into()),
+                        ..filter.clone()
+                    };
+                    assert!(active_search_page(&tx, &next, false, ActiveRegister::Payments, false)
+                        .unwrap().is_some());
+                    let second = list_payments_with_summary(&tx, &next).unwrap();
+                    assert_eq!(second.data.len(), 50);
+                    assert_eq!(second.data[0].id, "t150");
+                    assert_eq!(second.data[49].id, "t101");
+                    let back = TransactionFilter {
+                        page: Some(1),
+                        cursor_epoch_ms: Some(150),
+                        cursor_id: Some("t150".into()),
+                        cursor_dir: Some("prev".into()),
+                        ..next
+                    };
+                    let first = list_payments_with_summary(&tx, &back).unwrap();
+                    assert_eq!(first.data.len(), 50);
+                    assert_eq!(first.data[0].id, "t200");
+                    assert_eq!(first.data[49].id, "t151");
+                }
+                let indexed = active_search_page(&tx, &filter, true, ActiveRegister::Sales, false).unwrap();
+                assert_eq!(indexed.is_some(), i < 4096, "candidate count {}", i + 1);
+                let export = sales_register_for_export(&tx, &filter).unwrap();
+                let n = (i + 1).min(201);
+                assert_eq!(export.data.len(), n);
+                assert_eq!(export.received_total_paise, n as i64 * 105);
+                assert_eq!(export.sent_total_paise, 0);
+                for (rank, row) in export.data.iter().enumerate() {
+                    assert_eq!(row.id, format!("t{}", n - rank - 1));
+                }
+            }
+        }
     }
 }
