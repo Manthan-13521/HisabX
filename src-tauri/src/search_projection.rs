@@ -199,6 +199,22 @@ mod tests {
                         sort_dir: Some(dir.into()), limit: Some(5),
                         ..Default::default()
                     };
+                    for direction in ["sent", "received"] {
+                        let scoped = TransactionFilter {
+                            transaction_type: Some(direction.into()), ..filter.clone()
+                        };
+                        let register = ledger::list_sales_register(conn, &scoped).unwrap();
+                        let export = ledger::sales_register_for_export(conn, &scoped).unwrap();
+                        let expected = ledger::list_transactions(conn, &TransactionFilter {
+                            limit: Some(200), ..scoped
+                        }).unwrap();
+                        assert_eq!(export.total, expected.total);
+                        assert_eq!(register.total, expected.total);
+                        assert_eq!(ids(&export.data), ids(&expected.data));
+                        assert_eq!(ids(&register.data), ids(&expected.data[..expected.data.len().min(5)]));
+                        assert_eq!(export.sent_total_paise + export.received_total_paise,
+                            expected.data.iter().map(|t| t.amount_paise).sum::<i64>());
+                    }
                     let global = ledger::list_sales_register(conn, &filter).unwrap();
                     let page = ledger::list_transactions(conn, &filter).unwrap();
                     let all = ledger::list_transactions(conn, &TransactionFilter { limit: Some(200), ..filter }).unwrap();

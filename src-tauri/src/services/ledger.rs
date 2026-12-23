@@ -1196,6 +1196,29 @@ fn active_search_page(
         .map(str::trim)
         .filter(|method| !method.is_empty() && !method.eq_ignore_ascii_case("all"))
         .map(str::to_lowercase);
+    // Direction is applied by query_transactions when it hydrates these IDs.
+    // Keep both directions in the candidate set only if it is complete, since
+    // filtering a truncated page would silently omit eligible sales.
+    if matches!(register, ActiveRegister::Sales) {
+        let direction = filter.transaction_type.as_deref().unwrap_or("").trim();
+        if matches!(direction, "sent" | "received") {
+            let mut both = filter.clone();
+            both.transaction_type = None;
+            let Some(mut page) = active_search_page(conn, &both, true, register, cache_allowed)? else {
+                return Ok(None);
+            };
+            if direction == "sent" {
+                page.count = page.first_count;
+                page.second_count = 0;
+                page.second_total = 0;
+            } else {
+                page.count = page.second_count;
+                page.first_count = 0;
+                page.first_total = 0;
+            }
+            return Ok(Some(page));
+        }
+    }
     if all_matches {
         // Reuse only complete bounded result sets. Larger exports use the full SQL path.
         let mut first = filter.clone();
