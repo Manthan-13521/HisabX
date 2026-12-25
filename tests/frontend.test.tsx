@@ -226,6 +226,8 @@ function installDefaultInvokeMocks() {
           data: [
             {
               id: "cust_1",
+              city: "Bengaluru",
+              customerCode: "01234",
               name: "Rajeshwari Traders",
               phone: "9880011223",
               businessName: "Rajeshwari Electricals",
@@ -285,6 +287,8 @@ function installDefaultInvokeMocks() {
           limit: 50,
           totalPages: 1,
         });
+      case "cmd_daily_skill":
+        return Promise.resolve([]);
       case "cmd_list_sales_register":
         return Promise.resolve({
           data: [sampleMultiItemSale],
@@ -1143,6 +1147,26 @@ describe("Hisab primary pages render & core interactions", () => {
     wrap(<CustomersPage />);
     expect(await screen.findByText("Rajeshwari Traders")).toBeInTheDocument();
     expect(screen.getAllByText(/Receivable/i).length).toBeGreaterThan(0);
+    const totals = screen.getByLabelText("Customer totals");
+    expect(totals.querySelectorAll("dd")).toHaveLength(3);
+    expect(totals).toHaveTextContent("Total Customers1Total Payable₹800.00Total Receivable₹3,860.00");
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "cmd_list_customers")).toHaveLength(1);
+  });
+
+  it("displays the customer ID and preserves business details when editing city", async () => {
+    wrap(<CustomersPage />);
+    expect(await screen.findByText("#01234")).toBeInTheDocument();
+    expect(screen.queryByText("Rajeshwari Electricals")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit Rajeshwari Traders" }));
+    const city = screen.getByLabelText("City");
+    expect(city).toHaveValue("Bengaluru");
+    expect(screen.getByLabelText("Business Name")).toHaveValue("Rajeshwari Electricals");
+    fireEvent.change(city, { target: { value: " Mysuru " } });
+    invokeMock.mockResolvedValueOnce({});
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("cmd_update_customer", expect.objectContaining({
+      city: "Mysuru", input: expect.objectContaining({ id: "cust_1", businessName: "Rajeshwari Electricals" }),
+    })));
   });
 
   it("renders CustomerDetailPage with 7 clean ledger columns including separate Qty & Unit Price", async () => {
@@ -1341,6 +1365,18 @@ describe("Hisab primary pages render & core interactions", () => {
     failed.delete("cmd_list_pre_restores");
     fireEvent.click(await screen.findByRole("button", { name: "Retry pre-restore snapshots" }));
     expect(await screen.findByText(/No restore snapshots yet/)).toBeInTheDocument();
+  });
+
+  it("installs and removes the daily skill only when requested", async () => {
+    wrap(<SettingsPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: /Security/i }));
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "cmd_daily_skill")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Install AI skill" }));
+    expect(await screen.findByText(/Skill installed/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Remove skill" }));
+    expect(await screen.findByText(/Skill removed/i)).toBeInTheDocument();
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "cmd_daily_skill").map(([,args]) => args.enable))
+      .toEqual([true, false]);
   });
 
   it("renders Business Settings with profile, backups, cloud backup cards, and diagnostics", async () => {

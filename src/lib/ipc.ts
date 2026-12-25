@@ -240,6 +240,8 @@ export interface CustomerActivitySummary {
 }
 
 export interface CustomerRecord {
+  city?: string;
+  customerCode?: string | null;
   id: string;
   name: string;
   phone: string;
@@ -274,6 +276,7 @@ export interface CustomerDetailResponse {
 }
 
 export interface CreateCustomerInput {
+  city?: string;
   name: string;
   phone?: string;
   businessName?: string;
@@ -285,6 +288,7 @@ export interface CreateCustomerInput {
 }
 
 export interface UpdateCustomerInput {
+  city?: string;
   id: string;
   expectedRevision: number;
   name: string;
@@ -1389,6 +1393,7 @@ export const ipc = {
     authedInvoke<void>("cmd_change_password", { currentPassword, newPassword }),
 
   // Business Profile & Product Catalog
+  setDailySkill: (enable: boolean) => authedInvoke<string[]>("cmd_daily_skill", { enable }),
   getBusinessProfile: () => authedReadInvoke<BusinessProfile>("cmd_get_business_profile"),
   updateBusinessProfile: (input: UpdateBusinessProfileInput) =>
     authedInvoke<BusinessProfile>("cmd_update_business_profile", { input }),
@@ -1400,10 +1405,10 @@ export const ipc = {
   // Customers
   listCustomers: (filter: CustomerListFilter = {}, replacePrevious = false) =>
     authedReadInvoke<PaginatedResponse<CustomerRecord>>("cmd_list_customers", { filter, replacePrevious }),
-  createCustomer: (input: CreateCustomerInput) =>
-    authedInvoke<CustomerRecord>("cmd_create_customer", { input }),
-  updateCustomer: (input: UpdateCustomerInput) =>
-    authedInvoke<CustomerRecord>("cmd_update_customer", { input }),
+  createCustomer: ({ city, ...input }: CreateCustomerInput) =>
+    authedInvoke<CustomerRecord>("cmd_create_customer", { input, city }),
+  updateCustomer: ({ city, ...input }: UpdateCustomerInput) =>
+    authedInvoke<CustomerRecord>("cmd_update_customer", { input, city }),
   getCustomerDetail: (customerId: string) =>
     authedReadInvoke<CustomerDetailResponse>("cmd_get_customer_detail", { customerId }),
 

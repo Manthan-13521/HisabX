@@ -2549,3 +2549,42 @@ Unsigned local build. Live Windows layout, fresh install, upgrade, repair, unins
 ## 78. First-login change for 1.0.3
 
 Baseline 7d0c834, section 77. Only the salted provisioning hash is supplied to new business accounts. Existing passwords are preserved. With fail-closed isolation and memory secrets, cargo test --release --locked --test hisab_isolation_and_security passed initial_pin_only_authorizes_replacement_and_revokes_all_initial_sessions and the explicit stdin-driven fresh_business_password_rotation_and_reopen case (--ignored --nocapture). The temporary synthetic database rejected the prior PIN, enforced replacement before access, kept the changed password across reopening, rejected reuse and required legacy PIN rotation. Vitest passed 53/53. Windows x64 build, generated installer checks, nine archive entries, binary comparison and provisioning hash presence passed. Installer SHA-256 is 3cbddf62b0dc693d655df56db29bb98e283be7f2f966012941f487ecb65e4f34. Unsigned and unpublished. Live Windows login and installer acceptance remain untested.
+
+## 79. Windows 11 ARM UTM upgrade verification, 25 December 2026
+
+Observed startup failure in the old installed app on schema 23. The v1.0.3 installer matched section 78 before execution. Selected Install, Do not uninstall and Next. Setup completed, created a desktop shortcut and launched Hisab automatically. The installed x64 executable matched SHA-256 055024ec7c489350af36b7ca430f4fa5880c29c9357174e65ff2e74011e1ed80. Saved the old QA launcher as Open Hisab 3M QA.cmd.pre103 and updated its executable reference with the same isolated synthetic profile, in-memory secrets and fail-closed isolation. Read-only SQL confirmed schema 23 and 2,974,001 transactions, matching the earlier count. Reopened through Hisab 3M QA, authenticated with the existing password and saw populated dashboard balances. No database copy, restore or downgrade. This verifies upgrade and startup under emulation only. Fresh Windows setup, native x64, full ledger integrity and five-round regression on 1.0.3 remain unverified.
+
+## 80. Login lockout and countdown, 25 December 2026
+
+Local changes after the ef800fe UI redesign. On macOS the release-mode hisab_isolation_and_security test auth_argon2_lockout_and_password_rotation passed on a temporary synthetic profile with memory secrets and fail-closed isolation. Checked attempts 1–10 with simulated expiry, unchanged deadlines during lock, structured IPC deadline, successful reset and session invalidation. Vitest passed 56/56 including simulated 1, 10 and 15 minute countdowns. TypeScript and Vite production build passed. No Windows installer, live Windows lockout or publication for this change.
+
+## 81. Customer directory totals
+
+After section 80, the Customers page reuses the unfiltered directory count and live dashboard balances. The existing Customers render test passed before editing. TypeScript and all 56 Vitest tests passed afterward, including three displayed totals and one initial directory request. Mocked frontend coverage only. No backend changes or live Windows verification for this addition.
+
+## 82. Customer city and five-digit lookup codes
+
+Before editing, 54 library tests and the customer directory reversal test passed. Two loopback tests failed with permission errors. After schema 24, 54 library, 7 backup retention, 3 isolation/recovery and 23 production integrity tests passed locally, including migration, same-name lookup, edits, reopen and ID retirement. Four network tests were excluded due to loopback restrictions. Rust reported a debug stripping warning. TypeScript, Vite and 57 Vitest tests passed. An in-memory SQLite check covered 100,000 unique codes, two overflow rows, retirement and duplicate rejection. Codes are permanent per ledger. After exhaustion, new customer creation fails and excess legacy customers retain UUIDs without codes.
+
+Playwright server binding and Chromium launch were blocked. No installed Windows or 3M acceptance run for this change. Older builds cannot open upgraded databases.
+
+## 83. Daily entry assistant instructions
+
+Documentation only. The project guide links to skills/hisab-daily-entry/SKILL.md. Five targeted frontend checks passed before writing and 45 mocked frontend tests passed during drafting. Final static checks matched 13 UI strings and 10 workflow instructions. Manual walkthrough expectations for synthetic sheets follow.
+
+- Automatic, matching #01234 and name, dated sale of 3 units at ₹100 plus ₹20 transport and a separate ₹50 UPI payment sent to the customer. Save ₹320 Product Sent and ₹50 Payment Given without approval, then reconcile both in Entry.
+- Review with the same sheet on an empty ledger. Wait for approval before saving either transaction.
+- Missing date, mismatched second row, ₹319 written total or possible duplicate. Hold the whole batch in either mode.
+- Timeout on the first save. Check the register and stop before the second save. Switching modes alone never retries a transaction.
+
+These are instruction walkthroughs. No live OCR, assistant preference persistence, Windows writes or end-to-end agent execution were tested.
+
+## 84. Hisab 1.0.4 Windows x64 candidate, 25 December 2026
+
+Base ef800fe plus sections 80–83 and the authenticated opt-in skill installation under Business Settings → Security. The skill is embedded in the executable. Installation writes static instructions to the current user's three assistant skill directories. It supplies no credentials or screen permissions. Remove skips changed files.
+
+- Baseline Settings render passed. Final vitest run passed 58 tests including the Settings install/remove actions. TypeScript and Vite passed via npm run build.
+- Release-mode cargo test --locked with temporary profiles, HISAB_FAIL_CLOSED_ISOLATION=1, memory secrets and PROPTEST_CASES=64 passed 56 library, 7 retention, 3 isolation/recovery, 23 production integrity and 2 targeted login tests. File tests repeated installation five times and checked changed-file preservation, removal and directory link refusal on macOS.
+- Four local network cases were filtered out (checked_range_retry, large_backup_streams, interrupted_and_corrupted_cloud, scheduled_cloud_sync_recovers). Playwright was blocked by EPERM binding 127.0.0.1:14180. UTM contained an active older session. No changes to its business data. Live Windows 1.0.4 setup, AI tool discovery and handwritten entry were not verified.
+- Tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis used the cached SDK. Debug symbol and linker warnings occurred. 7zz verified nine archive entries. The extracted Windows x64 GUI binary contains the exact bundled SKILL.md. Compared with the original x64 executable, only Tauri's three-byte NSIS bundle marker changed. No Playwright, test profiles or databases were present as installer files.
+- Unsigned installer SHA-256 9d8ff333c817a010e45a4024eadde670891ff1a29c2342a62f413169eeecb5dd. Extracted application SHA-256 ea445ee2ad1e4d221776df2b5d5ab2fdd4a2a528d9541ba2b56b384ef421fe86. Back up before schema 24. This evidence does not establish native Windows acceptance.

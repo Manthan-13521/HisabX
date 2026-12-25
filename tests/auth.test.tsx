@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 
@@ -88,6 +88,37 @@ describe("AuthProvider session sync & backup restore", () => {
   afterEach(() => {
     cleanup();
     setAuthToken(null);
+  });
+
+  it.each([1, 10, 15])("counts down a %i minute lock and re-enables login", async (minutes) => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_login") {
+        throw JSON.stringify({
+          code: "ACCOUNT_LOCKED",
+          lockedUntil: new Date(Date.now() + minutes * 60000).toISOString(),
+          message: "Too many attempts. Please try again later.",
+        });
+      }
+      return { authenticated: false, dbIntegrityOk: true, startupWarnings: [] };
+    });
+    renderWithAuth();
+    const input = await screen.findByPlaceholderText("Enter password");
+    const button = screen.getByRole("button", { name: /Unlock Hisab Vault/i });
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(input, { target: { value: "wrong" } });
+      await act(async () => { fireEvent.click(button); });
+      expect(screen.getByRole("timer")).toHaveTextContent(`Try again in ${minutes} min`);
+      expect(button).toBeDisabled();
+      expect(input).toHaveValue("");
+      act(() => vi.advanceTimersByTime(minutes * 60000 - 1000));
+      expect(screen.getByRole("timer")).toHaveTextContent("Try again in 1 sec");
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.queryByRole("timer")).toBeNull();
+      expect(button).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("requires default PIN replacement before loading business routes", async () => {

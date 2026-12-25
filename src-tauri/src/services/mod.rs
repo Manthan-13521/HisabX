@@ -2,6 +2,7 @@ pub mod accounting;
 pub mod analytics;
 pub mod business;
 pub mod customer_export;
+pub(crate) mod customer_codes;
 pub mod customers;
 pub mod data_management;
 pub mod downloads;

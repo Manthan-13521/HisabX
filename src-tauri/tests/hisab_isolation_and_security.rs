@@ -190,20 +190,28 @@ fn auth_argon2_lockout_and_password_rotation() {
                 [&h],
             )?;
 
-            // Wrong password attempts fail with Unauthorized and then AccountLocked after 5 tries
-            for i in 0..4 {
-                let res = auth::login(conn, "business", format!("wrong{i}"));
-                assert!(matches!(res, Err(AppError::Unauthorized)));
+            for attempt in 1..=10 {
+                let start = chrono::Utc::now();
+                let result = auth::login(conn, "business", "wrong".into());
+                if attempt <= 3 {
+                    assert!(matches!(result, Err(AppError::Unauthorized)));
+                    continue;
+                }
+                let err = result.err().unwrap();
+                let AppError::AccountLocked { until } = &err else { panic!("expected lock") };
+                let payload: serde_json::Value = serde_json::from_str(&err.to_ipc_string()).unwrap();
+                assert_eq!(payload["lockedUntil"], until.as_str());
+                let deadline = chrono::DateTime::parse_from_rfc3339(until).unwrap();
+                let wait = chrono::Duration::minutes(if attempt <= 5 { 1 } else if attempt <= 8 { 10 } else { 15 });
+                assert!(deadline >= start + wait && deadline <= chrono::Utc::now() + wait);
+                assert!(matches!(auth::login(conn, "business", "HisabPass#1".into()),
+                    Err(AppError::AccountLocked { until: ref same }) if same == until));
+                // Simulate expiration without resetting the accumulated failures.
+                conn.execute("UPDATE auth_account SET locked_until = '2000-01-01T00:00:00Z'", [])?;
             }
-            let locked = auth::login(conn, "business", "wrong4".into());
-            assert!(matches!(locked, Err(AppError::AccountLocked { .. })));
-
-            // Reset lock for valid login test
-            conn.execute(
-                "UPDATE auth_account SET failed_attempts = 0, locked_until = NULL",
-                [],
-            )?;
             let s1 = auth::login(conn, "business", "HisabPass#1".into())?;
+            let failures: i64 = conn.query_row("SELECT failed_attempts FROM auth_account WHERE username='business'", [], |r| r.get(0))?;
+            assert_eq!(failures, 0);
             let s2 = auth::login(conn, "business", "HisabPass#1".into())?;
 
             auth::change_password(conn, &s1.token, "HisabPass#1".into(), "HisabPass#2".into())?;

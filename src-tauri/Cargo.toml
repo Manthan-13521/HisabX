@@ -1,6 +1,6 @@
 [package]
 name = "hisab-desktop"
-version = "1.0.3"
+version = "1.0.4"
 description = "Hisab Desktop — Simple Offline Business Accounting, Sales, Payments, Payroll, Expenses & Reporting"
 authors = ["Hisab"]
 edition = "2021"

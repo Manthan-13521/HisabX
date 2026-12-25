@@ -53,7 +53,7 @@ const SETTINGS_TABS: {
   { id: "products", label: "Products", desc: "Saved items & rates", icon: Package },
   { id: "backups", label: "Local Backups", desc: "Daily copies & restore", icon: DatabaseBackup },
   { id: "cloud", label: "Cloud Backup", desc: "Google Drive & R2", icon: Cloud },
-  { id: "security", label: "Security", desc: "Theme, PIN & shortcuts", icon: KeyRound },
+  { id: "security", label: "Security", desc: "PIN, shortcuts & AI", icon: KeyRound },
   { id: "health", label: "System Health", desc: "Storage & integrity", icon: Activity },
 ];
 
@@ -356,6 +356,8 @@ export function SettingsPage() {
     setRestorePin("");
     setRestoreConfirmText("");
   };
+
+  const dailySkill = useMutation({ mutationFn: ipc.setDailySkill });
 
   const changePinMut = useMutation({
     mutationFn: () => ipc.changePassword(curPin, newPin),
@@ -1135,7 +1137,7 @@ export function SettingsPage() {
             <PanelHeader
               icon={ShieldCheck}
               title="Security"
-              subtitle="Appearance, login PIN, and keyboard shortcuts."
+              subtitle="Appearance, login PIN, keyboard shortcuts and AI entry."
             />
 
             <div className={`${GROUP_CARD_CLS} divide-y divide-border-subtle`}>
@@ -1228,6 +1230,36 @@ export function SettingsPage() {
                   </button>
                 </div>
               </form>
+
+              <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex-1 min-w-[220px]">
+                  <div className="text-sm font-medium text-foreground">AI daily entry</div>
+                  <p className="text-xs text-muted mt-1">
+                    Add Hisab instructions to Codex, Claude Code and Antigravity for this Windows user.
+                    No records are shared. Screen control requires separate access.
+                  </p>
+                  {dailySkill.isError && <p role="alert" className="text-xs text-red-500 mt-2">{parseIpcError(dailySkill.error)}</p>}
+                  {dailySkill.isSuccess && (
+                    <p role="status" className="text-xs text-foreground mt-2">
+                      {dailySkill.data.length
+                        ? `Could not ${dailySkill.variables ? "install" : "remove"} for ${dailySkill.data.join(", ")}. Check permissions or a different existing skill.`
+                        : dailySkill.variables
+                          ? "Skill installed. Restart your assistant and ask it to enter a Hisab sheet."
+                          : "Skill removed. Restart your assistant."}
+                    </p>
+                  )}
+                </div>
+                <div className="flex gap-2">
+                  <button type="button" disabled={dailySkill.isPending} onClick={() => dailySkill.mutate(false)}
+                    className="px-3 py-2 text-xs font-medium text-muted hover:text-foreground disabled:opacity-50">
+                    Remove skill
+                  </button>
+                  <button type="button" disabled={dailySkill.isPending} onClick={() => dailySkill.mutate(true)}
+                    className="px-3 py-2 text-xs font-semibold rounded-xl bg-brand text-white hover:opacity-95 disabled:opacity-50">
+                    Install AI skill
+                  </button>
+                </div>
+              </div>
 
               {/* Shortcuts Row */}
               <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-3">

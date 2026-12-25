@@ -6,7 +6,7 @@ pub enum AppError {
     #[error("Authentication required")]
     Unauthorized,
 
-    #[error("Account locked until {until}. Please wait before trying again.")]
+    #[error("Too many attempts. Please try again later.")]
     AccountLocked { until: String },
 
     #[error("Too many requests. Please slow down.")]
@@ -54,6 +54,8 @@ pub enum AppError {
 pub struct ErrorPayload {
     pub code: &'static str,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked_until: Option<String>,
 }
 
 impl AppError {
@@ -83,6 +85,10 @@ impl AppError {
         let payload = ErrorPayload {
             code: self.code(),
             message: self.to_string(),
+            locked_until: match self {
+                Self::AccountLocked { until } => Some(until.clone()),
+                _ => None,
+            },
         };
         serde_json::to_string(&payload).unwrap_or_else(|_| self.to_string())
     }

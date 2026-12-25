@@ -85,18 +85,26 @@ pub fn build_customer_where_clause(
 
     if let Some(ref s) = filter.search {
         let trimmed = s.trim();
-        if !trimmed.is_empty() {
+        if let Some(code) = trimmed.strip_prefix('#').filter(|v| v.bytes().all(|b| b.is_ascii_digit())) {
+            clauses.push("id = (SELECT customer_id FROM customer_codes WHERE code = ?1)".into());
+            bind_vals.push(SqlValue::Text(code.to_owned()));
+        } else if !trimmed.is_empty() {
             let pat = format!("%{}%", trimmed.to_lowercase());
             let phone_pat = format!("%{}%", trimmed);
             let p1 = bind_vals.len() + 1;
             let p2 = bind_vals.len() + 2;
             let p3 = bind_vals.len() + 3;
-            clauses.push(format!(
-                "(name_lower LIKE ?{p1} OR phone LIKE ?{p2} OR business_name_lower LIKE ?{p3})"
-            ));
+            let matches = format!("name_lower LIKE ?{p1} OR phone LIKE ?{p2} OR business_name_lower LIKE ?{p3}");
             bind_vals.push(SqlValue::Text(pat.clone()));
             bind_vals.push(SqlValue::Text(phone_pat));
             bind_vals.push(SqlValue::Text(pat));
+            if trimmed.len() == 5 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                clauses.push(format!("(id = (SELECT customer_id FROM customer_codes WHERE code = ?4)
+                    OR (NOT EXISTS (SELECT 1 FROM customer_codes WHERE code = ?4) AND ({matches})))"));
+                bind_vals.push(SqlValue::Text(trimmed.to_owned()));
+            } else {
+                clauses.push(format!("({matches})"));
+            }
         }
     }
 
@@ -301,7 +309,9 @@ fn list_customers_in_snapshot(
     let query_sql = format!(
         "SELECT id, name, phone, business_name, gst_number, address, notes,
                 opening_balance_paise, total_purchase_paise, total_paid_paise, current_due_paise,
-                created_at, updated_at, revision
+                created_at, updated_at, revision,
+                (SELECT city FROM customer_codes WHERE customer_id=customers.id),
+                (SELECT code FROM customer_codes WHERE customer_id=customers.id)
          FROM customers
          {where_sql}
          ORDER BY name_lower ASC, id ASC
@@ -326,6 +336,8 @@ fn list_customers_in_snapshot(
                 created_at: r.get(11)?,
                 updated_at: r.get(12)?,
                 revision: r.get(13)?,
+                city: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                customer_code: r.get(15)?,
                 last_sale: None,
                 last_payment: None,
             })
@@ -354,13 +366,22 @@ fn list_customers_in_snapshot(
 }
 
 pub fn create_customer(conn: &mut Connection, input: CreateCustomerInput) -> AppResult<CustomerRecord> {
+    create_customer_with_city(conn, input, "")
+}
+
+pub fn create_customer_with_city(conn: &mut Connection, input: CreateCustomerInput, city: &str) -> AppResult<CustomerRecord> {
     let tx = conn.transaction()?;
-    let rec = create_customer_in_tx(&tx, input)?;
+    let rec = create_in_city(&tx, input, city)?;
     tx.commit()?;
     Ok(rec)
 }
 
 pub fn create_customer_in_tx(conn: &Connection, input: CreateCustomerInput) -> AppResult<CustomerRecord> {
+    create_in_city(conn, input, "")
+}
+
+fn create_in_city(conn: &Connection, input: CreateCustomerInput, city: &str) -> AppResult<CustomerRecord> {
+    let city = super::customer_codes::normalize(city)?;
     let name: String = input.name.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() || name.len() > 200 {
         return Err(AppError::Validation(
@@ -432,6 +453,8 @@ pub fn create_customer_in_tx(conn: &Connection, input: CreateCustomerInput) -> A
             now_epoch,
         ],
     )?;
+
+    super::customer_codes::assign(conn, &id, &city)?;
 
     if opening_balance_paise != 0 {
         let (op_date, op_epoch) = parse_tx_date(input.opening_date.as_deref())?;
@@ -511,6 +534,10 @@ pub fn create_customer_in_tx(conn: &Connection, input: CreateCustomerInput) -> A
 }
 
 pub fn update_customer(conn: &mut Connection, input: UpdateCustomerInput) -> AppResult<CustomerRecord> {
+    update_customer_with_city(conn, input, None)
+}
+
+pub fn update_customer_with_city(conn: &mut Connection, input: UpdateCustomerInput, city: Option<&str>) -> AppResult<CustomerRecord> {
     if input.expected_revision < 1 {
         return Err(AppError::Validation("Valid customer revision token is required".into()));
     }
@@ -594,6 +621,12 @@ pub fn update_customer(conn: &mut Connection, input: UpdateCustomerInput) -> App
             "This customer record was modified concurrently. Please refresh and try again.".into(),
         ));
     }
+    if let Some(city) = city {
+        let city = super::customer_codes::normalize(city)?;
+        if tx.execute("UPDATE customer_codes SET city=?1 WHERE customer_id=?2", params![city, input.id])? == 0 {
+            super::customer_codes::assign(&tx, &input.id, &city)?;
+        }
+    }
     let rec = get_customer_by_id(&tx, &input.id)?;
     tx.commit()?;
     Ok(rec)
@@ -604,7 +637,9 @@ pub fn get_customer_by_id(conn: &Connection, id: &str) -> AppResult<CustomerReco
         .query_row(
             "SELECT id, name, phone, business_name, gst_number, address, notes,
                     opening_balance_paise, total_purchase_paise, total_paid_paise, current_due_paise,
-                    created_at, updated_at, revision
+                    created_at, updated_at, revision,
+                (SELECT city FROM customer_codes WHERE customer_id=customers.id),
+                (SELECT code FROM customer_codes WHERE customer_id=customers.id)
              FROM customers WHERE id = ?1",
             [id],
             |r| {
@@ -623,6 +658,8 @@ pub fn get_customer_by_id(conn: &Connection, id: &str) -> AppResult<CustomerReco
                     created_at: r.get(11)?,
                     updated_at: r.get(12)?,
                     revision: r.get(13)?,
+                    city: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                    customer_code: r.get(15)?,
                     last_sale: None,
                     last_payment: None,
                 })

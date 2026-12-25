@@ -1508,7 +1508,7 @@ fn product_projection_preserves_split_rounding_edits_rollback_and_rebuild() {
     transaction.rollback().unwrap();
     check(&conn,1000,1000);
     conn.execute_batch(include_str!("fixtures/drop_v23_product_analysis.sql")).unwrap();
-    conn.execute("DELETE FROM schema_migrations WHERE version=23",[]).unwrap();
+    conn.execute("DELETE FROM schema_migrations WHERE version>=23",[]).unwrap();
     db::run_migrations(&mut conn,&paths.db_path,&paths.backups_dir).unwrap();
     check(&conn,1000,1000);
     let mut returned = sale(&customer, "product-projection-return", 500, 600, 120);
@@ -1524,4 +1524,51 @@ fn product_projection_preserves_split_rounding_edits_rollback_and_rebuild() {
     tx.rollback().unwrap();
     check(&conn,700,500);
     assert!(db::verify_foreign_keys(&conn).unwrap());
+}
+
+#[test]
+fn customer_codes_survive_migration_edits_and_exact_lookup() {
+    use hisab_desktop_lib::{models::{CustomerListFilter, UpdateCustomerInput}, services::customers};
+    let (_dir, paths, mut conn, original) = isolated_db();
+    conn.execute_batch("DROP TABLE customer_codes; DELETE FROM schema_migrations WHERE version=24;").unwrap();
+    db::run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
+    let legacy = customers::get_customer_by_id(&conn, &original).unwrap();
+    assert_eq!(legacy.customer_code.as_ref().unwrap().len(), 5);
+    let add = |conn: &mut Connection, city: &str, phone: &str| {
+        customers::create_customer_with_city(conn, CreateCustomerInput {
+            name: "Same name".into(), phone: Some(phone.into()), business_name: Some("Store".into()),
+            gst_number: None, address: None, notes: None, opening_balance_paise: None, opening_date: None,
+        }, city).unwrap()
+    };
+    let a = add(&mut conn, " New   Delhi ", "9876543210");
+    let b = add(&mut conn, "new delhi", "9876543211");
+    let c = add(&mut conn, "Mumbai", "9876543212");
+    let code = a.customer_code.unwrap();
+    assert_eq!(a.city, "New Delhi");
+    assert_eq!(code.len(), 5);
+    assert_ne!(code, b.customer_code.clone().unwrap());
+    assert_eq!(&code[..2], &b.customer_code.unwrap()[..2]);
+    assert_ne!(&code[..2], &c.customer_code.unwrap()[..2]);
+    let updated = customers::update_customer_with_city(&mut conn, UpdateCustomerInput {
+        id: a.id.clone(), expected_revision: a.revision, name: a.name, phone: Some(a.phone),
+        business_name: Some(a.business_name), gst_number: None, address: None, notes: None,
+    }, Some("Mumbai")).unwrap();
+    assert_eq!(updated.city, "Mumbai");
+    assert_eq!(updated.customer_code.as_ref(), Some(&code));
+    drop(conn);
+    let conn = db::open_existing_connection(&paths.db_path).unwrap();
+    for search in [code.clone(), format!("#{code}")] {
+        let result = customers::list_customers(&conn, &CustomerListFilter {
+            search: Some(search), selector: Some(true), ..Default::default()
+        }).unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(result.data[0].id, a.id);
+        assert_eq!(result.data[0].business_name, "Store");
+    }
+    assert_eq!(customers::get_customer_by_id(&conn, &original).unwrap().customer_code, legacy.customer_code);
+    conn.execute("DELETE FROM customers WHERE id=?1", [&a.id]).unwrap();
+    assert!(conn.query_row("SELECT customer_id IS NULL AND city='' AND issue_city='' FROM customer_codes WHERE code=?1",
+        [&code], |r| r.get::<_,bool>(0)).unwrap());
+    assert!(db::verify_foreign_keys(&conn).unwrap());
+    db::verify_db_integrity(&conn).unwrap();
 }

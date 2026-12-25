@@ -19,7 +19,6 @@ pub const DEFAULT_BOOTSTRAP_ARGON2_HASH: &str =
 const LEGACY_BOOTSTRAP_PIN_HASH: &str =
     "$argon2id$v=19$m=19456,t=2,p=1$wyLTyQmmfIBZXhrYoW2IiA$r3nRW6b2dCYU76XxvC99xO7q624oUh4+rcNu45QB0as";
 
-const MAX_FAILED_ATTEMPTS: i64 = 5;
 const SESSION_TTL_HOURS: i64 = 24;
 
 fn argon2_instance() -> AppResult<Argon2<'static>> {
@@ -69,16 +68,13 @@ fn record_failed_password_attempt(
     audit_action: &str,
 ) -> AppResult<Option<String>> {
     let new_attempts = failed_attempts + 1;
-    let lock_until = if new_attempts >= MAX_FAILED_ATTEMPTS {
-        let secs = match new_attempts {
-            5..=9 => 60,
-            10..=14 => 300,
-            _ => 900,
-        };
-        Some((now + Duration::seconds(secs)).to_rfc3339())
-    } else {
-        None
+    let lock_minutes = match new_attempts {
+        ..=3 => None,
+        4..=5 => Some(1),
+        6..=8 => Some(10),
+        _ => Some(15),
     };
+    let lock_until = lock_minutes.map(|minutes| (now + Duration::minutes(minutes)).to_rfc3339());
     conn.execute(
         "UPDATE auth_account SET failed_attempts = ?1, locked_until = ?2, updated_at = ?3 WHERE id = ?4",
         params![new_attempts, lock_until, now.to_rfc3339(), account_id],

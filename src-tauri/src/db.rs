@@ -40,7 +40,7 @@ const HISAB_MIGRATION_018_SQL: &str =
     include_str!("../migrations/018_hisab_register_performance.sql");
 const HISAB_MIGRATION_019_SQL: &str =
     include_str!("../migrations/019_hisab_cleanup_revision.sql");
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 24;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -787,6 +787,13 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (23, ?1, ?2)",
                     rusqlite::params!["023_product_analysis", Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current_version < 24 {
+                crate::services::customer_codes::install(&tx)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (24, '024_customer_codes', ?1)",
+                    [Utc::now().to_rfc3339()],
                 )?;
             }
             if !verify_foreign_keys(&tx)? {

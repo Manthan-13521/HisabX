@@ -151,6 +151,10 @@ pub struct CustomerActivitySummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomerRecord {
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub customer_code: Option<String>,
     pub id: String,
     pub name: String,
     pub phone: String,

@@ -1,9 +1,9 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { BookOpenCheck, CloudDownload, Lock, AlertCircle, ShieldAlert, Loader2 } from "lucide-react";
 import toast from "react-hot-toast";
 import { CloudRecoveryModal } from "../components/backup/CloudRecoveryModal";
 import { useAuth } from "../lib/auth";
-import { ipc, parseIpcError } from "../lib/ipc";
+import { ipc, isUnauthorizedError, parseIpcError } from "../lib/ipc";
 
 export function ReplaceDefaultPinPage() {
   const { logout } = useAuth();
@@ -66,6 +66,22 @@ export function ReplaceDefaultPinPage() {
   );
 }
 
+function lockDeadline(err: unknown) {
+  try {
+    const payload = JSON.parse(err instanceof Error ? err.message : String(err));
+    if (payload?.code === "ACCOUNT_LOCKED") return Date.parse(payload.lockedUntil);
+  } catch {
+    // Other errors may be plain text.
+  }
+  return 0;
+}
+
+function waitLabel(seconds: number) {
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return [minutes && `${minutes} min`, rest && `${rest} sec`].filter(Boolean).join(" ");
+}
+
 export function LoginPage() {
   const { status, login, refreshStatus } = useAuth();
   const [username, setUsername] = useState("business");
@@ -77,17 +93,45 @@ export function LoginPage() {
   const [restoring, setRestoring] = useState(false);
   const [cloudRecoverOpen, setCloudRecoverOpen] = useState(false);
 
+  const [deadline, setDeadline] = useState(0);
+  const [now, setNow] = useState(Date.now);
+  const remaining = Math.max(0, Math.ceil((deadline - now) / 1000));
+
+  useEffect(() => {
+    if (!deadline) return;
+    const tick = () => {
+      const time = Date.now();
+      setNow(time);
+      if (time >= deadline) setDeadline(0);
+    };
+    const timer = window.setInterval(tick, 1000);
+    window.addEventListener("focus", tick);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", tick);
+    };
+  }, [deadline]);
+
   const dbBroken = status && !status.dbIntegrityOk;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting || remaining || dbBroken) return;
     setError(null);
     setSubmitting(true);
     try {
       await login(username, password);
       toast.success("Signed in to Hisab Desktop");
     } catch (err) {
-      setError(parseIpcError(err));
+      const until = lockDeadline(err);
+      const time = Date.now();
+      if (until > time) {
+        setPassword("");
+        setNow(time);
+        setDeadline(until);
+      } else {
+        setError(isUnauthorizedError(err) ? "Incorrect username or password." : parseIpcError(err));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -163,6 +207,18 @@ export function LoginPage() {
           </div>
         )}
 
+        {remaining > 0 && (
+          <div className="flex items-center gap-3 rounded-2xl border border-rose-500/25 bg-rose-500/10 p-3 text-sm text-rose-800 dark:text-rose-200">
+            <span className="rounded-full bg-rose-500/15 p-2">
+              <Lock aria-hidden="true" className="size-4" />
+            </span>
+            <div>
+              <p role="alert" className="font-semibold">Too many attempts</p>
+              <p role="timer" className="tabular-nums">Try again in {waitLabel(remaining)}</p>
+            </div>
+          </div>
+        )}
+
         {error && (
           <div
             role="alert"
@@ -211,7 +267,7 @@ export function LoginPage() {
           </div>
           <button
             type="submit"
-            disabled={submitting || Boolean(dbBroken)}
+            disabled={submitting || remaining > 0 || Boolean(dbBroken)}
             className="w-full py-2.5 rounded-xl bg-brand text-white font-semibold text-sm hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2"
           >
             {submitting ? (

@@ -65,12 +65,12 @@ export function CustomerSearchSelect({
     if (value && data?.data) {
       const match = data.data.find((c) => c.id === value);
       if (match) {
-        setSelectedLabel(match.businessName ? `${match.name} (${match.businessName})` : match.name);
+        setSelectedLabel(match.customerCode ? `${match.name} #${match.customerCode}` : match.businessName ? `${match.name} (${match.businessName})` : match.name);
       }
     }
   }, [value, data?.data]);
 
-  const results = data?.data ?? [];
+  const results = search.trim() === debounced ? data?.data ?? [] : [];
 
   return (
     <div ref={boxRef} className="relative">
@@ -121,7 +121,7 @@ export function CustomerSearchSelect({
               autoFocus
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Type prefix to filter all customers..."
+              placeholder="Search by name, mobile or #ID..."
               className="w-full bg-transparent text-xs text-foreground outline-none"
             />
           </div>
@@ -134,7 +134,7 @@ export function CustomerSearchSelect({
                   key={c.id}
                   type="button"
                   onClick={() => {
-                    setSelectedLabel(c.businessName ? `${c.name} (${c.businessName})` : c.name);
+                    setSelectedLabel(c.customerCode ? `${c.name} #${c.customerCode}` : c.businessName ? `${c.name} (${c.businessName})` : c.name);
                     setOpen(false);
                     onSelect(c);
                   }}
@@ -142,9 +142,9 @@ export function CustomerSearchSelect({
                 >
                   <div className="min-w-0">
                     <div className="font-semibold text-foreground truncate">{c.name}</div>
-                    {(c.businessName || c.phone) && (
+                    {(c.customerCode || c.businessName || c.phone) && (
                       <div className="text-[11px] text-muted truncate">
-                        {[c.businessName, c.phone].filter(Boolean).join(" • ")}
+                        {[c.customerCode && `#${c.customerCode}`, c.city, c.businessName, c.phone].filter(Boolean).join(" • ")}
                       </div>
                     )}
                   </div>

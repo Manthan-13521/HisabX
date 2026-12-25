@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Edit2, Loader2, Lock, Plus, Search, Unlock, Users } from "lucide-react";
 import toast from "react-hot-toast";
 import { formatRupees, ipc, parseIpcError, rupeesToPaise, type CustomerRecord } from "../lib/ipc";
+import { resolveDatePreset } from "../lib/ledgerDisplay";
 import { Modal } from "../components/common/Modal";
 import { ExportActionButtons } from "../components/common/ExportActionButtons";
 import { PaginationBar } from "../components/common/PaginationBar";
@@ -24,6 +25,7 @@ export function CustomersPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<CustomerRecord | null>(null);
   const [name, setName] = useState("");
+  const [city, setCity] = useState("");
   const [phone, setPhone] = useState("");
   const [businessName, setBusinessName] = useState("");
   const [gstNumber, setGstNumber] = useState("");
@@ -55,9 +57,25 @@ export function CustomersPage() {
     retry: false,
   });
 
+  // Share the initial directory query so filters and paging never change the totals.
+  const { data: customerCount } = useQuery({
+    queryKey: ["customers", "", "", 1, 50],
+    queryFn: () => ipc.listCustomers({ page: 1, limit: 50 }),
+    select: (result) => result.total,
+    retry: false,
+  });
+  // Dashboard balances are live across all dates. Bound the unrelated activity query.
+  const today = resolveDatePreset("today");
+  const { data: balances } = useQuery({
+    queryKey: ["dashboard-stats", today],
+    queryFn: () => ipc.getDashboardStats(today),
+    retry: false,
+  });
+
   function openCreate() {
     setEditing(null);
     setName("");
+    setCity("");
     setPhone("");
     setBusinessName("");
     setGstNumber("");
@@ -71,6 +89,7 @@ export function CustomersPage() {
   function openEdit(c: CustomerRecord) {
     setEditing(c);
     setName(c.name);
+    setCity(c.city ?? "");
     setPhone(c.phone);
     setBusinessName(c.businessName);
     setGstNumber(c.gstNumber);
@@ -113,6 +132,7 @@ export function CustomersPage() {
           id: editing.id,
           expectedRevision: editing.revision,
           name: name.trim(),
+          city: city.trim(),
           phone: phone.trim() || undefined,
           businessName: businessName.trim() || undefined,
           gstNumber: gstNumber.trim() || undefined,
@@ -124,6 +144,7 @@ export function CustomersPage() {
       const signedOpening = openingDirection === "payable" ? -mag : mag;
       return ipc.createCustomer({
         name: name.trim(),
+        city: city.trim(),
         phone: phone.trim() || undefined,
         businessName: businessName.trim() || undefined,
         gstNumber: gstNumber.trim() || undefined,
@@ -136,6 +157,7 @@ export function CustomersPage() {
       toast.success(editing ? "Customer updated" : "Customer added");
       setModalOpen(false);
       void qc.invalidateQueries({ queryKey: ["customers"] });
+      void qc.invalidateQueries({ queryKey: ["customer-search-select"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
     },
     onError: (err) => toast.error(parseIpcError(err)),
@@ -181,6 +203,21 @@ export function CustomersPage() {
         </div>
       </div>
 
+      <dl aria-label="Customer totals" className="grid grid-cols-3 gap-3">
+        {[
+          ["Total Customers", customerCount?.toLocaleString("en-IN"), "text-brand"],
+          ["Total Payable", balances && formatRupees(balances.totalPayablesPaise), "text-rose-600 dark:text-rose-400"],
+          ["Total Receivable", balances && formatRupees(balances.totalReceivablesPaise), "text-emerald-700 dark:text-emerald-400"],
+        ].map(([label, value, color]) => (
+          <div key={label} className="min-w-0 rounded-2xl border border-border bg-surface px-4 py-3">
+            <dt className="text-xs font-medium text-muted">{label}</dt>
+            <dd className={`mt-1 text-lg font-bold tabular-nums break-words xl:text-xl ${color}`}>
+              {value ?? "—"}
+            </dd>
+          </div>
+        ))}
+      </dl>
+
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative flex-1 min-w-60">
@@ -192,7 +229,7 @@ export function CustomersPage() {
               setSearch(e.target.value);
               setPage(1);
             }}
-            placeholder="Search customer by name, business name or mobile..."
+            placeholder="Search by name, business, mobile or #ID..."
             className="w-full pl-9 pr-3 py-2 rounded-xl bg-surface border border-border text-sm text-foreground"
           />
         </div>
@@ -268,8 +305,8 @@ export function CustomersPage() {
                     >
                       <td className="px-4 py-3">
                         <div className="font-semibold text-foreground">{c.name}</div>
-                        {c.businessName && (
-                          <div className="text-xs text-muted">{c.businessName}</div>
+                        {c.customerCode && (
+                          <div className="text-xs font-mono text-muted tabular-nums">#{c.customerCode}</div>
                         )}
                       </td>
                       <td className="px-4 py-3 text-xs text-muted">
@@ -342,7 +379,7 @@ export function CustomersPage() {
         maxWidthClass="max-w-lg"
       >
         <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)] gap-3">
             <div>
               <label htmlFor="cust-name" className="block text-xs font-medium text-muted mb-1">
                 Customer Name *
@@ -369,14 +406,15 @@ export function CustomersPage() {
               />
             </div>
             <div>
-              <label htmlFor="cust-biz" className="block text-xs font-medium text-muted mb-1">
-                Business Name
+              <label htmlFor="cust-city" className="block text-xs font-medium text-muted mb-1">
+                City
               </label>
               <input
-                id="cust-biz"
+                id="cust-city"
                 type="text"
-                value={businessName}
-                onChange={(e) => setBusinessName(e.target.value)}
+                maxLength={100}
+                value={city}
+                onChange={(e) => setCity(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
               />
             </div>
@@ -391,6 +429,18 @@ export function CustomersPage() {
                 onChange={(e) => setGstNumber(e.target.value.toUpperCase())}
                 placeholder="22AAAAA0000A1Z5"
                 className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground font-mono"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label htmlFor="cust-biz" className="block text-xs font-medium text-muted mb-1">
+                Business Name
+              </label>
+              <input
+                id="cust-biz"
+                type="text"
+                value={businessName}
+                onChange={(e) => setBusinessName(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm text-foreground"
               />
             </div>
           </div>

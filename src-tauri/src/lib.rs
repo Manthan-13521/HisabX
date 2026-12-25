@@ -5,6 +5,7 @@ pub mod qa_trace;
 
 mod attachment_compression;
 mod command_dispatch;
+mod daily_skill;
 pub mod auth;
 pub mod backup;
 pub mod cloud;
@@ -113,6 +114,19 @@ fn cmd_change_password(
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tauri::command]
+fn cmd_daily_skill(
+    token: String,
+    enable: bool,
+    state: tauri::State<AppState>,
+) -> Result<Vec<&'static str>, String> {
+    state.with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    let home = std::env::home_dir().filter(|p| p.is_absolute())
+        .ok_or("Cannot locate your user folder")?;
+    Ok(daily_skill::sync(&home, enable))
+}
+
+#[tauri::command]
 fn cmd_get_business_profile(
     token: String,
     state: tauri::State<AppState>,
@@ -192,12 +206,13 @@ fn cmd_list_customers(
 fn cmd_create_customer(
     token: String,
     input: CreateCustomerInput,
+    city: Option<String>,
     state: tauri::State<AppState>,
 ) -> Result<CustomerRecord, String> {
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
-            customers::create_customer(conn, input)
+            customers::create_customer_with_city(conn, input, city.as_deref().unwrap_or_default())
         })
         .map_err(|e| e.to_ipc_string())
 }
@@ -206,12 +221,13 @@ fn cmd_create_customer(
 fn cmd_update_customer(
     token: String,
     input: UpdateCustomerInput,
+    city: Option<String>,
     state: tauri::State<AppState>,
 ) -> Result<CustomerRecord, String> {
     state
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
-            customers::update_customer(conn, input)
+            customers::update_customer_with_city(conn, input, city.as_deref())
         })
         .map_err(|e| e.to_ipc_string())
 }
@@ -2416,6 +2432,7 @@ pub fn run() {
                 cmd_logout,
                 cmd_auth_status,
                 cmd_change_password,
+                cmd_daily_skill,
                 cmd_get_business_profile,
                 cmd_update_business_profile,
                 cmd_list_product_catalog,
@@ -2641,7 +2658,7 @@ mod privileged_command_tests {
             notes: None,
             opening_balance_paise: Some(i64::MIN),
             opening_date: Some("2026-04-01".into()),
-        }, app.state()).unwrap_err();
+        }, None, app.state()).unwrap_err();
         let error: serde_json::Value = serde_json::from_str(&error).unwrap();
         assert_eq!(error["code"], "VALIDATION_ERROR");
         let count = app.state::<AppState>().with_conn(|conn| {
