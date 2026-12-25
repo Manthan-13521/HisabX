@@ -2536,3 +2536,12 @@ TypeScript, Vite and 53 frontend tests passed. Tauri and cargo-xwin produced an 
 GitHub DNS lookup failed during preparation. Packaging does not establish remote publication or automatic delivery.
 
 Release-mode macOS host tests passed 91/91 selected cases (54 library, 7 backup retention, 3 isolation/recovery, 5 simplified ledger, 22 production integrity). Six tests excluded for loopback or platform dependencies matched checked_range_retry, large_backup_streams, interrupted_and_corrupted_cloud, scheduled_cloud_sync_recovers, acceptance_automatic_maintenance_cloud and acceptance_single_instance. Isolation was fail-closed with in-memory secrets, 64 property cases and one test thread.
+
+## 77. Hisab 1.0.2 streamlined installer, 25 December 2026
+
+Installer-only change from 7eaa4b7 plus version metadata and documentation. The Windows x64 NSIS cross-build, TypeScript and Vite passed. Generated script checks passed for current-user setup, the Install button, skipped folder and finish pages, previous location, existing-install maintenance, shortcuts, artwork dimensions and launch conditions. All nine archive entries tested successfully. The extracted payload matched the compiled x64 binary after Tauri's NSIS marker change.
+
+- Installer SHA-256 `37ab988e03ef94ef5e5846df25828a516a466ce015722170bdbd7348a9f01280`
+- Payload SHA-256 `d66fa81563a4f3f7abfc8d56c8426fa745c879cc437cae899845944a2c684462`
+
+Unsigned local build. Live Windows layout, fresh install, upgrade, repair, uninstall and automatic launch remain untested for this version. No new accounting tests or changes. Prior QA limitations remain. GitHub DNS unavailable from the build environment.
