@@ -361,3 +361,42 @@ fn attachment_resolver_rejects_linked_managed_directories() {
     assert!(storage::safe_resolve_within(&managed, "objects/receipt.png").is_err());
     assert!(storage::safe_resolve_within(&managed, "thumbs/receipt.png").is_ok());
 }
+
+#[test]
+#[ignore = "Provide the temporary password and previous PIN on separate stdin lines with --nocapture"]
+fn fresh_business_password_rotation_and_reopen() {
+    let read_secret = || {
+        let mut value = zeroize::Zeroizing::new(String::new());
+        std::io::stdin().read_line(&mut value).unwrap();
+        assert!(!value.trim_end().is_empty());
+        zeroize::Zeroizing::new(value.trim_end().to_owned())
+    };
+    let current = read_secret();
+    let previous = read_secret();
+    let dir = tempfile::tempdir().unwrap();
+    let replacement = uuid::Uuid::new_v4().to_string();
+    {
+        let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+        state.with_conn(|conn| {
+            assert!(matches!(auth::login(conn, "business", previous.to_string()), Err(AppError::Unauthorized)));
+            let first = auth::login(conn, "business", current.to_string())?;
+            assert!(first.must_change_password);
+            assert!(matches!(auth::require_session(conn, &first.token), Err(AppError::Forbidden(_))));
+            auth::change_password(conn, &first.token, current.to_string(), replacement.clone())?;
+            Ok(())
+        }).unwrap();
+    }
+    let state = AppState::initialize(dir.path().to_path_buf()).unwrap();
+    state.with_conn(|conn| {
+        assert!(matches!(auth::login(conn, "business", current.to_string()), Err(AppError::Unauthorized)));
+        let ready = auth::login(conn, "business", replacement.clone())?;
+        assert!(!ready.must_change_password);
+        auth::require_session(conn, &ready.token)?;
+        assert!(auth::change_password(conn, &ready.token, replacement.clone(), current.to_string()).is_err());
+        // Simulate an earlier release which allowed reusing its initial PIN.
+        conn.execute("UPDATE auth_account SET password_hash = ?1, must_change_password = 0 WHERE username = 'business'",
+            [auth::hash_password(&previous)?])?;
+        assert!(auth::login(conn, "business", previous.to_string())?.must_change_password);
+        Ok(())
+    }).unwrap();
+}

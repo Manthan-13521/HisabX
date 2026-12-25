@@ -13,6 +13,10 @@ use zeroize::{Zeroize, Zeroizing};
 /// Salted Argon2id PHC hash for first-run provisioning (m=19456, t=2, p=1).
 /// Plaintext initial credentials are never embedded in source, config, Git, or binaries.
 pub const DEFAULT_BOOTSTRAP_ARGON2_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$5VFZpm2n1otNosV6w79q+Q$6QSO9S1fXRTUNcek39lgesGI86O/jngyty5yg6cpX7w";
+
+// Older profiles can still hold the original four-digit PIN after a prior rotation.
+const LEGACY_BOOTSTRAP_PIN_HASH: &str =
     "$argon2id$v=19$m=19456,t=2,p=1$wyLTyQmmfIBZXhrYoW2IiA$r3nRW6b2dCYU76XxvC99xO7q624oUh4+rcNu45QB0as";
 
 const MAX_FAILED_ATTEMPTS: i64 = 5;
@@ -147,7 +151,11 @@ pub fn login(
     let ok = verify_password(&password, &password_hash)?;
     // Earlier releases allowed the default PIN to be selected again after rotation.
     let must_change = must_change != 0
-        || (ok && verify_password(&password, DEFAULT_BOOTSTRAP_ARGON2_HASH)?);
+        || (ok && verify_password(&password, if password.len() == 4 {
+            LEGACY_BOOTSTRAP_PIN_HASH
+        } else {
+            DEFAULT_BOOTSTRAP_ARGON2_HASH
+        })?);
     password.zeroize();
 
     if !ok {
@@ -203,7 +211,7 @@ pub(crate) fn require_read_session(conn: &Connection, token: &str) -> AppResult<
 fn require_session_with_activity(conn: &Connection, token: &str, touch: bool) -> AppResult<String> {
     let session = validate_session_with_activity(conn, token, touch)?;
     if session.must_change_password {
-        return Err(AppError::Forbidden("Replace the default PIN before continuing".into()));
+        return Err(AppError::Forbidden("Replace the temporary password before continuing".into()));
     }
     Ok(session.account_id)
 }
@@ -357,7 +365,7 @@ pub fn change_password(
     }
 
     if verify_password(&new_password, DEFAULT_BOOTSTRAP_ARGON2_HASH)? {
-        return Err(AppError::Validation("The default PIN cannot be reused".into()));
+        return Err(AppError::Validation("The temporary password cannot be reused".into()));
     }
     let new_hash = hash_password(&new_password)?;
     let now_str = now.to_rfc3339();

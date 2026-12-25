@@ -2545,3 +2545,7 @@ Installer-only change from 7eaa4b7 plus version metadata and documentation. The 
 - Payload SHA-256 `d66fa81563a4f3f7abfc8d56c8426fa745c879cc437cae899845944a2c684462`
 
 Unsigned local build. Live Windows layout, fresh install, upgrade, repair, uninstall and automatic launch remain untested for this version. No new accounting tests or changes. Prior QA limitations remain. GitHub DNS unavailable from the build environment.
+
+## 78. First-login change for 1.0.3
+
+Baseline 7d0c834, section 77. Only the salted provisioning hash is supplied to new business accounts. Existing passwords are preserved. With fail-closed isolation and memory secrets, cargo test --release --locked --test hisab_isolation_and_security passed initial_pin_only_authorizes_replacement_and_revokes_all_initial_sessions and the explicit stdin-driven fresh_business_password_rotation_and_reopen case (--ignored --nocapture). The temporary synthetic database rejected the prior PIN, enforced replacement before access, kept the changed password across reopening, rejected reuse and required legacy PIN rotation. Vitest passed 53/53. Windows x64 build, generated installer checks, nine archive entries, binary comparison and provisioning hash presence passed. Installer SHA-256 is 3cbddf62b0dc693d655df56db29bb98e283be7f2f966012941f487ecb65e4f34. Unsigned and unpublished. Live Windows login and installer acceptance remain untested.

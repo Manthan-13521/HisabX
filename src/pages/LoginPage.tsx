@@ -17,7 +17,7 @@ export function ReplaceDefaultPinPage() {
     event.preventDefault();
     if (submitting) return;
     if (newPin !== confirmation) {
-      setError("The new PIN entries must match.");
+      setError("The new passwords must match.");
       return;
     }
     setError(null);
@@ -25,7 +25,7 @@ export function ReplaceDefaultPinPage() {
     try {
       await ipc.changePassword(currentPin, newPin);
       await logout();
-      toast.success("PIN updated. Sign in with your new PIN.");
+      toast.success("Password updated. Sign in with your new password.");
     } catch (err) {
       setError(parseIpcError(err));
     } finally {
@@ -36,10 +36,10 @@ export function ReplaceDefaultPinPage() {
   return (
     <main className="min-h-screen flex items-center justify-center bg-background p-4">
       <form onSubmit={submit} className="w-full max-w-md bg-surface border border-border rounded-3xl p-8 shadow-2xl space-y-4">
-        <h1 className="text-2xl font-bold text-foreground">Replace the default PIN</h1>
+        <h1 className="text-2xl font-bold text-foreground">Replace the temporary password</h1>
         <p className="text-sm text-muted">Choose a new PIN or password of at least 6 characters, then sign in again.</p>
         <label className="block text-sm text-muted">
-          Current PIN
+          Current password
           <input type="password" autoComplete="current-password" required value={currentPin}
             onChange={(event) => setCurrentPin(event.target.value)} className="mt-1 w-full px-3 py-2 rounded-xl bg-input border border-input-border text-foreground" />
         </label>
@@ -58,7 +58,7 @@ export function ReplaceDefaultPinPage() {
           <button type="button" disabled={submitting} onClick={() => void logout().catch((err) => setError(parseIpcError(err)))}
             className="px-3 py-2 text-sm text-muted disabled:opacity-50">Sign out</button>
           <button type="submit" disabled={submitting} className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold disabled:opacity-50">
-            {submitting ? "Updating…" : "Update PIN"}
+            {submitting ? "Updating…" : "Save password"}
           </button>
         </div>
       </form>

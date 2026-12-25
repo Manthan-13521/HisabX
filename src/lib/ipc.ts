@@ -1,6 +1,6 @@
 /**
  * Typed Tauri invoke() wrappers and integer-precision currency/quantity helpers
- * for Hisab Desktop V1.0.2.
+ * for Hisab Desktop V1.0.3.
  */
 import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { instrumentInvoke } from "./qaIpc";

@@ -4,8 +4,8 @@
   <p><strong>Business Made Simple.</strong></p>
 
   <p>
-    <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.2">
-      <img src="https://img.shields.io/badge/Version-v1.0.2--pilot-6366f1?style=flat-square" alt="Version v1.0.2" />
+    <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.3">
+      <img src="https://img.shields.io/badge/Version-v1.0.3--pilot-6366f1?style=flat-square" alt="Version v1.0.3" />
     </a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows x64" />
     <img src="https://img.shields.io/badge/Storage-Offline--First%20SQLite-10b981?style=flat-square" alt="Offline-First" />
@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.2/Hisab_1.0.2_x64-setup.exe">
+    <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.3/Hisab_1.0.3_x64-setup.exe">
       <img src="https://img.shields.io/badge/Download%20Hisab%20for%20Windows-7.10%20MB%20(.exe)-2563eb?style=for-the-badge&logo=windows&logoColor=white" alt="Download Hisab for Windows" />
     </a>
   </p>
@@ -21,8 +21,8 @@
     <sub>
       <strong>7.10 MiB</strong> · Controlled-Pilot Prerelease · Windows 10/11 (64-bit) Installer<br />
       No Git, Rust, Node.js, PowerShell, or coding tools required ·
-      <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.2/Hisab_1.0.2_x64-setup.exe.sha256">SHA-256 Checksum</a> ·
-      <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.2">Release Notes</a>
+      <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.3/Hisab_1.0.3_x64-setup.exe.sha256">SHA-256 Checksum</a> ·
+      <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.3">Release Notes</a>
     </sub>
   </p>
 </div>
@@ -68,8 +68,8 @@
 
 No programming tools or technical setup are required:
 
-1. **Click [Download Hisab for Windows](https://github.com/Manthan-13521/HisabX/releases/download/v1.0.2/Hisab_1.0.2_x64-setup.exe)** above.
-2. **Open the downloaded installer** (`Hisab_1.0.2_x64-setup.exe`).
+1. **Click [Download Hisab for Windows](https://github.com/Manthan-13521/HisabX/releases/download/v1.0.3/Hisab_1.0.3_x64-setup.exe)** above.
+2. **Open the downloaded installer** (`Hisab_1.0.3_x64-setup.exe`).
 3. Click **Install**. On a new PC, setup uses your Windows account, adds desktop and Start menu shortcuts and opens Hisab automatically.
 
 If you already have Hisab, back up your data and close the app before upgrading. Setup may ask how to update the existing installation. Windows security checks and WebView2 setup may appear separately.
@@ -77,8 +77,8 @@ If you already have Hisab, back up your data and close the app before upgrading.
 ### System Requirements & Controlled-Pilot Notice
 
 - **Supported OS:** Windows 10 or Windows 11 (64-bit / x64). Edge WebView2 Runtime is built into modern Windows.
-- **Installer Checksum (SHA-256):** Always verify against [Hisab_1.0.2_x64-setup.exe.sha256](https://github.com/Manthan-13521/HisabX/releases/download/v1.0.2/Hisab_1.0.2_x64-setup.exe.sha256) on the `v1.0.2` release (`37ab988e03ef94ef5e5846df25828a516a466ce015722170bdbd7348a9f01280`).
-- **Unsigned Installer Warning:** This `v1.0.2` installer is currently unsigned (Authenticode code signing is an external release step). Windows SmartScreen may show *"Windows protected your PC"*. Verify the file SHA-256 matches the checksum above, then click **More info -> Run anyway**.
+- **Installer Checksum (SHA-256):** Always verify against [Hisab_1.0.3_x64-setup.exe.sha256](https://github.com/Manthan-13521/HisabX/releases/download/v1.0.3/Hisab_1.0.3_x64-setup.exe.sha256) on the `v1.0.3` release (`3cbddf62b0dc693d655df56db29bb98e283be7f2f966012941f487ecb65e4f34`).
+- **Unsigned Installer Warning:** This `v1.0.3` installer is currently unsigned (Authenticode code signing is an external release step). Windows SmartScreen may show *"Windows protected your PC"*. Verify the file SHA-256 matches the checksum above, then click **More info -> Run anyway**.
 - **Controlled-Pilot Prerelease Status:** Full accounting, Google Drive, Cloudflare R2, dual-provider sync, and fresh-profile disaster recovery passed live end-to-end testing under Windows 11 ARM x64 emulation. Native bare-metal Intel/AMD Windows PC installation and Authenticode signing remain pending before general public release.
 
 ---

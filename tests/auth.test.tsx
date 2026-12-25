@@ -115,19 +115,19 @@ describe("AuthProvider session sync & backup restore", () => {
     render(<QueryClientProvider client={new QueryClient()}><App /></QueryClientProvider>);
     fireEvent.change(await screen.findByPlaceholderText("Enter password"), { target: { value: "initial-test-pin" } });
     fireEvent.click(screen.getByRole("button", { name: /Unlock Hisab Vault/i }));
-    expect(await screen.findByRole("heading", { name: "Replace the default PIN" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Replace the temporary password" })).toBeInTheDocument();
     expect(invokeMock.mock.calls.map(([cmd]) => cmd)).not.toContain("cmd_get_business_profile");
 
-    fireEvent.change(screen.getByLabelText("Current PIN"), { target: { value: "initial-test-pin" } });
+    fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "initial-test-pin" } });
     fireEvent.change(screen.getByLabelText("New PIN or password", { exact: true }), { target: { value: "new-test-pin" } });
     const confirmation = screen.getByLabelText("Confirm new PIN or password");
     fireEvent.change(confirmation, { target: { value: "different-test-pin" } });
-    fireEvent.click(screen.getByRole("button", { name: "Update PIN" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save password" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("must match");
     expect(invokeMock.mock.calls.map(([cmd]) => cmd)).not.toContain("cmd_change_password");
 
     fireEvent.change(confirmation, { target: { value: "new-test-pin" } });
-    fireEvent.click(screen.getByRole("button", { name: "Update PIN" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save password" }));
     expect(await screen.findByRole("button", { name: /Unlock Hisab Vault/i })).toBeInTheDocument();
     expect(getAuthToken()).toBe("");
   });
