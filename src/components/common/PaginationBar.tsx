@@ -44,7 +44,7 @@ export function PaginationBar({
         </span>
 
         <div className="flex items-center gap-1">
-          <span className="text-slate-400 mr-1">Per page:</span>
+          <span className="text-slate-500 dark:text-slate-400 mr-1">Per page:</span>
           {PAGE_SIZE_OPTIONS.map((opt) => (
             <button
               key={opt}
@@ -53,7 +53,7 @@ export function PaginationBar({
               onClick={() => onLimitChange(opt)}
               className={`px-2 py-1 rounded border text-xs font-medium transition-colors ${
                 limit === opt
-                  ? "bg-brand-600 text-white border-brand-600"
+                  ? "bg-brand text-brand-foreground border-brand"
                   : "border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
               }`}
             >

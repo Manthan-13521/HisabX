@@ -102,7 +102,7 @@ export function Modal({
           id={warnId}
           className="px-5 py-2.5 bg-amber-500/15 border-b border-amber-500/30 flex items-center justify-between gap-2 text-xs shrink-0"
         >
-          <span className="text-amber-300 font-medium">Unsaved changes — close without saving?</span>
+          <span className="text-amber-800 dark:text-amber-300 font-medium">Unsaved changes — close without saving?</span>
           <div className="flex gap-2">
             <button
               type="button"

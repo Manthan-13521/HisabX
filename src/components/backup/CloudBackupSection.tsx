@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronRight,
   Cloud,
   CloudDownload,
   CloudUpload,
@@ -42,14 +43,14 @@ function StatusBadge({ view }: { view: CloudProviderStatusView }) {
   }
   if (view.status === "AUTH_EXPIRED") {
     return (
-      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/15 text-rose-400">
+      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/15 text-rose-700 dark:text-rose-400">
         Auth Expired
       </span>
     );
   }
   if (view.status === "ERROR") {
     return (
-      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-400">
+      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-800 dark:text-amber-400">
         Retry Pending
       </span>
     );
@@ -62,7 +63,7 @@ function StatusBadge({ view }: { view: CloudProviderStatusView }) {
     );
   }
   return (
-    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-400">
+    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-400">
       <CheckCircle2 className="w-3 h-3" /> Connected
     </span>
   );
@@ -238,26 +239,27 @@ export function CloudBackupSection() {
   const anyConnected = Boolean(gd?.connected || r2?.connected);
 
   return (
-    <div className="p-5 rounded-2xl bg-surface border border-border space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <Cloud className="w-5 h-5 text-brand" />
-            <h2 className="font-semibold text-base text-foreground">Cloud Backup & Recovery</h2>
+    <div className="p-6 rounded-2xl bg-surface border border-border space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0">
+            <Cloud className="w-4 h-4" />
           </div>
-          <p className="text-xs text-muted">
-            Keep your business safe beyond your computer. Encrypted copies are retained independently:
-            Google Drive keeps <strong>2</strong> and Cloudflare R2 keeps <strong>2</strong>.
-            Hisab keeps the latest <strong>3</strong> verified managed local recovery points,
-            including pre-restore snapshots.
-          </p>
+          <div>
+            <h2 className="font-semibold text-base text-foreground leading-snug">
+              Cloud Backup &amp; Recovery
+            </h2>
+            <p className="text-xs text-muted">
+              Encrypted off-site copies — keeps 2 on Google Drive &amp; 2 on Cloudflare R2.
+            </p>
+          </div>
         </div>
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
             disabled={backingUp || !anyConnected}
             onClick={() => backupNowMut.mutate()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-brand text-white text-xs font-semibold disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-brand text-white text-xs font-semibold hover:opacity-95 transition disabled:opacity-50"
           >
             {backingUp ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -270,7 +272,7 @@ export function CloudBackupSection() {
             type="button"
             disabled={backingUp}
             onClick={() => setRecoveryModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-surface-hover text-xs font-semibold"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-surface-hover text-xs font-semibold transition"
           >
             <CloudDownload className="w-3.5 h-3.5 text-brand" /> Restore from Cloud
           </button>
@@ -279,16 +281,16 @@ export function CloudBackupSection() {
 
       {/* Prominent warning banner for outdated, auth-expired, missing recovery password, or failed backups */}
       {overview?.outdatedWarning && (
-        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300 flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
           <span>{overview.outdatedWarning}</span>
         </div>
       )}
 
       {/* Dual Provider Status Cards */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
         {/* Google Drive Card */}
-        <div className="p-4 rounded-2xl bg-background border border-border space-y-3">
+        <div className="p-4 rounded-2xl bg-background border border-border space-y-3 min-w-0">
           <div className="flex items-start justify-between gap-2">
             <div>
               <div className="font-semibold text-sm text-foreground">Google Drive</div>
@@ -333,12 +335,12 @@ export function CloudBackupSection() {
           )}
 
           {gd?.quotaWarning && (
-            <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-300">
+            <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-800 dark:text-amber-300">
               {gd.quotaWarning}
             </div>
           )}
           {gd?.lastError && (
-            <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/25 text-[11px] text-rose-300">
+            <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/25 text-[11px] text-rose-700 dark:text-rose-300">
               {gd.lastError}
             </div>
           )}
@@ -356,8 +358,8 @@ export function CloudBackupSection() {
                       <span
                         className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
                           b.attachmentsIncluded === false
-                            ? "bg-amber-500/15 text-amber-300"
-                            : "bg-sky-500/15 text-sky-300"
+                            ? "bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                            : "bg-sky-500/15 text-sky-700 dark:text-sky-300"
                         }`}
                       >
                         {b.attachmentsIncluded === false ? "DB only" : "With attachments"}
@@ -367,7 +369,7 @@ export function CloudBackupSection() {
                       {formatCloudTs(b.createdAt)} • {formatStorageSize(b.ciphertextSizeBytes)}
                     </div>
                   </div>
-                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400 shrink-0">
+                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 dark:text-emerald-400 shrink-0">
                     <ShieldCheck className="w-3 h-3" /> Encrypted · Remote listing
                   </span>
                 </div>
@@ -436,7 +438,7 @@ export function CloudBackupSection() {
                 type="button"
                 disabled={disconnectGoogleMut.isPending}
                 onClick={() => disconnectGoogleMut.mutate()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 text-rose-400 hover:bg-rose-500/20"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 text-rose-700 dark:text-rose-400 hover:bg-rose-500/20"
               >
                 <Unplug className="w-3 h-3" /> Disconnect
               </button>
@@ -445,7 +447,7 @@ export function CloudBackupSection() {
         </div>
 
         {/* Cloudflare R2 Card */}
-        <div className="p-4 rounded-2xl bg-background border border-border space-y-3">
+        <div className="p-4 rounded-2xl bg-background border border-border space-y-3 min-w-0">
           <div className="flex items-start justify-between gap-2">
             <div>
               <div className="font-semibold text-sm text-foreground">Cloudflare R2</div>
@@ -485,12 +487,12 @@ export function CloudBackupSection() {
           )}
 
           {r2?.quotaWarning && (
-            <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-300">
+            <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-800 dark:text-amber-300">
               {r2.quotaWarning}
             </div>
           )}
           {r2?.lastError && (
-            <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/25 text-[11px] text-rose-300">
+            <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/25 text-[11px] text-rose-700 dark:text-rose-300">
               {r2.lastError}
             </div>
           )}
@@ -508,8 +510,8 @@ export function CloudBackupSection() {
                       <span
                         className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
                           b.attachmentsIncluded === false
-                            ? "bg-amber-500/15 text-amber-300"
-                            : "bg-sky-500/15 text-sky-300"
+                            ? "bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                            : "bg-sky-500/15 text-sky-700 dark:text-sky-300"
                         }`}
                       >
                         {b.attachmentsIncluded === false ? "DB only" : "With attachments"}
@@ -519,7 +521,7 @@ export function CloudBackupSection() {
                       {formatCloudTs(b.createdAt)} • {formatStorageSize(b.ciphertextSizeBytes)}
                     </div>
                   </div>
-                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400 shrink-0">
+                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 dark:text-emerald-400 shrink-0">
                     <ShieldCheck className="w-3 h-3" /> Encrypted · Remote listing
                   </span>
                 </div>
@@ -535,7 +537,7 @@ export function CloudBackupSection() {
               }}
               className="space-y-2 pt-2 border-t border-border text-xs"
             >
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <input
                   type="text"
                   required
@@ -603,23 +605,29 @@ export function CloudBackupSection() {
                 type="button"
                 disabled={disconnectR2Mut.isPending}
                 onClick={() => disconnectR2Mut.mutate()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 text-rose-400 hover:bg-rose-500/20"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 text-rose-700 dark:text-rose-400 hover:bg-rose-500/20"
               >
                 <Unplug className="w-3 h-3" /> Disconnect
               </button>
             </div>
           )}
 
-          <div className="text-[11px] text-muted">
-            Provider charges may apply if usage exceeds Cloudflare R2 free-tier allowances (10
-            GB/month storage, 1M Class A, 10M Class B requests).
-          </div>
+          <details className="settings-disclosure group rounded-lg border border-border/70 bg-surface/40">
+            <summary className="px-3 py-2 flex items-center gap-1.5 text-[11px] font-medium text-muted hover:text-foreground">
+              <ChevronRight className="w-3.5 h-3.5 transition-transform duration-200 group-open:rotate-90" />
+              Billing note
+            </summary>
+            <div className="px-3 pb-2.5 text-[11px] text-muted border-t border-border-subtle pt-2">
+              Provider charges may apply if usage exceeds Cloudflare R2 free-tier allowances (10
+              GB/month storage, 1M Class A, 10M Class B requests).
+            </div>
+          </details>
         </div>
       </div>
 
       {/* Backup Settings & Portable Encryption Key Setup */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-        <div className="p-4 rounded-xl bg-background border border-border space-y-3 text-xs">
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 pt-1">
+        <div className="p-4 rounded-xl bg-background border border-border space-y-3 text-xs min-w-0">
           <div className="flex items-center justify-between gap-2">
             <h3 className="font-semibold text-sm text-foreground">Backup Settings</h3>
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
@@ -664,8 +672,8 @@ export function CloudBackupSection() {
               </label>
             </div>
             {overview?.includeAttachments === false && (
-              <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-300 flex items-start gap-2">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
+              <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
                 <span>
                   Warning: Attachment files and thumbnails will be excluded from new cloud backups
                   (database &amp; attachment references are still backed up). Existing local
@@ -676,27 +684,39 @@ export function CloudBackupSection() {
             )}
           </div>
 
-          <div className="divide-y divide-border rounded-xl border border-border bg-surface/50">
-            <div className="px-3 py-2 flex items-center justify-between">
-              <span className="text-muted">Automatic backup</span>
-              <span className="font-semibold text-foreground">
-                {overview?.scheduleCadenceLabel || "Once daily"}
+          <details className="settings-disclosure group rounded-xl border border-border bg-surface/50">
+            <summary className="px-3 py-2 flex items-center justify-between gap-2 text-[11px] font-medium text-foreground hover:bg-surface-hover/50 rounded-xl">
+              <span className="inline-flex items-center gap-1.5">
+                <ChevronRight className="w-3.5 h-3.5 text-muted transition-transform duration-200 group-open:rotate-90" />
+                Schedule &amp; retention rules
               </span>
+              <span className="text-muted">
+                {overview?.scheduleCadenceLabel || "Once daily"} · 2 / provider
+              </span>
+            </summary>
+            <div className="px-3 pb-3 pt-2 border-t border-border-subtle space-y-2">
+              <div className="divide-y divide-border rounded-lg border border-border bg-background/60">
+                <div className="px-3 py-2 flex items-center justify-between">
+                  <span className="text-muted">Automatic backup</span>
+                  <span className="font-semibold text-foreground">
+                    {overview?.scheduleCadenceLabel || "Once daily"}
+                  </span>
+                </div>
+                <div className="px-3 py-2 flex items-center justify-between">
+                  <span className="text-muted">Google Drive retention</span>
+                  <span className="font-semibold text-foreground">2 backups</span>
+                </div>
+                <div className="px-3 py-2 flex items-center justify-between">
+                  <span className="text-muted">Cloudflare R2 retention</span>
+                  <span className="font-semibold text-foreground">2 backups</span>
+                </div>
+              </div>
+              <div className="text-[11px] text-muted">
+                Runs once daily only when business data or backup settings change. Missed daily backups
+                run automatically when Hisab next opens; failed uploads retry independently per provider.
+              </div>
             </div>
-            <div className="px-3 py-2 flex items-center justify-between">
-              <span className="text-muted">Google Drive retention</span>
-              <span className="font-semibold text-foreground">2 backups</span>
-            </div>
-            <div className="px-3 py-2 flex items-center justify-between">
-              <span className="text-muted">Cloudflare R2 retention</span>
-              <span className="font-semibold text-foreground">2 backups</span>
-            </div>
-          </div>
-
-          <div className="text-[11px] text-muted">
-            Runs once daily only when business data or backup settings change. Missed daily backups
-            run automatically when Hisab next opens; failed uploads retry independently per provider.
-          </div>
+          </details>
         </div>
 
         <form
@@ -704,24 +724,24 @@ export function CloudBackupSection() {
             e.preventDefault();
             setRecoveryPwMut.mutate();
           }}
-          className="p-4 rounded-xl bg-background border border-border space-y-2 text-xs"
+          className="p-4 rounded-xl bg-background border border-border space-y-2 text-xs min-w-0"
         >
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-semibold text-foreground inline-flex items-center gap-1.5">
-              <KeyRound className="w-3.5 h-3.5 text-brand" />
+              <KeyRound className="w-3.5 h-3.5 text-brand shrink-0" />
               Portable Cloud Recovery Password
             </span>
             <span
-              className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+              className={`px-2 py-0.5 rounded-full text-[11px] font-medium shrink-0 ${
                 overview?.recoveryKeyConfigured
-                  ? "bg-emerald-500/15 text-emerald-400"
-                  : "bg-amber-500/15 text-amber-400"
+                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                  : "bg-amber-500/15 text-amber-800 dark:text-amber-400"
               }`}
             >
               {overview?.recoveryKeyConfigured ? "Configured" : "Required"}
             </span>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap sm:flex-nowrap gap-2">
             <input
               type="password"
               required
@@ -733,12 +753,12 @@ export function CloudBackupSection() {
                   ? "Enter new recovery password (8+ chars) to rotate..."
                   : "Set recovery password (8+ chars) *"
               }
-              className="flex-1 px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+              className="flex-1 min-w-0 px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
             />
             <button
               type="submit"
               disabled={setRecoveryPwMut.isPending || recoveryPassword.trim().length < 8}
-              className="px-3 py-1.5 rounded-xl bg-surface-hover border border-border font-semibold hover:border-brand disabled:opacity-50"
+              className="px-3 py-1.5 rounded-xl bg-surface-hover border border-border font-semibold hover:border-brand disabled:opacity-50 shrink-0 whitespace-nowrap"
             >
               Save Key
             </button>
@@ -753,9 +773,12 @@ export function CloudBackupSection() {
       {/* Live Storage Usage */}
       <div className="p-4 rounded-2xl bg-background border border-border space-y-3 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2.5">
             <HardDrive className="w-4 h-4 text-brand" />
             <h3 className="font-semibold text-sm text-foreground">Storage Usage</h3>
+            <span className="px-2 py-0.5 rounded-full bg-surface border border-border text-[11px] font-medium text-foreground tabular-nums">
+              {formatStorageSize(storageUsage?.totalWithAttachmentsBytes ?? 0)} total
+            </span>
           </div>
           <button
             type="button"
@@ -770,85 +793,96 @@ export function CloudBackupSection() {
           </button>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <div className="divide-y divide-border rounded-xl border border-border bg-surface/50">
-            <div className="px-3 py-2 flex items-center justify-between">
-              <span className="text-muted">Database</span>
-              <span className="font-medium text-foreground">
-                {formatStorageSize(storageUsage?.databaseBytes ?? 0)}
-              </span>
+        <details className="settings-disclosure group rounded-xl border border-border bg-surface/50">
+          <summary className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs font-medium text-foreground hover:bg-surface-hover/50 rounded-xl">
+            <span className="inline-flex items-center gap-1.5">
+              <ChevronRight className="w-3.5 h-3.5 text-muted transition-transform duration-200 group-open:rotate-90" />
+              View detailed storage breakdown
+            </span>
+            <span className="text-[11px] text-muted tabular-nums">
+              Last backup: {formatCloudTs(storageUsage?.lastSuccessfulBackupAt)}
+            </span>
+          </summary>
+          <div className="px-3.5 pb-3.5 pt-3 border-t border-border-subtle space-y-3">
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+              <div className="divide-y divide-border rounded-xl border border-border bg-background/60">
+                <div className="px-3 py-2 flex items-center justify-between">
+                  <span className="text-muted">Database</span>
+                  <span className="font-medium text-foreground tabular-nums">
+                    {formatStorageSize(storageUsage?.databaseBytes ?? 0)}
+                  </span>
+                </div>
+                <div className="px-3 py-2 flex items-center justify-between">
+                  <span className="text-muted">Attachments</span>
+                  <span className="font-medium text-foreground tabular-nums">
+                    {formatStorageSize(storageUsage?.attachmentsBytes ?? 0)}
+                  </span>
+                </div>
+                <div className="px-3 py-2 flex items-center justify-between">
+                  <span className="text-muted">Thumbnails</span>
+                  <span className="font-medium text-foreground tabular-nums">
+                    {formatStorageSize(storageUsage?.thumbnailsBytes ?? 0)}
+                  </span>
+                </div>
+                <div className="px-3 py-2 flex items-center justify-between">
+                  <span className="text-foreground font-semibold">Total data with attachments</span>
+                  <span className="font-bold text-foreground tabular-nums">
+                    {formatStorageSize(storageUsage?.totalWithAttachmentsBytes ?? 0)}
+                  </span>
+                </div>
+                <div className="px-3 py-2 flex items-center justify-between">
+                  <span className="text-foreground font-semibold">Total data without attachments</span>
+                  <span className="font-bold text-foreground tabular-nums">
+                    {formatStorageSize(storageUsage?.totalWithoutAttachmentsBytes ?? 0)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="divide-y divide-border rounded-xl border border-border bg-background/60">
+                <div className="px-3 py-2 flex items-center justify-between gap-2">
+                  <span className="text-muted">Latest compressed backup</span>
+                  <span className="font-semibold text-foreground inline-flex items-center gap-1.5 tabular-nums">
+                    {storageUsage?.latestCompressedBackupBytes != null
+                      ? formatStorageSize(storageUsage.latestCompressedBackupBytes)
+                      : "None yet"}
+                    {storageUsage?.latestCompressedBackupBytes != null &&
+                      storageUsage?.latestBackupAttachmentsIncluded != null && (
+                        <span className="px-1.5 py-0.5 rounded bg-surface border border-border text-[10px] text-muted">
+                          {storageUsage.latestBackupAttachmentsIncluded ? "Full" : "DB only"}
+                        </span>
+                      )}
+                  </span>
+                </div>
+                <div className="px-3 py-2 flex items-center justify-between">
+                  <span className="text-muted">Google Drive usage</span>
+                  <span className="font-semibold text-foreground tabular-nums">
+                    {storageUsage?.googleDriveConnected
+                      ? `${formatStorageSize(storageUsage.googleDriveUsageBytes)} (${storageUsage.googleDriveBackupCount} backups)`
+                      : "Not connected"}
+                  </span>
+                </div>
+                <div className="px-3 py-2 flex items-center justify-between">
+                  <span className="text-muted">Cloudflare R2 usage</span>
+                  <span className="font-semibold text-foreground tabular-nums">
+                    {storageUsage?.cloudflareR2Connected
+                      ? `${formatStorageSize(storageUsage.cloudflareR2UsageBytes)} (${storageUsage.cloudflareR2BackupCount} backups)`
+                      : "Not connected"}
+                  </span>
+                </div>
+                <div className="px-3 py-2 flex items-center justify-between">
+                  <span className="text-muted">Last successful backup</span>
+                  <span className="font-medium text-foreground">
+                    {formatCloudTs(storageUsage?.lastSuccessfulBackupAt)}
+                  </span>
+                </div>
+              </div>
             </div>
-            <div className="px-3 py-2 flex items-center justify-between">
-              <span className="text-muted">Attachments</span>
-              <span className="font-medium text-foreground">
-                {formatStorageSize(storageUsage?.attachmentsBytes ?? 0)}
-              </span>
-            </div>
-            <div className="px-3 py-2 flex items-center justify-between">
-              <span className="text-muted">Thumbnails</span>
-              <span className="font-medium text-foreground">
-                {formatStorageSize(storageUsage?.thumbnailsBytes ?? 0)}
-              </span>
-            </div>
-            <div className="px-3 py-2 flex items-center justify-between">
-              <span className="text-foreground font-semibold">Total data with attachments</span>
-              <span className="font-bold text-foreground">
-                {formatStorageSize(storageUsage?.totalWithAttachmentsBytes ?? 0)}
-              </span>
-            </div>
-            <div className="px-3 py-2 flex items-center justify-between">
-              <span className="text-foreground font-semibold">Total data without attachments</span>
-              <span className="font-bold text-foreground">
-                {formatStorageSize(storageUsage?.totalWithoutAttachmentsBytes ?? 0)}
-              </span>
+            <div className="text-[11px] text-muted">
+              Local totals measure active files on disk before compression (deduplicated blobs counted once).
+              Cloud figures reflect verified encrypted <code>.hisab.enc</code> archive sizes.
             </div>
           </div>
-
-          <div className="divide-y divide-border rounded-xl border border-border bg-surface/50">
-            <div className="px-3 py-2 flex items-center justify-between gap-2">
-              <span className="text-muted">Latest compressed backup</span>
-              <span className="font-semibold text-foreground inline-flex items-center gap-1.5">
-                {storageUsage?.latestCompressedBackupBytes != null
-                  ? formatStorageSize(storageUsage.latestCompressedBackupBytes)
-                  : "None yet"}
-                {storageUsage?.latestCompressedBackupBytes != null &&
-                  storageUsage?.latestBackupAttachmentsIncluded != null && (
-                    <span className="px-1.5 py-0.5 rounded bg-surface border border-border text-[10px] text-muted">
-                      {storageUsage.latestBackupAttachmentsIncluded ? "Full" : "DB only"}
-                    </span>
-                  )}
-              </span>
-            </div>
-            <div className="px-3 py-2 flex items-center justify-between">
-              <span className="text-muted">Google Drive usage</span>
-              <span className="font-semibold text-foreground">
-                {storageUsage?.googleDriveConnected
-                  ? `${formatStorageSize(storageUsage.googleDriveUsageBytes)} (${storageUsage.googleDriveBackupCount} backups)`
-                  : "Not connected"}
-              </span>
-            </div>
-            <div className="px-3 py-2 flex items-center justify-between">
-              <span className="text-muted">Cloudflare R2 usage</span>
-              <span className="font-semibold text-foreground">
-                {storageUsage?.cloudflareR2Connected
-                  ? `${formatStorageSize(storageUsage.cloudflareR2UsageBytes)} (${storageUsage.cloudflareR2BackupCount} backups)`
-                  : "Not connected"}
-              </span>
-            </div>
-            <div className="px-3 py-2 flex items-center justify-between">
-              <span className="text-muted">Last successful backup</span>
-              <span className="font-medium text-foreground">
-                {formatCloudTs(storageUsage?.lastSuccessfulBackupAt)}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <div className="text-[11px] text-muted">
-          Local totals measure actual active files on disk before backup archive compression,
-          counting deduplicated attachment blobs once. Cloud figures reflect verified encrypted{" "}
-          <code>.hisab.enc</code> archive sizes stored on each provider.
-        </div>
+        </details>
 
         <MaintenanceStatusBanner showWhenIdle />
       </div>

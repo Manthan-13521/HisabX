@@ -59,19 +59,19 @@ function cellAppearance(status: AttendanceStatus, isToday: boolean) {
       return {
         label: "P",
         title: "Present (100% rate) — Click to change",
-        cls: `bg-emerald-500/20 text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/30 font-bold ${ring}`,
+        cls: `bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/30 font-bold ${ring}`,
       };
     case "half_day":
       return {
         label: "H",
         title: "Half Day (50% rate) — Click to change",
-        cls: `bg-amber-500/20 text-amber-400 border-amber-500/40 hover:bg-amber-500/30 font-bold ${ring}`,
+        cls: `bg-amber-500/20 text-amber-800 dark:text-amber-400 border-amber-500/40 hover:bg-amber-500/30 font-bold ${ring}`,
       };
     case "absent":
       return {
         label: "A",
         title: "Absent (₹0) — Click to change",
-        cls: `bg-rose-500/20 text-rose-400 border-rose-500/40 hover:bg-rose-500/30 font-bold ${ring}`,
+        cls: `bg-rose-500/20 text-rose-700 dark:text-rose-400 border-rose-500/40 hover:bg-rose-500/30 font-bold ${ring}`,
       };
     default:
       return {
@@ -303,8 +303,8 @@ export function LabourPage() {
 
       {/* Retention Warning (if any) */}
       {summary?.retentionWarning && (
-        <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/10 border border-amber-500/40 text-xs text-amber-300">
-          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+        <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/10 border border-amber-500/40 text-xs text-amber-800 dark:text-amber-300">
+          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
           <div>
             <span className="font-semibold">Attendance Retention Notice:</span>{" "}
             {summary.retentionWarning}
@@ -322,11 +322,11 @@ export function LabourPage() {
         </div>
         <div className="p-3.5 rounded-2xl bg-surface border border-border">
           <div className="text-[11px] uppercase tracking-wide text-muted">Present Today</div>
-          <div className="text-xl font-bold text-emerald-500 mt-1 tabular-nums">
+          <div className="text-xl font-bold text-emerald-700 dark:text-emerald-400 mt-1 tabular-nums">
             {summary ? `${summary.presentToday + summary.halfDayToday}/${summary.totalActiveWorkers}` : "0/0"}
           </div>
           {summary && summary.halfDayToday > 0 && (
-            <div className="text-[11px] text-amber-400 mt-0.5">
+            <div className="text-[11px] text-amber-700 dark:text-amber-400 mt-0.5">
               incl. {summary.halfDayToday} half day
             </div>
           )}
@@ -351,9 +351,9 @@ export function LabourPage() {
             {formatRupees(summary?.totalOutstandingWagesPaise ?? 0)}
           </div>
         </div>
-        <div className="p-3.5 rounded-2xl bg-surface border border-border">
+        <div className="p-3.5 rounded-2xl bg-surface border border-border min-w-0">
           <div className="text-[11px] uppercase tracking-wide text-muted">Worker Advances</div>
-          <div className="text-xl font-bold text-amber-500 mt-1 tabular-nums">
+          <div className="text-xl font-bold text-amber-700 dark:text-amber-400 mt-1 tabular-nums">
             {formatRupees(summary?.totalWorkerAdvancesPaise ?? 0)}
           </div>
         </div>

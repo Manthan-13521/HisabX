@@ -126,6 +126,56 @@ textarea:user-invalid {
   background: var(--muted);
 }
 
+/* Smooth progressive disclosure for Settings <details> sections */
+.settings-section {
+  scroll-margin-top: 4.5rem;
+}
+
+details.settings-disclosure > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+details.settings-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.settings-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+details.settings-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details.settings-disclosure::details-content {
+    transition: block-size 0.25s ease, content-visibility 0.25s ease, display 0.25s ease;
+    transition-behavior: allow-discrete;
+  }
+
+  .settings-section-nav a {
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .settings-panel-enter {
+    animation: settingsPanelIn 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+@keyframes settingsPanelIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 @media print {
   :root,
   .dark {

@@ -1317,6 +1317,7 @@ describe("Hisab primary pages render & core interactions", () => {
       return base(command, args);
     });
     wrap(<SettingsPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: /Local Backups/i }));
     expect(await screen.findByText(/Verification failed/)).toBeInTheDocument();
     expect(screen.queryByText(/No backups created yet/)).toBeNull();
     expect(screen.getByLabelText("Daily backup time")).toHaveValue("10:00");
@@ -1330,6 +1331,7 @@ describe("Hisab primary pages render & core interactions", () => {
       return base(command, args);
     });
     wrap(<SettingsPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: /Local Backups/i }));
     const retry = await screen.findByRole("button", { name: "Retry regular backups" });
     expect(screen.queryByText(/No backups created yet/)).toBeNull();
     expect(screen.queryByText(/No restore snapshots yet/)).toBeNull();
@@ -1345,6 +1347,13 @@ describe("Hisab primary pages render & core interactions", () => {
     wrap(<SettingsPage />);
     expect(await screen.findByDisplayValue("Sharma Trading Co.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Save Settings/i })).toBeInTheDocument();
+    const businessTab = screen.getByRole("tab", { name: /Business/i });
+    const cloudTab = screen.getByRole("tab", { name: /Cloud Backup/i });
+    expect(businessTab).toHaveAttribute("aria-selected", "true");
+    expect(cloudTab).toHaveAttribute("aria-selected", "false");
+    fireEvent.click(cloudTab);
+    expect(cloudTab).toHaveAttribute("aria-selected", "true");
+    expect(businessTab).toHaveAttribute("aria-selected", "false");
     expect(await screen.findByText("Cloud Backup & Recovery")).toBeInTheDocument();
     expect(screen.getByText("2 / 2")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Restore from Cloud/i })).toBeInTheDocument();
@@ -1615,6 +1624,7 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
 
   it("removes the six manual maintenance buttons from Settings while keeping Storage Usage & cloud toggle", async () => {
     wrap(<SettingsPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: /Cloud Backup/i }));
     expect(await screen.findByText(/Cloud Backup & Recovery/i)).toBeInTheDocument();
     expect(screen.getAllByText(/Storage Usage/i).length).toBeGreaterThan(0);
     expect(screen.getByRole("switch", { name: "Include Attachments in Cloud Backups" })).toBeInTheDocument();
@@ -2741,8 +2751,9 @@ describe("Performance, Pagination, Concurrency & System Health", () => {
   it("renders Settings System Health cleanly on demand without running full integrity check until requested", async () => {
     invokeMock.mockClear();
     wrap(<SettingsPage />, "/settings");
+    fireEvent.click(await screen.findByRole("tab", { name: /System Health/i }));
 
-    expect(await screen.findByText("System Health")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "System Health" })).toBeInTheDocument();
     expect(screen.getByText(/Not run yet \(on demand\)/i)).toBeInTheDocument();
     expect(screen.getAllByText(/Google Drive/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/IDLE • Cached/i)).toBeInTheDocument();

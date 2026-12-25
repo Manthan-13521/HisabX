@@ -467,34 +467,34 @@ export function CustomerDetailPage() {
       <MaintenanceStatusBanner />
 
       {/* Summary KPIs */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-        <div className="p-3.5 rounded-2xl bg-surface border border-border">
+      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-3">
+        <div className="p-3.5 rounded-2xl bg-surface border border-border min-w-0">
           <div className="text-xs text-muted">Product Sent</div>
-          <div className="text-lg font-bold tabular-nums text-foreground mt-0.5">
+          <div className="text-lg font-bold tabular-nums text-foreground mt-0.5 break-all">
             {formatRupees(financials.productSentPaise)}
           </div>
         </div>
-        <div className="p-3.5 rounded-2xl bg-surface border border-border">
+        <div className="p-3.5 rounded-2xl bg-surface border border-border min-w-0">
           <div className="text-xs text-muted">Product Received</div>
-          <div className="text-lg font-bold tabular-nums text-foreground mt-0.5">
+          <div className="text-lg font-bold tabular-nums text-foreground mt-0.5 break-all">
             {formatRupees(financials.productReceivedPaise)}
           </div>
         </div>
-        <div className="p-3.5 rounded-2xl bg-surface border border-border">
+        <div className="p-3.5 rounded-2xl bg-surface border border-border min-w-0">
           <div className="text-xs text-muted">Payment Received</div>
-          <div className="text-lg font-bold tabular-nums text-emerald-500 mt-0.5">
+          <div className="text-lg font-bold tabular-nums text-emerald-700 dark:text-emerald-400 mt-0.5 break-all">
             {formatRupees(financials.paymentReceivedPaise)}
           </div>
         </div>
-        <div className="p-3.5 rounded-2xl bg-surface border border-border">
+        <div className="p-3.5 rounded-2xl bg-surface border border-border min-w-0">
           <div className="text-xs text-muted">Payment Given</div>
-          <div className="text-lg font-bold tabular-nums text-amber-500 mt-0.5">
+          <div className="text-lg font-bold tabular-nums text-amber-700 dark:text-amber-400 mt-0.5 break-all">
             {formatRupees(financials.paymentGivenPaise)}
           </div>
         </div>
-        <div className="p-3.5 rounded-2xl bg-surface border border-border col-span-2 md:col-span-1">
+        <div className="p-3.5 rounded-2xl bg-surface border border-border col-span-2 sm:col-span-1 min-w-0">
           <div className="text-xs text-muted">Current Balance ({balLabel})</div>
-          <div className={`text-lg font-bold tabular-nums mt-0.5 ${balColor}`}>
+          <div className={`text-lg font-bold tabular-nums mt-0.5 break-all ${balColor}`}>
             {formatRupees(Math.abs(bal))}
           </div>
         </div>

@@ -150,7 +150,7 @@ export function PaymentsPage() {
           </div>
           <div className="p-4 rounded-2xl bg-surface border border-border">
             <div className="text-xs text-muted">Payments Given</div>
-            <div className="text-xl font-bold text-amber-500 tabular-nums mt-0.5">
+            <div className="text-xl font-bold text-amber-700 dark:text-amber-400 tabular-nums mt-0.5">
               {formatRupees(summary.totalDisbursementsPaise)}
             </div>
             {(summary.historicalDisbursementsPaise ?? 0) > 0 && (
@@ -166,7 +166,7 @@ export function PaymentsPage() {
             <div className="text-xs text-muted">Net Cashflow</div>
             <div
               className={`text-xl font-bold tabular-nums mt-0.5 ${
-                summary.netCashflowPaise >= 0 ? "text-emerald-500" : "text-rose-500"
+                summary.netCashflowPaise >= 0 ? "text-emerald-700 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"
               }`}
             >
               {formatRupees(summary.netCashflowPaise)}
@@ -177,8 +177,8 @@ export function PaymentsPage() {
 
       {/* Filters */}
       <div className="p-4 rounded-2xl bg-surface border border-border space-y-3">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-          <div className="relative">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1.5fr_repeat(4,minmax(0,1fr))] gap-2.5">
+          <div className="relative min-w-0">
             <Search className="w-3.5 h-3.5 text-muted absolute left-3 top-2.5" />
             <input
               type="search"

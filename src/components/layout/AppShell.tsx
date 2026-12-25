@@ -61,7 +61,7 @@ export function AppShell({
   };
 
   return (
-    <div className="min-h-screen flex bg-background text-foreground">
+    <div className="h-screen overflow-hidden flex bg-background text-foreground">
       {/* Sidebar — Strictly 9 Primary Modules */}
       <aside
         className={`${
@@ -90,7 +90,7 @@ export function AppShell({
           </button>
         </div>
 
-        <nav aria-label="Main navigation" className="flex-1 p-2.5 space-y-1 overflow-y-auto custom-scrollbar">
+        <nav aria-label="Main navigation" className="flex-1 min-h-0 p-2.5 space-y-1 overflow-y-auto custom-scrollbar">
           {HISAB_NAV_ITEMS.map(({ to, label, icon: Icon, shortcutId }) => {
             const keyHint = shortcutId ? getKeyFor(shortcutId) : "";
             return (
@@ -127,7 +127,7 @@ export function AppShell({
           <button
             type="button"
             onClick={() => void logout()}
-            className="w-full flex items-center gap-3 px-3 py-2 rounded-xl text-sm text-rose-400 hover:bg-rose-500/10"
+            className="w-full flex items-center gap-3 px-3 py-2 rounded-xl text-sm text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
           >
             <LogOut className="w-4 h-4 shrink-0" />
             {!collapsed && <span>Lock / Sign Out</span>}
@@ -137,43 +137,43 @@ export function AppShell({
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-14 px-6 border-b border-border bg-surface/80 backdrop-blur flex items-center justify-between gap-4 shrink-0">
+        <header className="h-14 px-4 sm:px-6 border-b border-border bg-surface/80 backdrop-blur flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-500 font-medium border border-emerald-500/20">
+            <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 font-medium border border-emerald-500/20 whitespace-nowrap truncate">
               Hisab • Offline Local SQLite
             </span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <DownloadsDropdown />
             <button
               type="button"
               onClick={() => setHelpOpen(true)}
               title={`Keyboard Shortcuts (${getKeyFor("help") || "F1"})`}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-surface-hover hover:bg-brand/15 text-xs text-muted hover:text-foreground border border-border"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-surface-hover hover:bg-brand/15 text-xs text-muted hover:text-foreground border border-border whitespace-nowrap"
             >
-              <Keyboard className="w-3.5 h-3.5 text-brand" />
+              <Keyboard className="w-3.5 h-3.5 text-brand shrink-0" />
               <span>Shortcuts ({getKeyFor("help") || "F1"})</span>
             </button>
             <button
               type="button"
               onClick={toggleCalc}
               title="Open Calculator"
-              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-surface-hover hover:bg-brand/15 text-sm text-foreground border border-border"
+              className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-surface-hover hover:bg-brand/15 text-sm text-foreground border border-border whitespace-nowrap"
             >
-              <Calculator className="w-4 h-4 text-brand" />
+              <Calculator className="w-4 h-4 text-brand shrink-0" />
               <span>Calculator</span>
             </button>
           </div>
         </header>
 
         {status && status.startupWarnings.length > 0 && (
-          <div className="bg-amber-500/10 border-b border-amber-500/20 px-6 py-2 text-xs text-amber-400 flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 shrink-0" />
+          <div className="bg-amber-500/10 border-b border-amber-500/25 px-4 sm:px-6 py-2 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2 shrink-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
             <span>{status.startupWarnings.join(" • ")}</span>
           </div>
         )}
 
-        <main className="flex-1 p-6 overflow-y-auto custom-scrollbar">{children}</main>
+        <main className="flex-1 min-h-0 p-4 sm:p-6 overflow-y-auto custom-scrollbar">{children}</main>
       </div>
 
       {showCalc && <CalculatorWidget onClose={toggleCalc} />}

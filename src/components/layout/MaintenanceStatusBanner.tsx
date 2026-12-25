@@ -98,12 +98,12 @@ export function MaintenanceStatusBanner({ showWhenIdle = false }: Props) {
         aria-live="polite"
         className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs flex flex-wrap items-center justify-between gap-2"
       >
-        <div className="flex items-start gap-2 text-amber-300">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+        <div className="flex items-start gap-2 text-amber-800 dark:text-amber-300">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
           <div>
             <div className="font-semibold">{status.statusLabel}</div>
             {status.lastError && (
-              <div className="text-[11px] text-amber-200/80 mt-0.5">{status.lastError}</div>
+              <div className="text-[11px] text-amber-700 dark:text-amber-200/80 mt-0.5">{status.lastError}</div>
             )}
           </div>
         </div>
@@ -111,7 +111,7 @@ export function MaintenanceStatusBanner({ showWhenIdle = false }: Props) {
           type="button"
           disabled={retryMut.isPending}
           onClick={() => retryMut.mutate()}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-semibold disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-900 dark:text-amber-200 font-semibold disabled:opacity-50"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${retryMut.isPending ? "animate-spin" : ""}`} />
           {retryMut.isPending ? "Retrying..." : "Retry Maintenance"}
@@ -125,7 +125,7 @@ export function MaintenanceStatusBanner({ showWhenIdle = false }: Props) {
       <div
         role="status"
         aria-live="polite"
-        className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs flex flex-wrap items-center justify-between gap-2 text-emerald-400"
+        className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs flex flex-wrap items-center justify-between gap-2 text-emerald-700 dark:text-emerald-400"
       >
         <span className="inline-flex items-center gap-1.5 font-medium">
           <CheckCircle2 className="w-3.5 h-3.5" />

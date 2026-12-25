@@ -566,12 +566,12 @@ export function InvoicePage() {
 
             </fieldset>
             {isGstInvoice && (
-              <div className="grid grid-cols-3 gap-2.5 pt-2 border-t border-border">
+              <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-border">
                 <select
                   aria-label="GST mode"
                   value={gstMode}
                   onChange={(e) => setGstMode(e.target.value as "intra" | "inter")}
-                  className="px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                  className="col-span-2 w-full min-w-0 px-2.5 pr-7 py-1.5 rounded-xl bg-input border border-input-border text-xs"
                 >
                   <option value="intra">Intra-State (CGST+SGST)</option>
                   <option value="inter">Inter-State (IGST)</option>

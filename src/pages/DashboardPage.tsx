@@ -184,7 +184,7 @@ export function DashboardPage() {
           <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
             <div className="flex items-center justify-between text-xs text-muted">
               <span>Total Products Received</span>
-              <ArrowDownLeft className="w-4 h-4 text-sky-400" />
+              <ArrowDownLeft className="w-4 h-4 text-sky-600 dark:text-sky-400" />
             </div>
             <div className="text-xl font-bold text-foreground tabular-nums">
               {formatRupees(stats.totalProductsReceivedPaise)}
@@ -194,9 +194,9 @@ export function DashboardPage() {
           <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
             <div className="flex items-center justify-between text-xs text-muted">
               <span>Payments Received</span>
-              <ArrowDownLeft className="w-4 h-4 text-emerald-500" />
+              <ArrowDownLeft className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
             </div>
-            <div className="text-xl font-bold text-emerald-500 tabular-nums">
+            <div className="text-xl font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
               {formatRupees(stats.paymentsReceivedPaise)}
             </div>
           </div>
@@ -204,9 +204,9 @@ export function DashboardPage() {
           <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
             <div className="flex items-center justify-between text-xs text-muted">
               <span>Payments Given</span>
-              <ArrowUpRight className="w-4 h-4 text-amber-500" />
+              <ArrowUpRight className="w-4 h-4 text-amber-600 dark:text-amber-400" />
             </div>
-            <div className="text-xl font-bold text-amber-500 tabular-nums">
+            <div className="text-xl font-bold text-amber-700 dark:text-amber-400 tabular-nums">
               {formatRupees(stats.paymentsGivenPaise)}
             </div>
           </div>
@@ -214,9 +214,9 @@ export function DashboardPage() {
           <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
             <div className="flex items-center justify-between text-xs text-muted">
               <span>Total Customer Receivables (Live)</span>
-              <Wallet className="w-4 h-4 text-emerald-500" />
+              <Wallet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
             </div>
-            <div className="text-xl font-bold text-emerald-500 tabular-nums">
+            <div className="text-xl font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
               {formatRupees(stats.totalReceivablesPaise)}
             </div>
           </div>
@@ -224,9 +224,9 @@ export function DashboardPage() {
           <div className="p-4 rounded-2xl bg-surface border border-border space-y-1">
             <div className="flex items-center justify-between text-xs text-muted">
               <span>Total Customer Payables (Live)</span>
-              <Wallet className="w-4 h-4 text-rose-500" />
+              <Wallet className="w-4 h-4 text-rose-600 dark:text-rose-400" />
             </div>
-            <div className="text-xl font-bold text-rose-500 tabular-nums">
+            <div className="text-xl font-bold text-rose-600 dark:text-rose-400 tabular-nums">
               {formatRupees(stats.totalPayablesPaise)}
             </div>
           </div>

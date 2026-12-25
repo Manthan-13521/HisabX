@@ -272,6 +272,7 @@ describe("AuthProvider session sync & backup restore", () => {
     // Sign in first
     fireEvent.click(await screen.findByRole("button", { name: "Trigger Login" }));
     expect(await screen.findByDisplayValue("Hisab Test Co.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: /Local Backups/i }));
     expect(await screen.findByText("hisab_backup_20261204T081807Z_daily")).toBeInTheDocument();
     expect(screen.queryByText("hisab_backup_20261201T081807Z_old")).not.toBeInTheDocument();
     expect(screen.getByText("pre_restore_20261204T084731Z_uuid1")).toBeInTheDocument();
@@ -401,6 +402,7 @@ describe("AuthProvider session sync & backup restore", () => {
 
     renderWithAuth();
     fireEvent.click(await screen.findByRole("button", { name: "Trigger Login" }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Local Backups/i }));
     expect(await screen.findByRole("button", { name: /Create Backup Now/i })).toBeInTheDocument();
 
     await expect(ipc.createBackup(undefined, "manual")).rejects.toBeTruthy();
