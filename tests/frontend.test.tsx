@@ -1307,6 +1307,21 @@ describe("Hisab primary pages render & core interactions", () => {
     expect(await screen.findByText(/^Balanced \(/)).toBeInTheDocument();
   });
 
+  it("shows an invalid backup and the default local schedule", async () => {
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args: unknown) => {
+      if (command === "cmd_list_backups") return [{
+        backupId: "hisab_backup_broken", createdAt: "2026-12-01T10:00:00Z",
+        path: "broken", manifestValid: false, dbSizeBytes: 0, attachmentCount: 0,
+      }];
+      return base(command, args);
+    });
+    wrap(<SettingsPage />);
+    expect(await screen.findByText(/Verification failed/)).toBeInTheDocument();
+    expect(screen.queryByText(/No backups created yet/)).toBeNull();
+    expect(screen.getByLabelText("Daily backup time")).toHaveValue("10:00");
+  });
+
   it("keeps unreadable recovery lists distinct from empty lists and retries independently", async () => {
     const base = invokeMock.getMockImplementation()!;
     const failed = new Set(["cmd_list_backups", "cmd_list_pre_restores"]);
@@ -1952,7 +1967,23 @@ describe("Simplified ledger reset, Settings simplification, Analysis FY/CY & mai
     wrap(<MaintenanceStatusBanner />);
     expect(await screen.findByText("Backup cleanup pending")).toBeInTheDocument();
     expect(screen.queryByText("Maintenance completed")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /Retry Backup Cleanup/i }));
+    expect(screen.getByText("Cloud offline during cleanup retry")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Retry Backup Cleanup/i })).toBeNull();
+  });
+
+  it("offers a retry for failed attachment maintenance after the ledger commit", async () => {
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args: unknown) => {
+      if (command === "cmd_get_maintenance_status" || command === "cmd_retry_maintenance") {
+        return { phase: "RETRY_PENDING", statusLabel: "Financial cleanup committed",
+          pendingAttachments: true, lastError: "Receipt file is locked" };
+      }
+      return base(command, args);
+    });
+    wrap(<MaintenanceStatusBanner />);
+    expect(await screen.findByText("Receipt file is locked")).toBeInTheDocument();
+    expect(screen.queryByText("Maintenance completed")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Retry Maintenance/i }));
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("cmd_retry_maintenance", expect.anything()),
     );

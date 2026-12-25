@@ -214,6 +214,7 @@ pub struct CleanupExecuteRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CleanupExecuteResult {
+    pub housekeeping_warning: Option<String>,
     pub audit_id: String,
     pub operation: String,
     pub cleanup_generation: i64,
@@ -3071,7 +3072,10 @@ pub(crate) fn execute_cleanup_with_progress(
 
     progress("finalizing");
     // Post-commit crash-safe file deletion
-    let hk = run_automatic_housekeeping(conn, paths).unwrap_or(
+    let housekeeping = run_automatic_housekeeping(conn, paths);
+    let housekeeping_warning = housekeeping.as_ref().err().map(|err|
+        format!("Records were saved. Unused receipt cleanup needs a retry: {err}"));
+    let hk = housekeeping.unwrap_or(
         crate::services::housekeeping::HousekeepingSummary {
             expired_sessions_deleted: 0,
             expired_previews_deleted: 0,
@@ -3091,6 +3095,7 @@ pub(crate) fn execute_cleanup_with_progress(
     );
 
     Ok(CleanupExecuteResult {
+        housekeeping_warning,
         audit_id,
         operation,
         cleanup_generation: new_gen,

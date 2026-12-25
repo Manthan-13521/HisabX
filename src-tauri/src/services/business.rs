@@ -12,7 +12,8 @@ pub fn get_business_profile(conn: &Connection) -> AppResult<BusinessProfile> {
                 bank_name, bank_branch, bank_account, bank_ifsc,
                 currency_symbol, financial_year_start_month, invoice_prefix, invoice_next_seq,
                 logo_attachment_id, payment_methods_json, report_footer_note, show_gst_on_reports,
-                theme, auto_backup_enabled, backup_dir, backup_retention_days, last_auto_backup_at
+                theme, auto_backup_enabled, backup_dir, backup_retention_days, last_auto_backup_at,
+                COALESCE((SELECT value FROM app_metadata WHERE key = 'daily_backup_time'), '10:00')
          FROM business_profile WHERE id = 1",
         [],
         |r| {
@@ -50,6 +51,7 @@ pub fn get_business_profile(conn: &Connection) -> AppResult<BusinessProfile> {
                 backup_dir: r.get(27)?,
                 backup_retention_days: r.get(28)?,
                 last_auto_backup_at: r.get(29)?,
+                auto_backup_time: r.get(30)?,
             })
         },
     )
@@ -238,6 +240,10 @@ pub fn update_business_profile(
         }
         None => current.theme,
     };
+    let backup_time = input.auto_backup_time.unwrap_or(current.auto_backup_time);
+    if backup_time.len() != 5 || chrono::NaiveTime::parse_from_str(&backup_time, "%H:%M").is_err() {
+        return Err(AppError::Validation("Choose a valid daily backup time".into()));
+    }
     let auto_backup_enabled = input.auto_backup_enabled.unwrap_or(current.auto_backup_enabled);
     let backup_dir = input.backup_dir.map(|s| s.trim().to_string()).unwrap_or(current.backup_dir);
     let backup_retention_days = input
@@ -299,6 +305,7 @@ pub fn update_business_profile(
             params![format!("{{\"changes\":{}}}", changes), now],
         )?;
     }
+    tx.execute("INSERT OR REPLACE INTO app_metadata(key,value) VALUES ('daily_backup_time',?1)", [&backup_time])?;
     tx.commit()?;
     Ok((get_business_profile(conn)?, changes))
 }

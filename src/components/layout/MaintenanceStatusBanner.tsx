@@ -21,7 +21,7 @@ export function MaintenanceStatusBanner({ showWhenIdle = false }: Props) {
         ph === "OPTIMIZING_DATA" ||
         ph === "UPDATING_BACKUPS"
         ? 1200
-        : false;
+        : ph === "BACKUP_CLEANUP_PENDING" ? 30000 : false;
     },
   });
 
@@ -107,15 +107,15 @@ export function MaintenanceStatusBanner({ showWhenIdle = false }: Props) {
             )}
           </div>
         </div>
-        <button
+        {status.phase === "RETRY_PENDING" && <button
           type="button"
           disabled={retryMut.isPending}
           onClick={() => retryMut.mutate()}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-semibold disabled:opacity-50"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${retryMut.isPending ? "animate-spin" : ""}`} />
-          {retryMut.isPending ? "Retrying..." : status.phase === "RETRY_PENDING" ? "Retry Maintenance" : "Retry Backup Cleanup"}
-        </button>
+          {retryMut.isPending ? "Retrying..." : "Retry Maintenance"}
+        </button>}
       </div>
     );
   }

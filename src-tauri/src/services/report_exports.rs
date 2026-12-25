@@ -495,6 +495,9 @@ pub fn export_sales_register_pdf(
     let hist_received_count = reg.historical_received_count;
     let active_tx_count = reg.data.len();
 
+    let received_only = filter.transaction_type.as_deref() == Some("received");
+    let returns_only = received_only && hist_received_count == 0 && !reg.data.is_empty()
+        && reg.data.iter().all(|tx| tx.received_kind.as_deref() == Some("SALES_RETURN"));
     let mut pdf_rows = Vec::with_capacity(active_tx_count);
     for tx in reg.data {
         let type_lbl = if tx.transaction_type == "received" {
@@ -577,8 +580,8 @@ pub fn export_sales_register_pdf(
                 format!("Recv: {}", format_num_inr(total_recv_all)),
                 "".into(),
                 "".into(),
-                "Total Billed Sent".into(),
-                format_num_inr(total_sent_all),
+                if returns_only { "Returns" } else if received_only { "Received" } else { "Billed" }.into(),
+                format_num_inr(if filter.transaction_type.as_deref() == Some("received") { total_recv_all } else { total_sent_all }),
             ]),
             empty_note: "No sales transactions matched the selected filters.",
         }],

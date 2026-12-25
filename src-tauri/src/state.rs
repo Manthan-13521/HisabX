@@ -6,7 +6,6 @@ use crate::db::{open_connection, open_existing_connection, run_migrations, seed_
 use crate::error::{AppError, AppResult};
 use crate::storage::reconcile_attachments;
 use chrono::{DateTime, Utc};
-use chrono_tz::Asia::Kolkata;
 use rusqlite::{Connection, OptionalExtension};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -255,6 +254,14 @@ pub struct AppState {
 
 type DashboardCache = Option<(crate::models::DateRangeFilter, crate::models::DashboardStatsResponse)>;
 
+pub(crate) fn daily_backup_time(conn: &rusqlite::Connection) -> AppResult<chrono::NaiveTime> {
+    let text: Option<String> = conn.query_row(
+        "SELECT value FROM app_metadata WHERE key='daily_backup_time'", [], |r| r.get(0)
+    ).optional()?;
+    chrono::NaiveTime::parse_from_str(text.as_deref().unwrap_or("10:00"), "%H:%M")
+        .map_err(|_| AppError::Validation("Invalid saved daily backup time".into()))
+}
+
 impl AppState {
     pub fn initialize(data_dir: PathBuf) -> AppResult<Self> {
         ensure_isolated_data_dir(&data_dir, None)?;
@@ -306,23 +313,29 @@ impl AppState {
         let mut active_conn = None;
 
         let initialized_marker = paths.data_dir.join(".hisab-initialized");
-        let opened = if paths.db_path.try_exists()? {
-            open_existing_connection(&paths.db_path)
-        } else {
-            if has_recovery_artifacts(&paths, &initialized_marker)? {
-                return Err(AppError::Storage(format!(
-                    "Existing Hisab database is missing at {}. Restore the database file or choose the original data directory before restarting. No replacement database was created.",
-                    paths.db_path.display()
-                )));
-            }
-            open_connection(&paths.db_path)
-        };
         // An interrupted backup can occupy the space required by migration or
         // SQLite startup writes. Reclaim staging only with exclusive dataset access.
-        if opened.is_ok() {
+        {
             dataset_lock = match dataset_lock.release() {
                 Ok(()) => match DatasetLock::exclusive(&paths.data_dir) {
                     Ok(ex) => {
+                        // Finished install markers must be retired before deciding
+                        // whether old backup staging is still owned by a restore.
+                        backup::require_no_pending_restore(&paths.data_dir)?;
+                        {
+                            backup::cleanup_finished_restores(&paths.data_dir)?;
+                            for entry in fs::read_dir(&paths.backups_dir)? {
+                                let entry = entry?;
+                                if entry.file_name().to_string_lossy().strip_prefix(".hisab-pre-restore-stage-")
+                                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                                    && entry.file_type()?.is_dir()
+                                    && !crate::db::is_symlink_or_reparse(&fs::symlink_metadata(entry.path())?) {
+                                    if let Err(error) = fs::remove_dir_all(entry.path()) {
+                                        startup_warnings.push(format!("Restore staging cleanup failed: {error}"));
+                                    }
+                                }
+                            }
+                        }
                         match backup::cleanup_orphaned_staging_dirs(&paths) {
                             Ok(cleaned) if cleaned > 0 => {
                                 tracing::info!(
@@ -338,13 +351,15 @@ impl AppState {
                                 let Ok(meta) = fs::symlink_metadata(&p) else {
                                     continue;
                                 };
-                                if meta.file_type().is_symlink() || !meta.is_dir() {
+                                if crate::db::is_symlink_or_reparse(&meta) || !meta.is_dir() {
                                     continue;
                                 }
                                 let n = e.file_name().to_string_lossy().to_string();
                                 if n.starts_with(".cloud-staging-") || n.starts_with(".cloud-restore-stage-")
                                 {
-                                    let _ = fs::remove_dir_all(&p);
+                                    if let Err(error) = fs::remove_dir_all(&p) {
+                                        startup_warnings.push(format!("Temporary recovery cleanup could not finish: {error}"));
+                                    }
                                 }
                             }
                         }
@@ -356,6 +371,18 @@ impl AppState {
                 Err(e) => return Err(e),
             };
         }
+        backup::require_no_pending_restore(&paths.data_dir)?;
+        let opened = if paths.db_path.try_exists()? {
+            open_existing_connection(&paths.db_path)
+        } else {
+            if has_recovery_artifacts(&paths, &initialized_marker)? {
+                return Err(AppError::Storage(format!(
+                    "Existing Hisab database is missing at {}. Restore the database file or choose the original data directory before restarting. No replacement database was created.",
+                    paths.db_path.display()
+                )));
+            }
+            open_connection(&paths.db_path)
+        };
         match opened {
             Ok(mut conn) => {
                 run_migrations(&mut conn, &paths.db_path, &paths.backups_dir)?;
@@ -430,7 +457,6 @@ impl AppState {
     pub fn run_startup_backup_maintenance(&self) -> AppResult<()> {
         let _backup = self.backup_lock.lock()
             .map_err(|_| AppError::Internal("Backup lock poisoned".into()))?;
-        backup::cleanup_finished_restores(&self.paths.data_dir)?;
         backup::enforce_managed_retention(&self.paths)?;
         Ok(())
     }
@@ -596,90 +622,67 @@ impl AppState {
         if !self.db_integrity_ok.lock().map(|g| *g).unwrap_or(false) {
             return;
         }
-        let cfg = self.with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT auto_backup_enabled, backup_dir, last_auto_backup_at
-                 FROM business_profile WHERE id = 1",
-                [],
-                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
-            ).optional()?)
-        });
-        let Ok(Some((true, dir_str, last_at))) = cfg else {
-            return;
-        };
-        let due = last_at.as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_none_or(|last| last.with_timezone(&Kolkata).date_naive() < clock().with_timezone(&Kolkata).date_naive());
-        if !due {
-            return;
-        }
-        let src_conn = match self.open_snapshot_source() {
-            Ok(conn) => conn,
-            Err(e) => {
-                tracing::warn!("Automatic backup source could not open: {e}");
-                return;
+        let now = clock().with_timezone(&chrono::Local);
+        let result = (|| -> AppResult<()> {
+            let (enabled, dir, last, scheduled, job) = self.with_conn(|conn| {
+                let (enabled, dir, last) = conn.query_row(
+                    "SELECT auto_backup_enabled, backup_dir, last_auto_backup_at FROM business_profile WHERE id=1",
+                    [], |r| Ok((r.get::<_,bool>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))?;
+                Ok((enabled, dir, last, daily_backup_time(conn)?,
+                    crate::services::maintenance::get_maintenance_status(conn)?))
+            })?;
+            let cleanup = job.pending_local_backup;
+            if (!enabled && !cleanup) || now.time() < scheduled
+                || last.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|dt| dt.with_timezone(&chrono::Local).date_naive() >= now.date_naive())
+                || (cleanup && job.phase != "BACKUP_CLEANUP_PENDING")
+                || backup::has_active_restore_work(&self.paths)? {
+                return Ok(());
             }
-        };
-        let last_fp: Option<String> = src_conn.query_row(
-            "SELECT value FROM app_metadata WHERE key = 'last_local_auto_backup_fingerprint'",
-            [],
-            |row| row.get(0),
-        ).optional().ok().flatten();
-        let cur_fp = match crate::cloud::compute_dataset_fingerprint(&src_conn) {
-            Ok(fingerprint) => Some(fingerprint),
-            Err(e) => {
-                tracing::warn!("Automatic backup fingerprint failed; retaining changed data in a backup: {e}");
-                None
-            }
-        };
-        let custom = if dir_str.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(dir_str.trim()))
-        };
-        if let (Some(ref prev), Some(ref cur)) = (&last_fp, &cur_fp) {
-            if prev == cur {
-                let has_valid_backup = backup::list_backups(&self.paths, custom.as_deref())
-                    .map(|list| list.iter().any(|b| b.manifest_valid))
-                    .unwrap_or(false);
-                if has_valid_backup {
-                    return;
+            let source = self.open_snapshot_source()?;
+            let custom = (!dir.trim().is_empty()).then(|| Path::new(dir.trim()));
+            if cleanup {
+                backup::resume_sanitized_local_backup(&source, &self.paths, job.target_cleanup_generation)?;
+            } else {
+                let label = format!("daily_{}", now.format("%Y%m%d"));
+                if !backup::published_daily(&source, custom.unwrap_or(&self.paths.backups_dir), &label)? {
+                    backup::create_backup(&source, &self.paths, custom, &label)?;
                 }
             }
-        }
-        let bkp_res = backup::create_backup(&src_conn, &self.paths, custom.as_deref(), "daily");
-        drop(src_conn);
-        match bkp_res {
-            Ok(_) => {
-                let _ = self.with_conn(|conn| {
-                    conn.execute(
-                        "UPDATE business_profile SET last_auto_backup_at = ?1 WHERE id = 1",
-                        [clock().to_rfc3339()],
-                    )?;
-                    if let Some(ref cur) = cur_fp {
-                        conn.execute(
-                            "INSERT OR REPLACE INTO app_metadata (key, value)
-                             VALUES ('last_local_auto_backup_fingerprint', ?1)",
-                            [cur],
-                        )?;
-                    }
-                    Ok(())
-                });
-                let is_managed_dir = custom
-                    .as_deref()
-                    .map(|p| {
-                        std::fs::canonicalize(p).ok()
-                            == std::fs::canonicalize(&self.paths.backups_dir).ok()
-                    })
-                    .unwrap_or(true);
-                if is_managed_dir {
-                    let _ = backup::enforce_managed_retention(&self.paths);
+            drop(source);
+            self.with_conn(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                let stamp = now.with_timezone(&Utc).to_rfc3339();
+                if cleanup {
+                    let cloud: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_provider_state WHERE sanitized_cleanup_pending=1)", [], |r| r.get(0))?;
+                    let changed = tx.execute("UPDATE maintenance_job_state SET pending_local_backup=0,
+                        pending_cloud_backup=?1, cloud_cleanup_pending=?1, updated_at=?2,
+                        phase=CASE WHEN ?1 THEN 'BACKUP_CLEANUP_PENDING' ELSE 'COMPLETED' END,
+                        status_label=CASE WHEN ?1 THEN 'Old cloud backups may contain deleted records. Reconnect to finish cleanup.' ELSE 'Maintenance completed' END,
+                        completed_at=CASE WHEN ?1 THEN NULL ELSE ?2 END, last_error=NULL
+                        WHERE id=1 AND target_cleanup_generation=?3 AND pending_attachments=0 AND pending_optimize=0
+                        AND phase='BACKUP_CLEANUP_PENDING'", rusqlite::params![cloud, stamp, job.target_cleanup_generation])?;
+                    if changed != 1 { return Err(AppError::Conflict("Cleanup changed during backup".into())); }
                 }
+                tx.execute("UPDATE business_profile SET last_auto_backup_at=?1 WHERE id=1", [&stamp])?;
+                tx.commit()?;
+                Ok(())
+            })?;
+            if !cleanup && custom.is_none_or(|p| p.canonicalize().ok() == self.paths.backups_dir.canonicalize().ok()) {
+                backup::enforce_managed_retention(&self.paths)?;
             }
-            Err(e) => {
-                if let Ok(mut warns) = self.startup_warnings.lock() {
-                    warns.push(format!("Auto daily backup failed: {e}"));
-                }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let message = format!("Auto daily backup failed: {error}");
+            if let Err(write_error) = self.with_conn(|c| {
+                c.execute("UPDATE maintenance_job_state SET last_error=?1 WHERE id=1
+                    AND pending_local_backup=1 AND phase='BACKUP_CLEANUP_PENDING'", [&message])?;
+                Ok(())
+            }) { tracing::warn!("Could not record backup failure: {write_error}"); }
+            tracing::warn!("{message}");
+            if let Ok(mut warnings) = self.startup_warnings.lock() {
+                if !warnings.contains(&message) { warnings.push(message); }
             }
         }
     }
@@ -920,8 +923,51 @@ impl Drop for AppState {
 #[cfg(test)]
 mod daily_backup_tests {
     use super::*;
-    use crate::models::CreateCustomerInput;
-    use crate::services::customers::create_customer;
+
+
+    #[test]
+    fn disconnect_preserves_cloud_cleanup_and_refresh_reports_missing_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::initialize_with_secrets(root.path().to_owned(), Arc::new(MemorySecretStore::new())).unwrap();
+        state.with_conn(|c| {
+            c.execute("UPDATE cloud_backup_settings SET google_drive_enabled=1",[])?;
+            c.execute("UPDATE cloud_provider_state SET sanitized_cleanup_pending=1, sanitized_target_generation=7 WHERE provider='google_drive'",[])?;
+            Ok(())
+        }).unwrap();
+        assert!(crate::cloud::sync::get_cloud_storage_usage(&state, true).is_err());
+        crate::cloud::sync::disconnect_google_drive(&state).unwrap();
+        state.with_conn(|c| {
+            let flags:(bool,i64) = c.query_row("SELECT sanitized_cleanup_pending,sanitized_target_generation FROM cloud_provider_state WHERE provider='google_drive'",[],|r| Ok((r.get(0)?,r.get(1)?)))?;
+            assert_eq!(flags,(true,7));
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn startup_reclaims_interrupted_restore_and_backup_stages() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = DbPaths::from_data_dir(root.path().to_owned()).unwrap();
+        let stages = [
+            root.path().join(".hisab-restore-preparing-aB3456"),
+            paths.backups_dir.join(format!(".hisab-pre-restore-stage-{}", uuid::Uuid::new_v4())),
+            paths.backups_dir.join(".staging_hisab_backup_demo"),
+        ];
+        for dir in &stages { fs::create_dir_all(dir).unwrap(); }
+        let _state = AppState::initialize_with_secrets(root.path().to_owned(), Arc::new(MemorySecretStore::new())).unwrap();
+        for dir in stages { assert!(!dir.exists(), "{}", dir.display()); }
+    }
+
+    #[test]
+    fn damaged_backup_is_visible() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = DbPaths::from_data_dir(root.path().to_owned()).unwrap();
+        let dir = paths.backups_dir.join("hisab_backup_broken");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("manifest.json"), b"{").unwrap();
+        let list = backup::list_backups(&paths,None).unwrap();
+        assert_eq!(list.len(),1);
+        assert!(!list[0].manifest_valid);
+    }
 
     #[test]
     fn startup_defers_retention_until_window_maintenance() {
@@ -947,54 +993,28 @@ mod daily_backup_tests {
     }
 
     #[test]
-    fn scheduled_local_backup_follows_ist_midnight_and_skips_idle_days() {
-        let workspace = tempfile::tempdir().unwrap();
-        let state = AppState::initialize_with_secrets(
-            workspace.path().to_path_buf(),
-            Arc::new(MemorySecretStore::new()),
-        ).unwrap();
-        state.with_conn(|conn| {
-            conn.execute("UPDATE business_profile SET auto_backup_enabled = 1 WHERE id = 1", [])?;
-            Ok(())
-        }).unwrap();
-        let run = |timestamp: &str| state.run_auto_backup_if_due_with_clock(|| {
-            timestamp.parse::<DateTime<Utc>>().unwrap()
-        });
-        let successful_at = || state.with_conn(|conn| {
-            Ok(conn.query_row("SELECT last_auto_backup_at FROM business_profile WHERE id=1", [], |row| row.get::<_, String>(0))?)
-        }).unwrap();
-        let backups = || backup::list_backups(&state.paths, None).unwrap().len();
-
-        run("2026-12-11T18:20:00Z");
-        let first = successful_at();
-        assert_eq!(first, "2026-12-11T18:20:00+00:00");
-        state.with_conn(|conn| {
-            create_customer(conn, CreateCustomerInput {
-                name: "IST Backup QA Party".into(),
-                phone: None,
-                business_name: None,
-                gst_number: None,
-                address: None,
-                notes: None,
-                opening_balance_paise: None,
-                opening_date: None,
-            })?;
-            Ok(())
-        }).unwrap();
-        run("2026-12-11T18:29:59Z");
-        assert_eq!(successful_at(), first);
-        assert_eq!(backups(), 1);
-        run("2026-12-11T18:30:00Z");
-        let second = successful_at();
-        assert_eq!(second, "2026-12-11T18:30:00+00:00");
-        assert_eq!(backups(), 2);
-
-        run("2026-12-11T18:15:00Z");
-        for day in 12..=21 {
-            run(&format!("2026-12-{day}T18:30:01Z"));
-        }
-        assert_eq!(successful_at(), second);
-        assert_eq!(backups(), 2);
+    fn scheduled_backup_local_cutoff_restart_and_catchup() {
+        use chrono::{Local,TimeZone};
+        let root = tempfile::tempdir().unwrap();
+        let open = || AppState::initialize_with_secrets(root.path().to_owned(), Arc::new(MemorySecretStore::new())).unwrap();
+        let run = |state: &AppState,d,h,m| state.run_auto_backup_if_due_with_clock(||
+            Local.with_ymd_and_hms(2026,12,d,h,m,0).unwrap().with_timezone(&Utc));
+        let state = open();
+        state.with_conn(|c| {c.execute("UPDATE business_profile SET auto_backup_enabled=1",[])?;Ok(())}).unwrap();
+        run(&state,11,9,59);
+        assert!(backup::list_backups(&state.paths,None).unwrap().is_empty());
+        run(&state,11,10,0);
+        assert_eq!(backup::list_backups(&state.paths,None).unwrap().len(),1);
+        drop(state);
+        let state = open();
+        // Simulate process loss after publication, before the success timestamp.
+        state.with_conn(|c| { c.execute("UPDATE business_profile SET last_auto_backup_at=NULL",[])?; Ok(()) }).unwrap();
+        run(&state,11,15,0);
+        run(&state,12,9,59);
+        assert_eq!(backup::list_backups(&state.paths,None).unwrap().len(),1);
+        run(&state,12,15,0);
+        run(&state,12,16,0);
+        assert_eq!(backup::list_backups(&state.paths,None).unwrap().len(),2);
     }
 
     #[test]
@@ -1017,7 +1037,7 @@ mod daily_backup_tests {
             .count();
         assert_eq!(managed_count(), 3);
 
-        state.run_auto_backup_if_due_with_clock(|| "2026-12-12T18:35:00Z".parse().unwrap());
+        state.run_auto_backup_if_due_with_clock(|| chrono::NaiveDate::from_ymd_opt(2026,12,12).unwrap().and_hms_opt(12,0,0).unwrap().and_local_timezone(chrono::Local).unwrap().with_timezone(&Utc));
         assert_eq!(backup::list_backups(&state.paths, None).unwrap().iter().filter(|backup| backup.manifest_valid).count(), 2);
         assert!(pre_restore.is_dir());
         assert_eq!(managed_count(), 3, "A scheduled backup must cap managed recovery points after a restore");

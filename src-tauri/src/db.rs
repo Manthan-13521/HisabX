@@ -40,7 +40,7 @@ const HISAB_MIGRATION_018_SQL: &str =
     include_str!("../migrations/018_hisab_register_performance.sql");
 const HISAB_MIGRATION_019_SQL: &str =
     include_str!("../migrations/019_hisab_cleanup_revision.sql");
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -158,6 +158,56 @@ fn open_connection_with_mode(db_path: &Path, create: bool) -> AppResult<Connecti
         verify_db_quick(&conn)?;
     }
     Ok(conn)
+}
+
+// Evaluate the same one-row-per-invoice view on both sides of a mutation.
+// Removing an item can turn a split invoice back into a single-line one.
+fn install_product_analysis(tx: &Connection) -> rusqlite::Result<()> {
+    tx.execute_batch(include_str!("../migrations/023_product_analysis.sql"))?;
+    for (table, key, fields) in [
+        ("transactions", "id", "id,category,is_reversed,doc_kind,transaction_type,received_kind,subtotal_paise"),
+        ("transaction_items", "transaction_id", "id,transaction_id,name,qty_milli,price_paise,discount_paise,line_order"),
+    ] {
+        for (event, action, ids) in [
+            ("ins", "INSERT".to_string(), format!("NEW.{key}")),
+            ("del", "DELETE".to_string(), format!("OLD.{key}")),
+            ("upd", format!("UPDATE OF {fields}"), format!("OLD.{key},NEW.{key}")),
+        ] {
+            // A moved item affects two invoices. Handle each distinct source
+            // separately, including when both products have the same name.
+            let mut subtract = String::new();
+            for (idx, id) in ids.split(',').enumerate() {
+                let predicate = if idx == 0 { format!("tx={id}") }
+                    else { format!("tx={id} AND NEW.{key}<>OLD.{key}") };
+                subtract.push_str(&format!(
+                    "DELETE FROM product_analysis_multi WHERE {predicate};
+                     UPDATE product_analysis_single
+                     SET n=n-1, rev_hi=rev_hi-s.revenue/1000000000, rev_lo=rev_lo-s.revenue%1000000000,
+                         qty_hi=qty_hi-s.units/1000000000, qty_lo=qty_lo-s.units%1000000000
+                     FROM product_analysis_source s
+                     WHERE {predicate} AND NOT s.multiple AND product_analysis_single.product=s.product;
+                     DELETE FROM product_analysis_single WHERE product IN
+                        (SELECT product FROM product_analysis_source WHERE {predicate}) AND n=0;"
+                ));
+            }
+            tx.execute_batch(&format!(
+                "CREATE TRIGGER product_{table}_{event}_before BEFORE {action} ON {table}
+                 BEGIN {subtract} END;
+                 CREATE TRIGGER product_{table}_{event}_after AFTER {action} ON {table}
+                 BEGIN
+                    INSERT INTO product_analysis_multi SELECT tx FROM product_analysis_source
+                    WHERE tx IN ({ids}) AND multiple;
+                    INSERT INTO product_analysis_single
+                    SELECT product,1,revenue/1000000000,revenue%1000000000,units/1000000000,units%1000000000
+                    FROM product_analysis_source WHERE tx IN ({ids}) AND NOT multiple
+                    ON CONFLICT(product) DO UPDATE SET n=n+1,
+                        rev_hi=rev_hi+excluded.rev_hi, rev_lo=rev_lo+excluded.rev_lo,
+                        qty_hi=qty_hi+excluded.qty_hi, qty_lo=qty_lo+excluded.qty_lo;
+                 END;"
+            ))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path) -> AppResult<i64> {
@@ -730,6 +780,13 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (22, ?1, ?2)",
                     rusqlite::params!["022_hisab_financial_daily_totals", Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current_version < 23 {
+                install_product_analysis(&tx)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (23, ?1, ?2)",
+                    rusqlite::params!["023_product_analysis", Utc::now().to_rfc3339()],
                 )?;
             }
             if !verify_foreign_keys(&tx)? {

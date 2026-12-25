@@ -117,6 +117,7 @@ export function PartyLedgerCleanupModal({
       }, setProgress);
     },
     onSuccess: (res) => {
+      if (res.housekeepingWarning) toast.error(res.housekeepingWarning);
       const removedCount = res.deletedTransactions + res.archivedStatutoryRecords;
       toast.success(
         isReset

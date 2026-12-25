@@ -1137,6 +1137,7 @@ fn rejected_migration_keeps_legacy_schema_and_allows_a_repaired_retry() {
     )
     .unwrap()
     .tx_id;
+    conn.execute_batch(include_str!("fixtures/drop_v23_product_analysis.sql")).unwrap();
     conn.execute_batch(include_str!("fixtures/drop_v22_financial_daily_totals.sql")).unwrap();
     conn.execute_batch(include_str!("fixtures/drop_v20_search_projections.sql")).unwrap();
     conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql"))
@@ -1168,7 +1169,7 @@ fn rejected_migration_keeps_legacy_schema_and_allows_a_repaired_retry() {
         "rejected migration advanced the recorded schema"
     );
     let leaked_objects: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('dashboard_daily_totals', 'sales_register_daily_totals')",
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('dashboard_daily_totals', 'sales_register_daily_totals', 'product_analysis_single', 'product_analysis_multi', 'product_analysis_source')",
         [], |row| row.get(0),
     ).unwrap();
     assert_eq!(leaked_objects, 0);
@@ -1476,4 +1477,51 @@ fn cleanup_revision_tracks_committed_item_changes_without_count_or_balance_chang
     assert_ne!(original.snapshot_hash, after_commit.snapshot_hash);
     assert_eq!(original.transactions_to_delete, after_commit.transactions_to_delete);
     assert_eq!(original.before_balance_paise, after_commit.before_balance_paise);
+}
+
+#[test]
+fn product_projection_preserves_split_rounding_edits_rollback_and_rebuild() {
+    let (_root, paths, mut conn, customer) = isolated_db();
+    let mut input = sale(&customer, "product-projection", 1000, 1001, 120);
+    input.bill_discount_paise = 1;
+    post_sale(&mut conn, input).unwrap();
+    let check = |conn: &Connection, revenue: i64, units: i64| {
+        use hisab_desktop_lib::{models::DateRangeFilter,services::analytics::analysis_section};
+        let report = analysis_section(conn, &DateRangeFilter::default(), "sales").unwrap();
+        let rows = report["topProducts"].as_array().unwrap();
+        assert_eq!(rows.iter().map(|r|r["totalRevenuePaise"].as_i64().unwrap()).sum::<i64>(), revenue);
+        assert_eq!(rows.iter().map(|r|r["totalSoldMilli"].as_i64().unwrap()).sum::<i64>(), units);
+        let bounded = DateRangeFilter { start_date: Some("1900-01-01".into()), end_date: None };
+        assert_eq!(report["topProducts"],analysis_section(conn,&bounded,"sales").unwrap()["topProducts"]);
+    };
+    check(&conn,1000,1000);
+    let transaction = conn.transaction().unwrap();
+    transaction.execute("INSERT INTO transaction_items(transaction_id,line_order,name,qty_milli,price_paise)
+        SELECT id,1,'Second',2000,500 FROM transactions WHERE category='SALE'",[]).unwrap();
+    check(&transaction,1000,3000);
+    transaction.execute("DELETE FROM transaction_items WHERE name='Second'",[]).unwrap();
+    check(&transaction,1000,1000);
+    transaction.execute("UPDATE transaction_items SET name='Renamed',qty_milli=1500",[]).unwrap();
+    check(&transaction,1000,1500);
+    transaction.execute("UPDATE transactions SET is_reversed=1 WHERE category='SALE'",[]).unwrap();
+    check(&transaction,0,0);
+    transaction.rollback().unwrap();
+    check(&conn,1000,1000);
+    conn.execute_batch(include_str!("fixtures/drop_v23_product_analysis.sql")).unwrap();
+    conn.execute("DELETE FROM schema_migrations WHERE version=23",[]).unwrap();
+    db::run_migrations(&mut conn,&paths.db_path,&paths.backups_dir).unwrap();
+    check(&conn,1000,1000);
+    let mut returned = sale(&customer, "product-projection-return", 500, 600, 120);
+    returned.sale_type = "sales_return".into();
+    post_sale(&mut conn,returned).unwrap();
+    check(&conn,700,500);
+    let tx = conn.transaction().unwrap();
+    tx.execute("UPDATE transaction_items SET name='qa widget' WHERE transaction_id IN
+        (SELECT id FROM transactions WHERE transaction_type='received')",[]).unwrap();
+    check(&tx,700,500);
+    tx.execute("DELETE FROM transactions WHERE category='SALE'",[]).unwrap();
+    check(&tx,0,0);
+    tx.rollback().unwrap();
+    check(&conn,700,500);
+    assert!(db::verify_foreign_keys(&conn).unwrap());
 }

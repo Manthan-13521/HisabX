@@ -1,0 +1,16 @@
+DROP TRIGGER IF EXISTS product_transactions_ins_before;
+DROP TRIGGER IF EXISTS product_transactions_ins_after;
+DROP TRIGGER IF EXISTS product_transactions_del_before;
+DROP TRIGGER IF EXISTS product_transactions_del_after;
+DROP TRIGGER IF EXISTS product_transactions_upd_before;
+DROP TRIGGER IF EXISTS product_transactions_upd_after;
+DROP TRIGGER IF EXISTS product_transaction_items_ins_before;
+DROP TRIGGER IF EXISTS product_transaction_items_ins_after;
+DROP TRIGGER IF EXISTS product_transaction_items_del_before;
+DROP TRIGGER IF EXISTS product_transaction_items_del_after;
+DROP TRIGGER IF EXISTS product_transaction_items_upd_before;
+DROP TRIGGER IF EXISTS product_transaction_items_upd_after;
+DROP VIEW IF EXISTS product_analysis_source;
+DROP TABLE IF EXISTS product_analysis_multi;
+DROP TABLE IF EXISTS product_analysis_single;
+DROP INDEX IF EXISTS idx_payment_party_page;

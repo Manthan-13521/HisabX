@@ -215,6 +215,7 @@ fn auto_daily_backups_and_startup_cleanup_enforce_three_count() {
     // Also run auto backup due once (triggers 6th daily backup + retention cleanup)
     state
         .with_conn(|conn| {
+            conn.execute("INSERT OR REPLACE INTO app_metadata(key,value) VALUES ('daily_backup_time','00:00')", [])?;
             conn.execute(
                 "UPDATE business_profile SET last_auto_backup_at = '2020-01-01T00:00:00Z' WHERE id = 1",
                 [],

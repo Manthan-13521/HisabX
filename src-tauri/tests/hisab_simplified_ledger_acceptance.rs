@@ -1216,8 +1216,9 @@ fn acceptance_protected_records_legal_hold_and_shared_vs_unreferenced_attachment
 
     // Run automatic maintenance after resetting Party A:
     let st1 = run_pending_maintenance(&state).unwrap();
-    assert_eq!(st1.phase, "COMPLETED");
-    assert_eq!(st1.status_label, "Maintenance completed");
+    assert_eq!(st1.phase, "BACKUP_CLEANUP_PENDING");
+    assert!(st1.pending_local_backup);
+    let before = backup::list_backups(&state.paths, None).unwrap().len();
 
     // Verify unique attachment physically gone, while shared attachment still exists on disk & in Party B!
     let shared_path_still_present = state
@@ -1255,8 +1256,25 @@ fn acceptance_protected_records_legal_hold_and_shared_vs_unreferenced_attachment
         );
     }
     let st2 = run_pending_maintenance(&state).unwrap();
-    assert_eq!(st2.phase, "COMPLETED");
+    assert_eq!(st2.phase, "BACKUP_CLEANUP_PENDING");
+    assert!(st2.target_cleanup_generation > st1.target_cleanup_generation);
+    assert_eq!(backup::list_backups(&state.paths, None).unwrap().len(), before);
+    scheduled_day(&state);
+    assert_eq!(state.with_conn(|c| get_maintenance_status(c)).unwrap().phase, "COMPLETED");
+    assert_eq!(backup::list_backups(&state.paths, None).unwrap().len(), 1);
     assert!(!shared_path_still_present.exists(), "Final reference removed -> shared attachment file must now be physically deleted");
+}
+
+// Advance a disposable fixture to an overdue local and remote schedule.
+fn scheduled_day(state: &AppState) {
+    state.with_conn(|c| {
+        c.execute("INSERT OR REPLACE INTO app_metadata(key,value) VALUES ('daily_backup_time','00:00')",[])?;
+        c.execute("UPDATE business_profile SET last_auto_backup_at=NULL",[])?;
+        c.execute("UPDATE cloud_provider_state SET last_success_at=NULL",[])?;
+        Ok(())
+    }).unwrap();
+    state.run_auto_backup_if_due();
+    sync::run_scheduled_cloud_sync_if_due(&state.paths, state, "scheduler");
 }
 
 // ─── Suite 5: Automatic Sanitized Local & Cloud Maintenance, Offline Pending, Crash Recovery & Stale Restore Guard ──
@@ -1382,9 +1400,12 @@ fn acceptance_automatic_maintenance_cloud_sanitization_offline_retry_crash_and_s
     assert!(pending_view.pending_cloud_backup);
 
     // Run maintenance while R2 is STILL OFFLINE -> local backup sanitizes, cloud stays BACKUP_CLEANUP_PENDING!
-    let offline_status = run_pending_maintenance(&restarted_state).unwrap();
+    run_pending_maintenance(&restarted_state).unwrap();
+    assert!(Path::new(&pre_local_backup.path).exists());
+    scheduled_day(&restarted_state);
+    let offline_status = restarted_state.with_conn(|c| get_maintenance_status(c)).unwrap();
     assert_eq!(offline_status.phase, "BACKUP_CLEANUP_PENDING");
-    assert_eq!(offline_status.status_label, "Backup cleanup pending");
+    assert!(!offline_status.pending_local_backup);
     assert!(offline_status.cloud_cleanup_pending);
     assert!(
         !Path::new(&pre_local_backup.path).exists(),
@@ -1393,7 +1414,8 @@ fn acceptance_automatic_maintenance_cloud_sanitization_offline_retry_crash_and_s
 
     // Bring R2 back ONLINE and trigger maintenance retry (bypassing once-daily cadence!):
     mock.state.lock().unwrap().fail_mode = None;
-    let recovered_status = run_pending_maintenance(&restarted_state).unwrap();
+    sync::run_scheduled_cloud_sync_if_due(&restarted_state.paths, &restarted_state, "scheduler");
+    let recovered_status = restarted_state.with_conn(|c| get_maintenance_status(c)).unwrap();
     assert_eq!(recovered_status.phase, "COMPLETED");
     assert_eq!(recovered_status.status_label, "Maintenance completed");
     assert!(!recovered_status.cloud_cleanup_pending);
@@ -1507,7 +1529,11 @@ fn acceptance_automatic_maintenance_cloud_sanitization_offline_retry_crash_and_s
             },
         );
     }
-    let gen2_status = run_pending_maintenance(&restarted_state).unwrap();
+    run_pending_maintenance(&restarted_state).unwrap();
+    restarted_state.run_auto_backup_if_due();
+    assert!(restarted_state.with_conn(|c| get_maintenance_status(c)).unwrap().pending_local_backup);
+    scheduled_day(&restarted_state);
+    let gen2_status = restarted_state.with_conn(|c| get_maintenance_status(c)).unwrap();
     assert_eq!(gen2_status.phase, "COMPLETED");
     assert_eq!(
         restarted_state.with_conn(|c| get_cleanup_generation(c)).unwrap(),
@@ -1795,7 +1821,9 @@ fn acceptance_harsith_current_month_and_thousand_november_cutoff_with_statutory_
     };
 
     // Run full maintenance and verify statutory archive attachment was NEVER deleted!
-    let m = run_pending_maintenance(&state).unwrap();
+    run_pending_maintenance(&state).unwrap();
+    scheduled_day(&state);
+    let m = state.with_conn(|c| get_maintenance_status(c)).unwrap();
     assert_eq!(m.phase, "COMPLETED");
     assert!(stat_att_path.is_file(), "Statutory archived record attachment must never be deleted");
 }

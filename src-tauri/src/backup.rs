@@ -229,6 +229,7 @@ pub(crate) fn create_backup_with_progress(
                     // BEGIN DEFERRED alone does not pin a WAL read view.
                     let pinned = crate::services::data_management::get_cleanup_generation(source)?;
                     let started = std::time::Instant::now();
+                    let page_size: u64 = source.pragma_query_value(None, "page_size", |r| r.get::<_, i64>(0))?.max(0) as u64;
                     let backup = rusqlite::backup::Backup::new(source, &mut dst_conn)?;
                     // Yield between bounded batches on the private destination. With 4 KiB
                     // pages this copies 4 MiB per step instead of sleeping every 800 KiB.
@@ -255,7 +256,7 @@ pub(crate) fn create_backup_with_progress(
                             if growth > 1024 * 1024 * 1024 {
                                 return Err(AppError::Storage("Snapshot write pressure too high. Retry when idle.".into()));
                             }
-                            crate::services::housekeeping::ensure_disk_space(base_dir, attachments_total.saturating_add(8388608), "copying snapshot")?;
+                            crate::services::housekeeping::ensure_disk_space(base_dir, snapshot_remaining_bytes(p.remaining, page_size, attachments_total), "copying snapshot")?;
                             tracing::debug!(copied, growth, retries, "Backup progress");
                         }
                         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -366,7 +367,33 @@ pub(crate) fn create_backup_with_progress(
     result
 }
 
+// Recover the publication-to-SQLite commit gap without writing a second copy.
+pub(crate) fn published_daily(conn: &Connection, root: &Path, label: &str) -> AppResult<bool> {
+    if !root.try_exists()? { return Ok(false); }
+    for item in fs::read_dir(root)? {
+        let item = item?;
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("hisab_backup_") || !name.contains(label) { continue; }
+        let path = item.path();
+        if let Ok(m) = read_manifest(&path) {
+            if m.label == label && m.backup_id == name && m.attachments_included
+                && verify_backup_candidate_for_retention(&path).is_some() {
+                let sealed = Connection::open_with_flags(path.join("hisab.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                if crate::db::get_db_instance_id(&sealed)? == crate::db::get_db_instance_id(conn)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub fn list_backups(paths: &DbPaths, custom_dir: Option<&Path>) -> AppResult<Vec<BackupEntry>> {
+    list_recent_backups(paths, custom_dir, usize::MAX)
+}
+
+pub fn list_recent_backups(paths: &DbPaths, custom_dir: Option<&Path>, limit: usize) -> AppResult<Vec<BackupEntry>> {
     let mut dirs_to_scan = vec![paths.backups_dir.clone()];
     if let Some(cd) = custom_dir {
         if !cd.as_os_str().is_empty() && cd != paths.backups_dir {
@@ -374,7 +401,7 @@ pub fn list_backups(paths: &DbPaths, custom_dir: Option<&Path>) -> AppResult<Vec
         }
     }
 
-    let mut sortable: Vec<(Option<DateTime<Utc>>, BackupEntry)> = Vec::new();
+    let mut sortable: Vec<(Option<DateTime<Utc>>, BackupEntry, Option<String>)> = Vec::new();
     for dir in dirs_to_scan {
         if !dir.exists() {
             continue;
@@ -393,15 +420,7 @@ pub fn list_backups(paths: &DbPaths, custom_dir: Option<&Path>) -> AppResult<Vec
             if !name.starts_with("hisab_backup_") {
                 continue;
             }
-            let manifest_path = path.join("manifest.json");
-            if manifest_path.exists() {
-                if let Ok(manifest) = read_manifest(&path) {
-                    if manifest.app_id != "hisab" {
-                        continue;
-                    }
-                    let db_ok = sha256_file(&path.join("hisab.db"))
-                        .map(|h| h == manifest.db_sha256)
-                        .unwrap_or(false);
+            if let Ok(manifest) = read_manifest(&path) {
                     let parsed_dt = DateTime::parse_from_rfc3339(&manifest.created_at)
                         .ok()
                         .map(|dt| dt.with_timezone(&Utc));
@@ -413,10 +432,17 @@ pub fn list_backups(paths: &DbPaths, custom_dir: Option<&Path>) -> AppResult<Vec
                             created_at: manifest.created_at,
                             db_size_bytes: manifest.db_size_bytes,
                             attachment_count: manifest.attachments.len(),
-                            manifest_valid: db_ok,
+                            manifest_valid: false,
                         },
+                        Some(manifest.db_sha256),
                     ));
-                }
+            } else {
+                let modified = DateTime::<Utc>::from(meta.modified()?);
+                sortable.push((Some(modified), BackupEntry {
+                    backup_id: name, path: path.to_string_lossy().into_owned(),
+                    created_at: modified.to_rfc3339(), db_size_bytes: 0,
+                    attachment_count: 0, manifest_valid: false,
+                }, None));
             }
         }
     }
@@ -425,7 +451,12 @@ pub fn list_backups(paths: &DbPaths, custom_dir: Option<&Path>) -> AppResult<Vec
             .then_with(|| b.1.created_at.cmp(&a.1.created_at))
             .then_with(|| b.1.backup_id.cmp(&a.1.backup_id))
     });
-    Ok(sortable.into_iter().map(|(_, entry)| entry).collect())
+    Ok(sortable.into_iter().take(limit).map(|(_, mut entry, expected)| {
+        let db = Path::new(&entry.path).join("hisab.db");
+        entry.manifest_valid = expected.is_some_and(|hash| regular_file(&db).is_ok()
+            && sha256_file(&db).is_ok_and(|actual| actual == hash));
+        entry
+    }).collect())
 }
 
 fn parse_pre_restore_order_key(
@@ -965,6 +996,8 @@ pub fn cleanup_orphaned_staging_dirs(paths: &DbPaths) -> AppResult<usize> {
         }
         if safe_remove_managed_dir(&canonical_root, &p, ".staging_") {
             removed += 1;
+        } else {
+            return Err(AppError::Storage("Could not remove abandoned backup staging".into()));
         }
     }
     Ok(removed)
@@ -972,7 +1005,7 @@ pub fn cleanup_orphaned_staging_dirs(paths: &DbPaths) -> AppResult<usize> {
 
 const PENDING: &str = ".hisab-restore-pending";
 const INSTALL: &str = ".hisab-restore-install";
-const MANIFEST_LIMIT: u64 = 32 * 1024 * 1024;
+const MANIFEST_LIMIT: u64 = 128 * 1024 * 1024;
 const MAX_RECEIPTS: usize = 100_000;
 
 fn read_inventory<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BackupAttachmentEntry>, D::Error> {
@@ -1021,7 +1054,10 @@ pub(crate) fn cleanup_finished_restores(root: &Path) -> AppResult<()> {
             .into_iter()
             .find_map(|prefix| name.strip_prefix(prefix))
             .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
-        if (name == INSTALL || scratch) && entry.file_type()?.is_dir() {
+        let preparing = name.strip_prefix(".hisab-restore-preparing-")
+            .is_some_and(|id| id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+        if (name == INSTALL || scratch || preparing) && entry.file_type()?.is_dir()
+            && !crate::db::is_symlink_or_reparse(&fs::symlink_metadata(entry.path())?) {
             fs::remove_dir_all(entry.path())?;
         }
     }
@@ -1063,7 +1099,7 @@ fn read_manifest(root: &Path) -> AppResult<BackupManifest> {
     regular_directory(root)?;
     let manifest = root.join("manifest.json");
     if regular_file(&manifest)?.len() > MANIFEST_LIMIT {
-        return Err(AppError::Validation("Backup manifest.json exceeds maximum allowed size (32 MiB)".into()));
+        return Err(AppError::Validation("Backup manifest.json exceeds maximum allowed size (128 MiB)".into()));
     }
     let mut data: BackupManifest = serde_json::from_reader(std::io::BufReader::new(File::open(&manifest)?))
         .map_err(|err| AppError::Validation(format!("Invalid backup manifest.json: {err}")))?;
@@ -1767,7 +1803,7 @@ mod inventory_limits {
             for i in m.attachments.len()..count {
                 m.attachments.push(BackupAttachmentEntry {
                     id: format!("{i:08}"), sha256: "b".repeat(64), size_bytes: 1,
-                    relative_path: format!("objects/{}-{i}-रसीद-తెలుగు.jpg","x".repeat(90))
+                    relative_path: format!("objects/{}-{i}-रसीद-తెలుగు.jpg","x".repeat(210))
                 });
             }
             let mut writer = std::io::BufWriter::new(File::create(&path).unwrap());
@@ -1783,5 +1819,24 @@ mod inventory_limits {
         assert!(read_manifest(root.path()).is_err());
         File::create(&path).unwrap().set_len(MANIFEST_LIMIT+1).unwrap();
         assert!(read_manifest(root.path()).is_err());
+    }
+}
+
+
+fn snapshot_remaining_bytes(remaining_pages: i32, page_size: u64, attachments: u64) -> u64 {
+    (remaining_pages.max(0) as u64)
+        .saturating_mul(page_size)
+        .saturating_add(attachments)
+        .saturating_add(8 * 1024 * 1024)
+}
+
+#[cfg(test)]
+mod snapshot_headroom_tests {
+    use super::snapshot_remaining_bytes;
+    #[test]
+    fn reserves_unwritten_pages_receipts_and_margin_without_overflow() {
+        assert_eq!(snapshot_remaining_bytes(1000, 4096, 2000), 4096000 + 2000 + 8388608);
+        assert_eq!(snapshot_remaining_bytes(0, 4096, 2000), 2000 + 8388608);
+        assert_eq!(snapshot_remaining_bytes(i32::MAX, u64::MAX, 2000), u64::MAX);
     }
 }

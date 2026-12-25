@@ -64,6 +64,7 @@ pub struct BusinessProfile {
     pub show_gst_on_reports: bool,
     pub theme: String,
     pub auto_backup_enabled: bool,
+    pub auto_backup_time: String,
     pub backup_dir: String,
     pub backup_retention_days: i64,
     pub last_auto_backup_at: Option<String>,
@@ -97,6 +98,7 @@ pub struct UpdateBusinessProfileInput {
     pub show_gst_on_reports: Option<bool>,
     pub theme: Option<String>,
     pub auto_backup_enabled: Option<bool>,
+    pub auto_backup_time: Option<String>,
     pub backup_dir: Option<String>,
     pub backup_retention_days: Option<i64>,
 }

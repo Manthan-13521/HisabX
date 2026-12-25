@@ -141,8 +141,8 @@ fn load_provider_state(conn: &Connection, provider: &str) -> AppResult<ProviderS
                 pending_reason: r.get(10)?,
                 last_error: r.get(11)?,
                 consecutive_failures: r.get(12)?,
-                sanitized_cleanup_pending: r.get::<_, i64>(13).unwrap_or(0) != 0,
-                sanitized_target_generation: r.get::<_, i64>(14).unwrap_or(0),
+                sanitized_cleanup_pending: r.get::<_, i64>(13)? != 0,
+                sanitized_target_generation: r.get::<_, i64>(14)?,
             })
         },
     )
@@ -360,6 +360,9 @@ pub fn get_cloud_overview(state: &AppState) -> AppResult<CloudBackupOverview> {
             ("Google Drive", settings.google_drive_enabled, gd_connected, &gd_state),
             ("Cloudflare R2", settings.r2_enabled, r2_connected, &r2_state),
         ] {
+            if st.sanitized_cleanup_pending {
+                warnings.push(format!("{label} may still contain deleted records. Cleanup is pending."));
+            }
             if !enabled {
                 continue;
             }
@@ -569,9 +572,13 @@ pub fn get_cloud_storage_usage(
             .flatten()
             .is_some();
 
+    if refresh_remote && ((settings.google_drive_enabled && !gd_connected)
+        || (settings.r2_enabled && !r2_connected)) {
+        return Err(AppError::Validation("Cloud credentials unavailable. Reconnect the enabled backup provider.".into()));
+    }
     let mut refreshed_any = false;
     if refresh_remote && gd_connected {
-        if let Ok(mut listed) = google_drive::list_managed_backups(
+        { let mut listed = google_drive::list_managed_backups(
             state.secrets.as_ref(),
             &settings.google_client_id,
             &settings.google_endpoint_override,
@@ -581,7 +588,7 @@ pub fn get_cloud_storage_usage(
                 Some(settings.google_folder_id.as_str())
             },
             Some(&business_id),
-        ) {
+        )?;
             sort_remote_backups_desc(&mut listed);
             let total_bytes: u64 = listed.iter().map(|b| b.ciphertext_size_bytes).sum();
             let quota = google_drive::get_quota_and_user(
@@ -590,7 +597,7 @@ pub fn get_cloud_storage_usage(
                 &settings.google_endpoint_override,
             )
             .ok();
-            let _ = state.with_conn(|conn| {
+            state.with_conn(|conn| {
                 conn.execute(
                     "UPDATE cloud_provider_state
                      SET active_backup_count = ?1, total_bytes_used = ?2,
@@ -608,22 +615,22 @@ pub fn get_cloud_storage_usage(
                 )?;
                 replace_cached_provider_records(conn, "google_drive", &listed)?;
                 Ok(())
-            });
+            })?;
             refreshed_any = true;
         }
     }
 
     if refresh_remote && r2_connected {
-        if let Ok(cfg) = R2Config::load_from_secrets(
+        { let cfg = R2Config::load_from_secrets(
             state.secrets.as_ref(),
             &settings.r2_account_id,
             &settings.r2_bucket_name,
             &settings.r2_endpoint_override,
-        ) {
-            if let Ok(mut listed) = r2::list_managed_backups(&cfg, Some(&business_id)) {
+        )?;
+            { let mut listed = r2::list_managed_backups(&cfg, Some(&business_id))?;
                 sort_remote_backups_desc(&mut listed);
                 let total_bytes: u64 = listed.iter().map(|b| b.ciphertext_size_bytes).sum();
-                let _ = state.with_conn(|conn| {
+                state.with_conn(|conn| {
                     conn.execute(
                         "UPDATE cloud_provider_state
                          SET active_backup_count = ?1, total_bytes_used = ?2,
@@ -637,7 +644,7 @@ pub fn get_cloud_storage_usage(
                     )?;
                     replace_cached_provider_records(conn, "cloudflare_r2", &listed)?;
                     Ok(())
-                });
+                })?;
                 refreshed_any = true;
             }
         }
@@ -839,7 +846,6 @@ pub fn disconnect_google_drive(state: &AppState) -> AppResult<CloudBackupOvervie
         conn.execute(
             "UPDATE cloud_provider_state
              SET status = 'DISABLED', pending_upload = 0, pending_reason = '',
-                 sanitized_cleanup_pending = 0, sanitized_target_generation = 0,
                  last_error = NULL, active_backup_count = 0, total_bytes_used = 0, updated_at = ?1
              WHERE provider = 'google_drive'",
             [&now],
@@ -936,7 +942,6 @@ pub fn disconnect_r2(state: &AppState) -> AppResult<CloudBackupOverview> {
         conn.execute(
             "UPDATE cloud_provider_state
              SET status = 'DISABLED', pending_upload = 0, pending_reason = '',
-                 sanitized_cleanup_pending = 0, sanitized_target_generation = 0,
                  last_error = NULL, active_backup_count = 0, total_bytes_used = 0, updated_at = ?1
              WHERE provider = 'cloudflare_r2'",
             [&now],
@@ -954,24 +959,14 @@ fn provider_needs_sync(
     _interval_hours: i64,
     force_manual: bool,
 ) -> bool {
-    if force_manual || row.pending_upload || row.sanitized_cleanup_pending {
-        return true;
-    }
-    let Some(ref last_ok) = row.last_success_at else {
-        return true;
-    };
-    if row.last_uploaded_fingerprint == current_fingerprint {
+    if force_manual { return true; }
+    let today = Local::now().date_naive();
+    if row.last_success_at.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|last| last.with_timezone(&Local).date_naive() >= today) {
         return false;
     }
-    DateTime::parse_from_rfc3339(last_ok)
-        .map(|dt| {
-            let utc_dt = dt.with_timezone(&Utc);
-            let last_local_day = utc_dt.with_timezone(&Local).date_naive();
-            let today_local_day = Local::now().date_naive();
-            last_local_day < today_local_day
-                || (Utc::now() - utc_dt) >= Duration::hours(DAILY_SCHEDULE_INTERVAL_HOURS)
-        })
-        .unwrap_or(true)
+    row.pending_upload || row.sanitized_cleanup_pending || row.last_success_at.is_none()
+        || row.last_uploaded_fingerprint != current_fingerprint
 }
 
 /// Core independent dual-cloud backup + verification + 2-count rotation coordinator.
@@ -1011,7 +1006,7 @@ pub fn run_cloud_sync(
 ) -> AppResult<CloudSyncRunResult> {
     let _sync_guard = begin_cloud_operation(state)?;
 
-    let (gd_san_pending, r2_san_pending) = state
+    let (gd_san_pending, r2_san_pending, generation) = state
         .with_conn(|conn| {
             let s = load_cloud_settings(conn)?;
             let gd = load_provider_state(conn, "google_drive")?;
@@ -1019,23 +1014,28 @@ pub fn run_cloud_sync(
             Ok((
                 s.google_drive_enabled && gd.sanitized_cleanup_pending,
                 s.r2_enabled && r2.sanitized_cleanup_pending,
+                crate::services::data_management::get_cleanup_generation(conn)?,
             ))
-        })
-        .unwrap_or((false, false));
+        })?;
 
     let res = run_cloud_sync_locked(state, force_manual, providers_filter.clone(), trigger_reason)?;
 
     if !res.skipped_unchanged && (gd_san_pending || r2_san_pending) {
         if let Some(ref bid) = res.backup_id {
             let mut warnings = Vec::new();
-            let _ = complete_sanitized_cleanup_after_sync(
+            let _gate = state.maintenance_lock.lock()
+                .map_err(|_| AppError::Internal("Maintenance lock poisoned".into()))?;
+            if generation != state.with_conn(|c| crate::services::data_management::get_cleanup_generation(c))? {
+                return Ok(res);
+            }
+            complete_sanitized_cleanup_after_sync(
                 state,
                 bid,
                 gd_san_pending && res.google_result.as_ref().is_some_and(|r| r.success),
                 r2_san_pending && res.r2_result.as_ref().is_some_and(|r| r.success),
                 &mut warnings,
-            );
-            let _ = refresh_maintenance_after_cloud_cleanup(state, &warnings);
+            )?;
+            refresh_maintenance_after_cloud_cleanup(state, &warnings)?;
         }
     }
 
@@ -1145,10 +1145,11 @@ fn run_cloud_sync_locked(
     let progress = CloudProgress { state, operation: "backup" };
     progress.report("Preparing cloud backup");
     // Keep the snapshot and existing local recovery generations stable during packaging.
-    let stage_dir = state
-        .paths
-        .data_dir
-        .join(format!(".cloud-staging-{}", uuid::Uuid::new_v4()));
+    // Retries only stage an upload. They must not publish another managed
+    // recovery point or evict the local daily snapshot.
+    let staging = tempfile::Builder::new().prefix(".cloud-staging-")
+        .tempdir_in(&state.paths.data_dir)?;
+    let stage_dir = staging.path().to_owned();
     let (local_entry, remote_name, enc_path, enc_summary) = {
         let _bkp_guard = state.backup_lock.lock()
             .map_err(|_| AppError::Internal("Backup lock poisoned".into()))?;
@@ -1159,7 +1160,7 @@ fn run_cloud_sync_locked(
         let _ = ro_conn.busy_timeout(std::time::Duration::from_millis(5000));
         let (destination, label) = match (settings.include_attachments, force_manual) {
             (true, true) => (None, "cloud"),
-            (true, false) => (None, "cloud_auto"),
+            (true, false) => (Some(stage_dir.as_path()), "cloud_auto"),
             (false, true) => (Some(stage_dir.as_path()), "cloud_db"),
             (false, false) => (Some(stage_dir.as_path()), "cloud_auto_db"),
         };
@@ -1185,8 +1186,7 @@ fn run_cloud_sync_locked(
         let enc_summary = match enc_result {
             Ok(summary) => summary,
             Err(error) => {
-                let _ = fs::remove_dir_all(&stage_dir);
-                if settings.include_attachments {
+                if destination.is_none() {
                     if let Err(cleanup) = fs::remove_dir_all(&local_entry.path) {
                         tracing::warn!("Could not remove new cloud staging snapshot: {cleanup}");
                     }
@@ -1194,7 +1194,7 @@ fn run_cloud_sync_locked(
                 return Err(error);
             }
         };
-        if settings.include_attachments {
+        if destination.is_none() {
             let _ = backup::enforce_managed_retention(&state.paths);
         }
         (local_entry, remote_name, enc_path, enc_summary)
@@ -1245,7 +1245,9 @@ fn run_cloud_sync_locked(
         None
     };
 
-    let _ = fs::remove_dir_all(&stage_dir);
+    if let Err(error) = staging.close() {
+        tracing::warn!("Cloud staging cleanup pending at next startup: {error}");
+    }
 
     Ok(CloudSyncRunResult {
         skipped_unchanged: false,
@@ -2129,34 +2131,9 @@ fn complete_sanitized_cleanup_after_sync(
 
 fn refresh_maintenance_after_cloud_cleanup(state: &AppState, warnings: &[String]) -> AppResult<()> {
     state.with_conn(|conn| {
-        let (gd_on, r2_on): (i64, i64) = conn
-            .query_row(
-                "SELECT google_drive_enabled, r2_enabled FROM cloud_backup_settings WHERE id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or((0, 0));
-        let gd_pending: i64 = if gd_on != 0 {
-            conn.query_row(
-                "SELECT sanitized_cleanup_pending FROM cloud_provider_state WHERE provider = 'google_drive'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0)
-        } else {
-            0
-        };
-        let r2_pending: i64 = if r2_on != 0 {
-            conn.query_row(
-                "SELECT sanitized_cleanup_pending FROM cloud_provider_state WHERE provider = 'cloudflare_r2'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0)
-        } else {
-            0
-        };
-        let still_pending = gd_pending != 0 || r2_pending != 0;
+        let still_pending: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cloud_provider_state WHERE sanitized_cleanup_pending=1)",
+            [], |r| r.get(0))?;
         let now = Utc::now().to_rfc3339();
         if !still_pending {
             conn.execute(
@@ -2185,7 +2162,7 @@ fn refresh_maintenance_after_cloud_cleanup(state: &AppState, warnings: &[String]
                      cloud_cleanup_pending = 1,
                      last_error = COALESCE(?1, last_error),
                      updated_at = ?2
-                 WHERE id = 1",
+                 WHERE id = 1 AND phase IN ('BACKUP_CLEANUP_PENDING','UPDATING_BACKUPS')",
                 params![err_msg, now],
             )?;
         }
@@ -2258,6 +2235,11 @@ fn finish_sanitized_replacement(
 /// and runs cloud sync safely off the UI thread.
 pub fn run_scheduled_cloud_sync_if_due(paths: &DbPaths, state: &AppState, trigger: &str) {
     let _ = paths;
+    let due = state.with_conn(|conn| {
+        let job = crate::services::maintenance::get_maintenance_status(conn)?;
+        Ok(!job.pending_local_backup && Local::now().time() >= crate::state::daily_backup_time(conn)?)
+    });
+    if !matches!(due, Ok(true)) { return; }
     match run_cloud_sync(state, false, None, trigger) {
         Ok(res) if !res.skipped_unchanged => {
             tracing::info!(
@@ -2268,7 +2250,11 @@ pub fn run_scheduled_cloud_sync_if_due(paths: &DbPaths, state: &AppState, trigge
         }
         Ok(_) => {}
         Err(err) => {
-            tracing::debug!("Scheduled cloud backup ({}) skipped/deferred: {}", trigger, err);
+            tracing::warn!("Scheduled cloud backup ({}) skipped/deferred: {}", trigger, err);
+            if let Ok(mut warnings) = state.startup_warnings.lock() {
+                let message = format!("Cloud backup deferred: {err}");
+                if !warnings.contains(&message) { warnings.push(message); }
+            }
         }
     }
 }

@@ -38,6 +38,7 @@ export function SettingsPage() {
   const { bindings, refreshBindings } = useShortcuts();
 
   // Business Profile fields
+  const [backupTime, setBackupTime] = useState("10:00");
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [address, setAddress] = useState("");
@@ -94,6 +95,7 @@ export function SettingsPage() {
     setBankAccount(profile.bankAccount);
     setBankIfsc(profile.bankIfsc);
     setAutoBackup(profile.autoBackupEnabled);
+    setBackupTime(profile.autoBackupTime || "10:00");
     setBackupDir(profile.backupDir);
     if (profile.paymentMethods?.length) {
       setPaymentMethodsText(profile.paymentMethods.join(", "));
@@ -162,6 +164,7 @@ export function SettingsPage() {
         bankIfsc: bankIfsc.trim(),
         paymentMethods: methods.length ? methods : ["cash", "bank", "upi", "cheque", "other"],
         autoBackupEnabled: autoBackup,
+        autoBackupTime: backupTime,
         backupDir: backupDir.trim(),
       });
     },
@@ -573,9 +576,14 @@ export function SettingsPage() {
               pre-restore snapshots.
             </div>
             <div className="text-[11px] text-muted">
+              <label>Daily backup time (this computer)
+                <input type="time" aria-label="Daily backup time" value={backupTime}
+                  onChange={(e) => setBackupTime(e.target.value)} required />
+              </label>
+              <p>Use Save Settings to apply. Runs at this time or when opened later that day. Old copies may contain deleted records until replacement.</p>
               {autoBackup
                 ? `Everyday automatic backup is ON${profile?.lastAutoBackupAt ? ` • Last daily run: ${profile.lastAutoBackupAt.slice(0, 16).replace("T", " ")} UTC` : " • Runs automatically once per day"}`
-                : "Daily automatic backup is OFF — only manual backups will be created."}
+                : "Daily automatic backup is OFF. Pending cleanup still replaces managed backups at the scheduled time."}
             </div>
           </div>
 

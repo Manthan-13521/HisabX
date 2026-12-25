@@ -62,6 +62,7 @@ fn main() {
                     show_gst_on_reports: Some(true),
                     theme: None,
                     auto_backup_enabled: None,
+                    auto_backup_time: None,
                     backup_dir: None,
                     backup_retention_days: None,
                 },

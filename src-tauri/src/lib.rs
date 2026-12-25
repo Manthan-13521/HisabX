@@ -942,7 +942,7 @@ fn cmd_list_backups(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let mut entries =
-        backup::list_backups(&state.paths, dir_path.as_deref()).map_err(|e| e.to_ipc_string())?;
+        backup::list_recent_backups(&state.paths, dir_path.as_deref(), 3).map_err(|e| e.to_ipc_string())?;
     entries.truncate(3);
     Ok(entries)
 }
@@ -2357,17 +2357,21 @@ pub fn run() {
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(3));
                 let mut last_optimize: Option<std::time::Instant> = None;
+                let mut last_retention: Option<std::time::Instant> = None;
                 loop {
                     use tauri::Manager;
                     let st = app_handle.state::<AppState>();
-                    st.run_payroll_retention_if_due();
+                    if last_retention.is_none_or(|last| last.elapsed().as_secs() >= 3600) {
+                        st.run_payroll_retention_if_due();
+                        last_retention = Some(std::time::Instant::now());
+                    }
                     st.run_auto_backup_if_due();
                     if last_optimize.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(86400))
                         && st.optimize_query_planner()
                     {
                         last_optimize = Some(std::time::Instant::now());
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                    std::thread::sleep(std::time::Duration::from_secs(60));
                 }
             });
 

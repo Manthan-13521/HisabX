@@ -1,6 +1,6 @@
 /**
  * Typed Tauri invoke() wrappers and integer-precision currency/quantity helpers
- * for Hisab Desktop V1.0.0.
+ * for Hisab Desktop V1.0.1.
  */
 import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { instrumentInvoke } from "./qaIpc";
@@ -171,6 +171,7 @@ export interface BusinessProfile {
   showGstOnReports: boolean;
   theme: "light" | "dark" | "system";
   autoBackupEnabled: boolean;
+  autoBackupTime?: string;
   backupDir: string;
   backupRetentionDays: number;
   lastAutoBackupAt?: string | null;
@@ -202,6 +203,7 @@ export interface UpdateBusinessProfileInput {
   showGstOnReports?: boolean;
   theme?: "light" | "dark" | "system";
   autoBackupEnabled?: boolean;
+  autoBackupTime?: string;
   backupDir?: string;
   backupRetentionDays?: number;
 }
@@ -2110,6 +2112,7 @@ export interface CleanupExecuteRequest {
 }
 
 export interface CleanupExecuteResult {
+  housekeepingWarning?: string | null;
   auditId: string;
   operation: string;
   cleanupGeneration: number;

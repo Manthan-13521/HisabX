@@ -1402,7 +1402,7 @@ fn release_gate_profile() {
                 })?.id);
             }
             match requested_tier {
-                Some(rows @ (10_000 | 100_000 | 1_000_000)) => vec![rows],
+                Some(rows @ (10_000 | 100_000 | 1_000_000 | 3_000_000)) => vec![rows],
                 None => vec![10_000, 100_000, 1_000_000],
                 Some(rows) => panic!("unsupported generated scale tier {rows}"),
             }
@@ -1435,6 +1435,42 @@ fn release_gate_profile() {
             let payment_expected = (rows + 2) / 3;
             let sale_expected = rows - payment_expected;
             use hisab_desktop_lib::error::AppError;
+            // Explicit opt-in. The generated fixture has two products, no returns
+            // and no disbursements. Independent counts follow the seed sequence.
+            if only.as_deref().is_some_and(|x| x.split(',').any(|s| matches!(s, "daily-review" | "analysis-review"))) {
+                assert!(existing.is_none() || std::env::var_os("HISAB_RELEASE_QA_SOURCE").is_some());
+                for section in ["balances", "cashflow", "sales"] {
+                    conn.execute_batch("PRAGMA shrink_memory")?;
+                    for sample in 0..2 {
+                        let start = Instant::now();
+                        let result = analytics::analysis_section(conn, &DateRangeFilter::default(), section)?;
+                        eprintln!("REVIEW tier={rows} op={section} sample={sample} ms={}", start.elapsed().as_millis());
+                        let sum = |list: &str, field: &str| result[list].as_array().unwrap().iter()
+                            .map(|v| v[field].as_i64().unwrap()).sum::<i64>();
+                        match section {
+                            "balances" => {
+                                assert_eq!(sum("customerBalances","productSentPaise"), sale_expected*50_000);
+                                assert_eq!(sum("customerBalances","paymentReceivedPaise"), payment_expected*25_000);
+                            }
+                            "cashflow" => assert_eq!(result["cashFlow"]["totalCashInPaise"],payment_expected*25_000),
+                            _ => {
+                                assert_eq!(sum("topProducts","totalRevenuePaise"),sale_expected*50_000);
+                                assert_eq!(sum("topProducts","totalSoldMilli"),sale_expected*2000);
+                            }
+                        }
+                    }
+                }
+                if only.as_deref().is_some_and(|x| x.split(',').any(|s| s == "daily-review")) {
+                    assert!(existing.is_none());
+                    let start = Instant::now();
+                    let published = hisab_desktop_lib::backup::replace_local_backups_with_sanitized(conn, &state.paths)?;
+                    eprintln!("REVIEW tier={rows} op=sanitized ms={}",start.elapsed().as_millis());
+                    let copies = hisab_desktop_lib::backup::list_backups(&state.paths,None)?;
+                    assert_eq!(copies.len(),1);
+                    assert_eq!(copies[0].backup_id,published.new_backup_id);
+                    assert!(copies[0].manifest_valid);
+                }
+            }
             let operations: [(&str, &dyn Fn() -> Result<(), AppError>); 12] = [
                 ("sales-broad", &|| {
                     let v=ledger::list_sales_register(conn,&broad)?;
@@ -1503,6 +1539,24 @@ fn release_gate_profile() {
                 }
             }
             if only.as_deref().is_none_or(|x|x.split(',').any(|s|s=="entry")) {
+                // A cloned scale fixture may outlive the seven-day activity
+                // window. Recreate only the synthetic activity rows after
+                // startup, never on an existing dataset or in a live profile.
+                let anchor = if std::env::var("HISAB_RELEASE_QA_NEW_ENTRY_WEEK").as_deref() == Ok("1") {
+                    assert!(std::env::var_os("HISAB_RELEASE_QA_SOURCE").is_some());
+                    assert_eq!(conn.query_row("SELECT COUNT(*) FROM entry_activity_log", [], |r| r.get::<_,i64>(0))?,0);
+                    let today = Utc::now().with_timezone(&Kolkata).date_naive();
+                    let tx = conn.transaction()?;
+                    let inserted = tx.execute(
+                        "INSERT INTO entry_activity_log(tx_id,entry_date_ist,entered_at)
+                         SELECT id,day,day||'T12:00:00+05:30' FROM (
+                            SELECT id,date(?1,printf('-%d days',CAST(substr(id,4) AS INTEGER)%7)) AS day
+                            FROM transactions WHERE id BETWEEN 'sc-00000000' AND 'sc-00069999' ORDER BY id
+                         )", [today.to_string()])?;
+                    assert_eq!(inserted,70000);
+                    tx.commit()?;
+                    today
+                } else { anchor };
                 let cutoff=(anchor - Duration::days(6)).format("%Y-%m-%d").to_string();
                 let date=anchor.format("%Y-%m-%d").to_string();
                 // Application startup may have expired metadata relative to the

@@ -1233,23 +1233,46 @@ pub fn get_cash_flow(
     let tx_where = tx_clauses.join(" AND ");
     let tx_access = if binds.is_empty() { "NOT INDEXED" } else { "INDEXED BY idx_tx_date" };
 
-    let (
-        active_cust_pay_recv,
-        active_sale_inline_recv,
-        active_cust_pay_given,
-        active_recv_inline_paid,
-    ): (i64, i64, i64, i64) = conn.query_row(
-        &format!(
-            "SELECT
-                COALESCE(SUM(CASE WHEN category = 'PAYMENT' AND transaction_type = 'received' THEN amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN paid_amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN category = 'PAYMENT' AND transaction_type IN ('paid', 'sent') THEN amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN category = 'SALE' AND transaction_type = 'received' THEN paid_amount_paise ELSE 0 END), 0)
-             FROM transactions {tx_access} WHERE {tx_where}"
-        ),
-        rusqlite::params_from_iter(binds.iter()),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
+    // Accumulate method totals and cash components in one streaming pass.
+    let mut pm_map = std::collections::BTreeMap::<String, i64>::new();
+    let (mut active_cust_pay_recv, mut active_sale_inline_recv,
+         mut active_cust_pay_given, mut active_recv_inline_paid) = (0i64,0i64,0i64,0i64);
+    // Rollups have an IST midnight key. Historical offset transitions can
+    // split a bucket, in which case use the exact transaction boundaries.
+    let aligned = [sms, ems].into_iter().flatten()
+        .all(|epoch| epoch.rem_euclid(86_400_000) == 66_600_000);
+    let sql = if aligned {
+        let mut bounds = vec!["row_count > 0".to_owned()];
+        if sms.is_some() { bounds.push("bucket_epoch_ms >= ?1".to_owned()); }
+        if ems.is_some() { bounds.push(format!("bucket_epoch_ms < ?{}", binds.len())); }
+        format!("SELECT category, transaction_type,
+                        CASE WHEN transaction_type='received' THEN receipt_paise ELSE disbursement_paise END,
+                        CASE WHEN transaction_type='sent' THEN receipt_paise ELSE disbursement_paise END,
+                        COALESCE(NULLIF(payment_method,''),'cash')
+                 FROM payment_daily_rollups WHERE {}", bounds.join(" AND "))
+    } else {
+        format!("SELECT category, transaction_type, amount_paise, paid_amount_paise, COALESCE(payment_method, 'cash')
+                 FROM transactions {tx_access} WHERE {tx_where}
+                 AND (category='PAYMENT' OR (category='SALE' AND paid_amount_paise<>0))")
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
+    while let Some(row) = rows.next()? {
+        let category = row.get_ref(0)?.as_str().map_err(|_| AppError::Internal("Invalid category".into()))?;
+        let direction = row.get_ref(1)?.as_str().map_err(|_| AppError::Internal("Invalid direction".into()))?;
+        let (target, amount, incoming) = match (category, direction) {
+            ("PAYMENT","received") => (&mut active_cust_pay_recv, row.get::<_,i64>(2)?, true),
+            ("PAYMENT","paid" | "sent") => (&mut active_cust_pay_given, row.get(2)?, false),
+            ("SALE","sent") => (&mut active_sale_inline_recv, row.get(3)?, row.get::<_,i64>(3)? > 0),
+            ("SALE","received") => (&mut active_recv_inline_paid, row.get(3)?, false),
+            _ => continue,
+        };
+        *target = target.checked_add(amount).ok_or_else(|| AppError::Internal("Cash flow overflow".into()))?;
+        if incoming {
+            let total = pm_map.entry(row.get(4)?).or_default();
+            *total = total.checked_add(amount).ok_or_else(|| AppError::Internal("Receipt total overflow".into()))?;
+        }
+    }
 
     let mut hist_clauses = vec!["1=1".to_string()];
     let mut hist_binds: Vec<i64> = Vec::new();
@@ -1288,25 +1311,6 @@ pub fn get_cash_flow(
     let disbursements = get_cash_disbursements(conn, sms, ems)?;
 
     // Method breakdown for incoming receipts (active + historical)
-    let mut pm_stmt = conn.prepare(&format!(
-        "SELECT COALESCE(payment_method, 'cash'),
-                COALESCE(SUM(CASE
-                    WHEN category = 'PAYMENT' AND transaction_type = 'received' THEN amount_paise
-                    WHEN category = 'SALE' AND transaction_type = 'sent' THEN paid_amount_paise
-                    ELSE 0 END), 0) AS total
-         FROM transactions {tx_access}
-         WHERE {tx_where}
-           AND ((category = 'PAYMENT' AND transaction_type = 'received')
-                OR (category = 'SALE' AND transaction_type = 'sent' AND paid_amount_paise > 0))
-         GROUP BY COALESCE(payment_method, 'cash')"
-    ))?;
-    let mut pm_map = std::collections::BTreeMap::<String, i64>::new();
-    for r in pm_stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })? {
-        let (m, t) = r?;
-        *pm_map.entry(m).or_insert(0) += t;
-    }
     let mut hist_pm_stmt = conn.prepare(&format!(
         "SELECT COALESCE(NULLIF(payment_method, ''), 'cash'),
                 COALESCE(SUM(payments_received_paise + sales_sent_paid_paise), 0) AS total

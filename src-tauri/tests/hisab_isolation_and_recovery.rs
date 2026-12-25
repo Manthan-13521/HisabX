@@ -494,6 +494,10 @@ fn scheduled_cloud_sync_recovers_pending_upload_after_offline_restart() {
     });
 
     let reopened = AppState::initialize_with_secrets(root, secrets).unwrap();
+    reopened.with_conn(|c| {
+        c.execute("INSERT OR REPLACE INTO app_metadata(key,value) VALUES ('daily_backup_time','00:00')",[])?;
+        Ok(())
+    }).unwrap();
     sync::run_scheduled_cloud_sync_if_due(&reopened.paths, &reopened, "startup");
     let ov_after = sync::get_cloud_overview(&reopened).unwrap();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);

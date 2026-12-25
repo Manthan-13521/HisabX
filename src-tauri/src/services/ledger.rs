@@ -1301,15 +1301,7 @@ fn indexed_candidates(
                 .replace("{dir}", dir)
         }
         ActiveRegister::Payments => format!(
-            "{ctes}, postings AS MATERIALIZED (
-                 SELECT t.id, t.tx_date_epoch_ms, t.created_at, t.category,
-                        t.transaction_type, t.amount_paise, t.paid_amount_paise
-                 FROM bounded CROSS JOIN matches m
-                 CROSS JOIN transactions t INDEXED BY idx_tx_active_payment_id ON t.id = m.id
-                 WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
-                   AND (t.category = 'PAYMENT' OR (t.category = 'SALE' AND t.paid_amount_paise > 0))
-                   AND (?4 IS NULL OR LOWER(COALESCE(t.payment_method, '')) = ?4)
-             ), totals AS (
+            "{ctes}, totals AS (
                  SELECT COUNT(*) AS match_count,
                     COALESCE(SUM(CASE
                         WHEN category = 'PAYMENT' AND transaction_type = 'received' THEN amount_paise
@@ -1331,12 +1323,6 @@ fn indexed_candidates(
         ),
     };
     let folded = term.to_lowercase();
-    let narrow_reference = folded.contains(' ')
-        || (!folded.contains(['%', '_']) && folded.chars().count() >= 20);
-    // Parameter 3 selects exactly one reference source in active_register_search.sql.
-    let reference_source = if narrow_reference { 1 }
-        else if folded.split(['%', '_']).any(|part| part.chars().count() >= 3) { 0 }
-        else { 2 };
     let pattern = format!("%{folded}%");
     let reg_kind: u8 = match register {
         ActiveRegister::Sales if amount_sort => 3,
@@ -1357,7 +1343,6 @@ fn indexed_candidates(
     let binds = [
         SqlValue::Text(pattern),
         SqlValue::Integer(limit),
-        SqlValue::Integer(reference_source),
         payment_method.map(SqlValue::Text).unwrap_or(SqlValue::Null),
     ];
     let parameter_count = statement.parameter_count();

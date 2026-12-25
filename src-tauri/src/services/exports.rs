@@ -1696,10 +1696,10 @@ pub fn get_invoice_pdf(conn: &Connection, invoice_id: &str) -> AppResult<ExportR
         payment_method: row.20,
         notes: Some(row.21),
         terms: Some(row.22),
-        bank_name: biz.bank_name.clone(),
-        bank_branch: biz.bank_branch.clone(),
-        bank_account: biz.bank_account.clone(),
-        bank_ifsc: biz.bank_ifsc.clone(),
+        bank_name: String::new(),
+        bank_branch: String::new(),
+        bank_account: String::new(),
+        bank_ifsc: String::new(),
         products,
     };
 

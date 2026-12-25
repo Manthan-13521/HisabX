@@ -185,9 +185,12 @@ fn balance_rows(conn: &Connection, sms: Option<i64>, ems: Option<i64>) -> AppRes
     let cb_tx_where = cb_tx_clauses.join(" AND ");
     let cb_hist_where = cb_hist_clauses.join(" AND ");
 
-    let mut cust_stmt = conn.prepare(&format!(
-        "WITH totals AS (
-            SELECT customer_id,
+    let active = if cb_binds.is_empty() {
+        "SELECT customer_id, sent_paise AS sent, received_paise AS received,
+                payment_in_paise AS paid_in, payment_out_paise AS paid_out
+         FROM customer_active_postings".to_owned()
+    } else {
+        format!("SELECT customer_id,
                 SUM(CASE WHEN category = 'SALE' AND transaction_type = 'sent' THEN amount_paise ELSE 0 END) AS sent,
                 SUM(CASE WHEN category = 'SALE' AND transaction_type = 'received' THEN amount_paise ELSE 0 END) AS received,
                 SUM(CASE WHEN category = 'PAYMENT' AND transaction_type = 'received' THEN amount_paise
@@ -196,7 +199,10 @@ fn balance_rows(conn: &Connection, sms: Option<i64>, ems: Option<i64>) -> AppRes
                          WHEN category = 'SALE' AND transaction_type = 'received' THEN paid_amount_paise ELSE 0 END) AS paid_out
             FROM transactions {cb_tx_access}
             WHERE {cb_tx_where}
-            GROUP BY customer_id
+            GROUP BY customer_id")
+    };
+    let mut cust_stmt = conn.prepare(&format!(
+        "WITH totals AS ({active}
          ),
          hist_totals AS (
             SELECT customer_id,
@@ -238,6 +244,31 @@ fn balance_rows(conn: &Connection, sms: Option<i64>, ems: Option<i64>) -> AppRes
 }
 
 fn product_rows(conn: &Connection, sms: Option<i64>, ems: Option<i64>) -> AppResult<Vec<ProductStatPoint>> {
+    if conn.is_autocommit() {
+        let snapshot = conn.unchecked_transaction()?;
+        let result = product_rows_inner(&snapshot, sms, ems, sms.is_none() && ems.is_none())?;
+        snapshot.commit()?;
+        return Ok(result);
+    }
+    product_rows_inner(conn, sms, ems, sms.is_none() && ems.is_none())
+}
+
+fn product_rows_inner(conn: &Connection, sms: Option<i64>, ems: Option<i64>, summarized: bool) -> AppResult<Vec<ProductStatPoint>> {
+    let mut prod_agg = std::collections::BTreeMap::<String, (String, i64, i64)>::new();
+    if summarized {
+        let mut simple = conn.prepare("SELECT product,rev_hi,rev_lo,qty_hi,qty_lo FROM product_analysis_single")?;
+        let mut rows = simple.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            let revenue = crate::financial_projection::read_amount(row,1)?;
+            let qty = crate::financial_projection::read_amount(row,3)?;
+            if prod_agg.insert(name.to_lowercase(),(name,revenue,qty)).is_some() {
+                // Preserve the spelling from the earliest transaction ID.
+                return product_rows_inner(conn, sms, ems, false);
+            }
+        }
+    }
+    let mut spelling_conflict = false;
     let mut tx_clauses = vec![
         "t.is_reversed = 0".to_string(),
         "t.doc_kind != 'REVERSAL'".to_string(),
@@ -251,7 +282,13 @@ fn product_rows(conn: &Connection, sms: Option<i64>, ems: Option<i64>) -> AppRes
         binds.push(e);
         tx_clauses.push(format!("t.tx_date_epoch_ms < ?{}", binds.len()));
     }
-    let tx_access = if binds.is_empty() { "NOT INDEXED" } else { "INDEXED BY idx_tx_date" };
+    let source = if summarized {
+        "product_analysis_multi m CROSS JOIN transactions t INDEXED BY sqlite_autoindex_transactions_1 ON t.id=m.tx"
+    } else if binds.is_empty() {
+        "transactions t NOT INDEXED"
+    } else {
+        "transactions t INDEXED BY idx_tx_date"
+    };
     let tx_where = tx_clauses.join(" AND ");
 
     // Net product sales breakdown: active sent minus sales returns, with bill-level discounts
@@ -260,7 +297,7 @@ fn product_rows(conn: &Connection, sms: Option<i64>, ems: Option<i64>) -> AppRes
         "SELECT t.id, t.transaction_type, t.subtotal_paise, ti.name,
                 MAX((((ti.qty_milli * ti.price_paise) + 500) / 1000) - ti.discount_paise, 0) AS line_net,
                 ti.qty_milli
-         FROM transactions t {tx_access}
+         FROM {source}
          CROSS JOIN transaction_items ti INDEXED BY idx_tx_items_tx ON ti.transaction_id = t.id
          WHERE {tx_where}
            AND t.category = 'SALE'
@@ -272,7 +309,6 @@ fn product_rows(conn: &Connection, sms: Option<i64>, ems: Option<i64>) -> AppRes
         line_net: i64,
         qty_milli: i64,
     }
-    let mut prod_agg = std::collections::BTreeMap::<String, (String, i64, i64)>::new();
     let mut accumulate = |sign: i64, tx_subtotal: i64, items: Vec<TxItemRow>| {
         let lines_sum: i64 = items.iter().map(|i| i.line_net).sum();
         let mut allocated = 0i64;
@@ -292,7 +328,8 @@ fn product_rows(conn: &Connection, sms: Option<i64>, ems: Option<i64>) -> AppRes
             let key = it.name.to_lowercase();
             let entry = prod_agg
                 .entry(key)
-                .or_insert_with(|| (it.name, 0, 0));
+                .or_insert_with(|| (it.name.clone(), 0, 0));
+            if summarized && entry.0 != it.name { spelling_conflict = true; }
             entry.1 += sign * net_rev;
             entry.2 += sign * it.qty_milli;
         }
@@ -323,6 +360,7 @@ fn product_rows(conn: &Connection, sms: Option<i64>, ems: Option<i64>) -> AppRes
     if let Some((_, direction, subtotal, items)) = current {
         accumulate(direction, subtotal, items);
     }
+    if spelling_conflict { return product_rows_inner(conn, sms, ems, false); }
     let mut top_products: Vec<ProductStatPoint> = prod_agg
         .into_values()
         .filter(|(_, rev, qty)| *rev != 0 || *qty != 0)

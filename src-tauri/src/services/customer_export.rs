@@ -1350,7 +1350,7 @@ pub(crate) fn render_customer_history_pdf(data: &CustomerHistoryReportData) -> (
     if !data.has_non_date_filters {
         let closing = data.closing_balance_paise;
         let settlement_note = build_balance_settlement_note(&data.customer.name, closing);
-        let note_lines = wrap_text(PdfFont::Regular, 8.5, report.right - LEFT - 6.0, &settlement_note);
+        let note_lines = wrap_text(PdfFont::Regular, 8.5, report.right - LEFT - 15.0, &settlement_note);
         let note_line_h = 4.1;
         let note_box_h = note_lines.len().max(1) as f32 * note_line_h + 4.4;
         report.reserve(14.0 + note_box_h + 6.0);

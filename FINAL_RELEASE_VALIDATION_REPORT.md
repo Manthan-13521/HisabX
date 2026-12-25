@@ -2421,3 +2421,118 @@ Windows 11 ARM under UTM, installed NSIS x64 builds in separate QA directories, 
 - Build command `pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis`. Final unsigned installer SHA-256 `d46ee5788ab057a06b5f66100adaedd2c8f5ce5b51c5aebe927d785755048464`. Installed executable matched extracted payload `99ce714c2b3b59796047f79f50d08f9c8448cf8c845cd9fff23edcf385242ab6`. Final automated launch to attached login 4,639 ms and unlock 377 ms. Launch includes observer attachment and exceeded 3 s by this measure.
 
 **4 Verified, 13 Fixed with incomplete acceptance, 4 Pending, 1 Blocked.** No acceptance claim for the missing restored profile, full user-control matrix, live provider actions, native AMD64, physical interruption, security audit, signing or controlled pilot. No release authorized.
+
+## 72. Revised backup policy and ordered completion plan
+
+User approved deferring sanitized replacement until the next daily backup. Approval received after explaining that existing recovery copies retain deleted records until replacement. This changes the immediate backup-erasure promise. Implementation and acceptance are pending.
+
+1. Establish persistent scheduling at 10:00 Windows local time. If closed then, catch up at next launch after the due time. One successful automatic daily snapshot per workspace per local day. Manual backup remains explicit. Failed attempts must remain visible and retry safely without retiring the last verified recovery point. Test restarts, clock changes, overlapping triggers and missed days.
+2. Historical deletion commits financial changes and queues its generation for the next scheduled replacement. Coalesce multiple deletions. Keep pending status until a verified local replacement and required remote cleanup succeed. Never label deferred erasure complete. Restore checks must retain cleanup-generation protection.
+3. Verify and fix generation-conditional maintenance writes, cloud disconnect/pending state and retry audit invalidation. A generation alone cannot certify unchanged financial data. Reuse audits only with an exact validated data revision and safe concurrency.
+4. Verify startup cleanup ordering under exclusive dataset ownership, preserve active restoration work, and report cleanup failures. Include remaining database bytes, attachments and reserve in copy-loop storage checks.
+5. Validate Payments and Sales query plans against bundled SQLite and actual 3M statistics. Preserve wildcard, Unicode, ordering, cursor and financial total semantics.
+6. Expose invalid individual backup manifests and provider errors, limit expensive listing checks to displayed candidates without weakening retention validation, and surface post-commit attachment housekeeping failures.
+7. Finish the remaining invoice, attachment, report and interruption cases from §71 on isolated Windows fixtures. Reuse completed tests. Build the candidate, reconcile financial outcomes, update this report, push and verify CI. Commercial publication remains on hold.
+
+The two resubmitted Antigravity attachments are byte-identical to the previous pair. Their timings and conclusions are external investigation evidence until reproduced here. QA26 is a disposable consistent copy prepared for this work. The original 3M workspace and QA25 remain retained.
+
+Implementation checkpoint. Confirmed the mid-copy check omitted unwritten database pages. backup.rs now reserves remaining pages times page size plus attachment bytes and margin with saturating arithmetic. Targeted release-mode snapshot_headroom_tests passed. state.rs now retires finished restore markers under exclusive dataset access before orphaned backup staging cleanup and records cloud temporary-directory removal errors. Full startup interruption and installed Windows verification are still pending. These uncommitted corrections are not a release candidate. Daily scheduling, generation guards, remote state and search-plan corrections remain in progress.
+
+Further implementation checkpoint. Settings now exposes a persisted daily backup time, default 10:00, validated by the backend and read using the computer's local timezone. The scheduler checks every minute while retaining hourly payroll housekeeping. TypeScript checking passed and release Cargo check passed before the final hourly housekeeping adjustment. This is unfinished work, not accepted behavior. Deletion-triggered replacement deferral, durable daily attempt/publication handling, scheduler clock/restart tests, prior test timezone assumptions and installed Windows verification still require completion. No release or commit of these changes.
+
+## 73. Daily schedule and reliability candidate, 24 December 2026 IST
+
+**Release held.** Working tree based on 9a98cf7, including the uncommitted §72 changes. Darwin arm64 development host. Tests use synthetic databases, fail-closed isolation and memory credentials. No production data or cloud account was used.
+
+The local default is 10:00 computer time. An enabled app checks each minute and catches up after the deadline on launch. A powered-off machine cannot run the app. Manual backups and pre-restore safety copies remain explicit exceptions. Pending deletion cleanup replaces managed backups at the next eligible daily slot even if routine backups are off. External copies are outside that replacement. Until verified replacement, older copies may contain deleted records. Cloud retry can use temporary disk space even when upload fails.
+
+|Issue|Change and evidence scope|
+|---|---|
+|6|Exclusive startup retires interrupted preparation and pre-restore staging before database open. Preserve live restore markers and unrelated folders. A stricter cloud name check missed the legacy crashed-stage fixture and was corrected.|
+|14|The worker checks the generation on success and failure. Backup-only waiting no longer repeats the completed deletion audit. A newer deletion starts its own reconciliation. The shared-receipt acceptance case checks two generations and one scheduled replacement.|
+|15|Refresh propagates listing errors, disconnected providers retain cleanup state, automatic upload staging is disposable, and cloud completion checks generation. Real offline/reconnect, changed accounts and provider deletion remain unverified.|
+|16|The damaged-manifest test failed with zero entries before correction. Invalid candidates are shown without restore. Only the three displayed candidates require DB hashing by the list command. Retention still verifies candidates separately.|
+|4|The §72 space check reserves remaining pages, attachments and margin. Host timing below is distinct from Windows acceptance.|
+|5|After-commit housekeeping failures return a warning with the committed result. Maintenance drains queued batches and leaves failures retryable. Windows file-sharing failure injection remains open.|
+|10|Reconstructed legacy reprints omit bank fields. The immutable PDF path is unchanged. Original missing bank details cannot be reconstructed. Legacy PDF review pending.|
+|1|The old 32 MiB cap failed the expanded inventory test. The 128 MiB bound accepts the tested 100,000 long multilingual names. The count and size bounds still reject excess input. This is not an arbitrary 4096-byte path guarantee.|
+|13|Simulated UI coverage checks the retry warning and pending state. Live Windows 3M failure dialog remains open.|
+|18|All-time balances use transactionally maintained party totals, cash components and methods share a pass, and all-time products use row order with deterministic within-sale allocation and original name selection. Date-bounded paths retain range checks.|
+|19|Payments uses the distinct indexed phrases for notes, items and references. Tests compare wildcard, Unicode, edit, rollback and export results against the ledger.|
+|12, 20|Additional settlement-note wrapping margin and direction-sensitive Sales PDF footer. Rendered Indic pages and 41-page return export not accepted yet.|
+
+Baseline release-mode library run had 50 passes, two loopback permission errors and the stale midnight scheduling assertion. Added red tests for damaged manifests and long names. Frontend build passed. The four Vitest suites passed 53 tests with `pnpm exec vitest run --maxWorkers=1`. The Playwright stage of `pnpm test:integrity` could not listen on 127.0.0.1:14180 (EPERM). The same sandbox restriction blocked two local HTTP library tests and two cloud isolation cases. No external network substituted. Windows 11 ARM was running under UTM, but utmctl list exited 134 and the configured exchange directory was outside writable roots. Native Windows 10/11 x64, installed WebView2, physical power loss, targeted mutation and all other outstanding gates remain open.
+
+Windows candidate build used the cached SDK copied to a writable temporary XWIN_CACHE_DIR because the default clang-cl symlink could not be replaced. Offline pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis produced unsigned Hisab_1.0.0_x64-setup.exe (7,468,040 bytes, SHA-256 fef7874b240f8d638760f637fdbbf0c184f14ec712520d106f912dca4a42d101). The extracted PE32+ x86-64 executable SHA-256 is 6e7a41ceb61df6912898d02fdf2914b988dfca530f7d29f5a5ecee5c8ef33ec2. Verified exact equality with the raw executable after replacing only TAURI_BUNDLE_TYPE_VAR_UNK with TAURI_BUNDLE_TYPE_VAR_NSS. This is package evidence only. No installation or publication.
+
+Final bounded Rust regression on the candidate passed 90 tests (54 library, 7 retention, 3 isolation/recovery, 5 simplified-ledger acceptance, 21 production integrity). The last run includes the legacy cloud staging correction, disconnect test, restart/publication-gap test and automatic cloud staging change. Build warnings for host rust-objcopy missing libLLVM affected debug stripping. The command was
+
+```sh
+export PATH="$(dirname "$(rustup which cargo)"):$PATH" HISAB_FAIL_CLOSED_ISOLATION=1 HISAB_SECRET_BACKEND=memory PROPTEST_CASES=64; cargo test --manifest-path src-tauri/Cargo.toml --release --locked --lib --test hisab_simplified_ledger_acceptance --test production_integrity --test hisab_backup_retention --test hisab_isolation_and_recovery -- --test-threads=1 --skip checked_range_retry --skip large_backup_streams --skip interrupted_and_corrupted_cloud --skip scheduled_cloud_sync_recovers --skip acceptance_automatic_maintenance_cloud --skip acceptance_single_instance
+```
+
+The six exclusions cover four tests blocked by loopback EPERM above, the mock R2 maintenance campaign needing a listener, and Windows single-instance focus. The mocked frontend retry notice is separate from installed failure injection. No release tag, remote push, signed build or CI acceptance.
+
+Targeted mutation follow-up supersedes the outstanding mutation item above. Unmutated production_integrity passed in a disposable source copy (PROPTEST_CASES=8, memory credentials and single-thread execution). Cargo Mutants 27.1.0, release profile, src/services/accounting.rs:1250:13 removal of the received PAYMENT arm in get_cash_flow. One caught, zero survivors, equivalent, timed out, unviable or untested in this single sample. Other mutations remain unsampled. The initial all-target compilation found an omitted auto_backup_time in generate_samples. Added the optional field and verified cargo test --release --locked --example generate_samples --no-run. The example is outside the installer payload.
+
+### 3M follow-up and schema 23 candidate
+
+The first installer and bounded counts above describe intermediate builds. A new all-time product summary requires schema 23. A pre-migration recovery copy is created by the existing migration path. The first upgrade may require several minutes and multiple GB of free space. The summary tracks active single-line invoices and returns. Split invoices retain the Rust per-line allocation rules, and ambiguous name casing falls back to the original ordered report. Date-bounded product reports retain exact range reads. Cash Flow now uses payment_daily_rollups on aligned IST days and the streaming fallback elsewhere. The single-arm mutation result predates the rollup selection change. A partial covering index now supplies matching party payments. Text-only matches exclude already matched parties.
+
+The generated host profile used release_gate_profile with HISAB_RELEASE_QA_TIER=3000000, HISAB_RELEASE_QA_COLD=1 and HISAB_RELEASE_QA_ONLY=payments-party,payments-wildcard,daily-review,entry. Deterministic anchor 2026-12-10, 1,250 parties, 2 million sent single-line sales at 50,000 paise and 1 million receipts at 25,000 paise. This is a synthetic scale fixture. It does not establish multi-line, high product cardinality, attached receipt or Windows response times. Some measurements overlapped builds or backup validation. Connection memory release does not clear application or OS caches.
+
+- Before the second optimization, balances, cash flow and sales took 12, 2662 and 6861 ms first use. Totals matched. On this schema 22 run the sanitized local replacement took 1,075,910 ms for a 4,707,368,960-byte database, including integrity work, with one listed checksum-valid backup afterward. This measured the replacement service without a deletion or cloud transfer. It is not the final Windows scheduler timing.
+- That run passed functional assertions. Payments party first use was 1388.439 ms, wildcard 3.834 ms and Entry 984.523 ms. Entry exceeded the 650 ms threshold despite 11 repeated samples at p50 253.735 and p95 268.059 ms. On another restored synthetic copy startup expired the fixed December 10 Entry activity. The assertion requiring nonempty activity failed there. Subsequent copy profiles exclude Entry and cannot close this gate.
+- On a schema 23 copy before the covering index, upgrade/open took 257185 ms. First use was 15 ms for balances, 10 ms for Cash Flow and 3 ms for Sales Analysis. Payments party first use of 1051.334 ms still exceeded the release threshold, leading to the additional index. Only verified synthetic copies were used.
+
+### Final local candidate checkpoint
+
+Schema 23 with idx_payment_party_page, working tree based on 9a98cf7. The same bounded command above passed 91 tests (54 library, 7 backup retention, 3 isolation, 5 simplified ledger and 22 production integrity) with six exclusions as listed. The additional regression covers single versus split invoice allocation, quantity and spelling changes, returns, deletion, rollback, and rebuilding from v22. The migration crash/replay and rejected migration retry tests passed. The separate release-mode hisab_exports_and_pdf_parity integration target passed 6/6. Frontend 53/53. Git diff whitespace check passed.
+
+Final synthetic Darwin arm64 service measurements via release_gate_profile --ignored --exact --nocapture. HISAB_RELEASE_QA_COLD=1. Fresh copy from the generated 3M v22 source, HISAB_RELEASE_QA_ONLY=payments-party,payments-wildcard,analysis-review. Upgrade/open including migration safety snapshot took 188.587 s. The all-time assertions verified 100,000,000,000 paise sales, 25,000,000,000 paise incoming payments and 4,000,000,000 milli-units. The two products contained 100,000 and 1,900,000 single-line sales. On a separate fresh clone of the migrated database, HISAB_RELEASE_QA_ONLY=entry and HISAB_RELEASE_QA_NEW_ENTRY_WEEK=1 generated 70,000 synthetic activity entries over the current IST week after startup. Open took 20 ms. The earlier stale Entry assertion and its replacement fixture are both disclosed here.
+
+|Operation|First ms|Second ms or repeated p50 / p95 ms|
+|---|---:|---:|
+|Balances|10|3|
+|Cash Flow|4|1|
+|Sales Analysis|1|under 1|
+|Payments party|13.239|0.400 / 1.070|
+|Payments wildcard|2.279|0.103 / 0.119|
+|Entry|412.892|200.989 / 217.580|
+
+Both profiles passed. Repeated register samples n=11. Query plan on the migrated copy showed a customer_id seek via idx_payment_party_page and indexed note, item, reference and ID probes. These measurements exclude WebView rendering. They do not predict results for multi-line heavy ledgers, other hardware, or Windows. Timings for the earlier schema 22 backup do not certify schema 23 backup duration.
+
+**Latest package supersedes intermediate hashes.** Unsigned current-user Windows x64 Hisab_1.0.0_x64-setup.exe, 7,445,754 bytes, SHA-256 18eb4af46c722b56e9a0c289c892b37a6cec60c97c681457657b28f0e1fe34c8. Extracted executable SHA-256 ecc740927fd06142930abc5eccab5f428dd840009ef4508cc571ab41894e3a2a. Exact match after the NSIS bundle marker adjustment. Release held. No installed-app validation of this hash, no live cleanup failure popup, no native Windows acceptance, no cloud round trip and no final visual confirmation of the Indic note, legacy bank omission or multi-page return footer. No production installation, publication or CI claim.
+
+## 74. Windows 11 ARM UTM Playwright checkpoint, 25 December 2026
+
+The extracted §73 x64 application ran in an isolated Windows profile. Fresh profile HX74-30810-6729 passed schema 23 initialization, PIN rotation, nine route checks, filters and tab selection, required-field cancellation, customer creation, editing, expense and decimal sale checks. Receipt attachment confirmation timed out. Duplicate review, native downloads, attendance and wage checks did not pass in this run. The original runner expected browser downloads and ISO dates in attendance labels. This evidence does not count toward 3M repetitions.
+
+Windows runner HX76-328-26742 opened the original synthetic shortcut dataset read-only. It reported 2,973,972 transactions, a 5,368,152,064-byte database and 16.83 GB free before SQLite snapshot. Results recorded separately from fresh-profile checks. Release held.
+
+## 75. Direct Windows 3M QA testing, 25 December 2026
+
+The §74 scratch snapshot was interrupted at the user's request. A partial file may remain in the HX76 scratch directory. No snapshot was used for the following UI tests.
+
+The user authorized synthetic writes directly in the original Hisab 3M QA shortcut profile. Windows 11 ARM UTM ran the installed x64 executable (SHA-256 ad14981a00a725ce7e04ac081fba139a2782e806e9b39915f5fbacd26771d55e), which predates §73. The first direct Playwright run (HisabTest-955-26052, QA663622) reached round four. The Payments method filter, Profit & Loss, Cash Flow and Customer Balances each exceeded eight seconds at least once. Some requests overlapped after timeouts. Customer creation and notes edits succeeded. The register visibly contained three synthetic ₹125.50 receipts. Reusing identical PNG bytes retained proof1.png and showed a duplicate warning. The runner waited for a renamed file and failed to dismiss the dirty dialog, blocking later actions. Manual intervention was involved. This run was stopped and does not qualify as five passes. No historical deletion or restore was attempted.
+
+### Five-round retry on the installed app
+
+Windows evidence in `C:\Temp\HisabRetry-2467-21828\results.json` contains 165 UI cases, 162 passed and 3 failed. All 33 workflows were attempted five times. The retry recognized duplicate receipt reuse, checked the opening balance before confirming separate synthetic payments and allowed slower queries to finish. The three failures were payment method selection/reset timeouts in rounds 2–4 (60 s wait limit). Rounds 1 and 5 took 57.919 and 57.751 s. Payment reference lookup took 18.576, 8.721, 9.342, 8.083 and 9.161 s. Profit & Loss took 43.128, 37.222, 17.895, 16.010 and 23.617 s. Customer Balances took 1.185, 0.533, 0.656, 0.727 and 0.574 s. These are UI workflow times with possible overlap and caching, not isolated SQL measurements.
+
+Five passes each for unlock, Entry, Sales, direction filter, Payments, Analysis, eight analysis tabs, Customers, create customer, find/edit, receipt payment, decimal sale, PDF and Excel ledger exports, payment search, expense, payroll page, worker creation, attendance, wages, non-GST bill, GST invoice, Settings, Dashboard and sign out. Export checks cover file signatures and invoice amount assertions, not visual layout. Synthetic records remain. Full feature coverage, scheduled backup, restore, maintenance, cloud and §73 release validation cannot be inferred. The recovered JSON did not include final integrity status. A separate read-only query found 2,974,001 transactions.
+
+The separate SQLite read-only transaction reported a journal imbalance of zero paise across all journal lines. Foreign-key and structural integrity checks were still pending at this checkpoint. Release remains on hold.
+
+## 76. Hisab 1.0.1 Windows x64 packaging, 25 December 2026
+
+The owner requested publication with the three payment timeouts unresolved. The prior installed Windows 11 ARM UTM ledger returned zero foreign-key violations and zero net journal imbalance on 2,974,001 transactions. SQLite integrity_check was still running at 10:33 IST. Section 75 covers an earlier executable. No five-round 3M upgrade, restore or native Windows x64 acceptance of 1.0.1 has been established.
+
+TypeScript, Vite and 53 frontend tests passed. Tauri and cargo-xwin produced an unsigned NSIS installer. Debug symbol stripping and linker debug information emitted warnings. 7zz tested all eight archive entries and the extracted x64 GUI executable matched the release binary after the Tauri NSIS marker substitution.
+
+- Hisab_1.0.1_x64-setup.exe SHA-256 `fe6570a400086e458d2830c5a4387cf13350369d91c52f9160810b66cfa48503`
+- Installed payload SHA-256 `2b2537b80b542aa67f7a3befc8ad41d73d21f89d756da04aa3658a4514f19d59`
+
+GitHub DNS lookup failed during preparation. Packaging does not establish remote publication or automatic delivery.
+
+Release-mode macOS host tests passed 91/91 selected cases (54 library, 7 backup retention, 3 isolation/recovery, 5 simplified ledger, 22 production integrity). Six tests excluded for loopback or platform dependencies matched checked_range_retry, large_backup_streams, interrupted_and_corrupted_cloud, scheduled_cloud_sync_recovers, acceptance_automatic_maintenance_cloud and acceptance_single_instance. Isolation was fail-closed with in-memory secrets, 64 property cases and one test thread.

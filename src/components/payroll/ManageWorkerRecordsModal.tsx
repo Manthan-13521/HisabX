@@ -86,6 +86,7 @@ export function ManageWorkerRecordsModal({
       });
     },
     onSuccess: (res) => {
+      if (res.housekeepingWarning) toast.error(res.housekeepingWarning);
       toast.success(`Worker cleanup complete (${res.deletedTransactions} records removed)`);
       setPreview(null);
       onChanged();
