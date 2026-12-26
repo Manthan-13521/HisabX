@@ -1,10 +1,14 @@
 //! Copy only the bundled instructions, never ledger data or credentials.
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Write},
     path::Path,
 };
 const GUIDE: &[u8] = include_bytes!("../../skills/hisab-daily-entry/SKILL.md");
+// Recognize only the unedited guide shipped with Hisab 1.0.4.
+const V104_LEN: u64 = 3314;
+const V104_SHA256: &str = "cd7046a1337da7f536aeaf7cf6efda18ff740b045f5eccc6aa5a02c321eeaf26";
 const TARGETS: [(&str, &str); 3] = [
     ("Codex", ".agents/skills"),
     ("Claude Code", ".claude/skills"),
@@ -42,16 +46,22 @@ fn sync_one(home: &Path, root: &str, enable: bool) -> io::Result<()> {
     let file = dir.join("SKILL.md");
     match fs::symlink_metadata(&file) {
         Ok(m) => {
-            if linked(&m)
-                || !m.is_file()
-                || m.len() != GUIDE.len() as u64
-                || fs::read(&file)? != GUIDE
+            if linked(&m) || !m.is_file() || (m.len() != GUIDE.len() as u64 && m.len() != V104_LEN)
             {
+                return Err(io::Error::other("Different skill already exists"));
+            }
+            let existing = fs::read(&file)?;
+            let current = existing == GUIDE;
+            if !current && format!("{:x}", Sha256::digest(&existing)) != V104_SHA256 {
                 return Err(io::Error::other("Different skill already exists"));
             }
             if !enable {
                 fs::remove_file(file)?;
                 let _ = fs::remove_dir(dir);
+            } else if !current {
+                let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+                staged.write_all(GUIDE)?;
+                staged.persist(file).map_err(|e| e.error)?;
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -90,10 +100,12 @@ mod tests {
             }
         }
         let custom = p.join(".claude/skills/hisab-daily-entry/SKILL.md");
-        fs::write(&custom, "custom").unwrap();
+        let mut edited = GUIDE.to_vec();
+        edited[0] = b'!';
+        fs::write(&custom, &edited).unwrap();
         for enable in [true, false, false] {
             assert_eq!(sync(p, enable), vec!["Claude Code"]);
-            assert_eq!(fs::read(&custom).unwrap(), b"custom");
+            assert_eq!(fs::read(&custom).unwrap(), edited);
         }
         assert!(!p.join(".agents/skills/hisab-daily-entry/SKILL.md").exists());
         assert!(!p

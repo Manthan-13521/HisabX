@@ -4,8 +4,8 @@
   <p><strong>Business Made Simple.</strong></p>
 
   <p>
-    <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.4">
-      <img src="https://img.shields.io/badge/Version-v1.0.4--pilot-6366f1?style=flat-square" alt="Version v1.0.4" />
+    <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.5">
+      <img src="https://img.shields.io/badge/Version-v1.0.5--pilot-6366f1?style=flat-square" alt="Version v1.0.5" />
     </a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square" alt="Windows x64" />
     <img src="https://img.shields.io/badge/Storage-Offline--First%20SQLite-10b981?style=flat-square" alt="Offline-First" />
@@ -13,16 +13,16 @@
   </p>
 
   <p>
-    <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.4/Hisab_1.0.4_x64-setup.exe">
-      <img src="https://img.shields.io/badge/Download%20Hisab%20for%20Windows-7.10%20MB%20(.exe)-2563eb?style=for-the-badge&logo=windows&logoColor=white" alt="Download Hisab for Windows" />
+    <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.5/Hisab_1.0.5_x64-setup.exe">
+      <img src="https://img.shields.io/badge/Download%20Hisab%20for%20Windows-7.13%20MiB%20(.exe)-2563eb?style=for-the-badge&logo=windows&logoColor=white" alt="Download Hisab for Windows" />
     </a>
   </p>
   <p>
     <sub>
-      <strong>7.10 MiB</strong> · Controlled-Pilot Prerelease · Windows 10/11 (64-bit) Installer<br />
+      <strong>7.13 MiB</strong> · Controlled-Pilot Prerelease · Windows 10/11 (64-bit) Installer<br />
       No Git, Rust, Node.js, PowerShell, or coding tools required ·
-      <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.4/Hisab_1.0.4_x64-setup.exe.sha256">SHA-256 Checksum</a> ·
-      <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.4">Release Notes</a>
+      <a href="https://github.com/Manthan-13521/HisabX/releases/download/v1.0.5/Hisab_1.0.5_x64-setup.exe.sha256">SHA-256 Checksum</a> ·
+      <a href="https://github.com/Manthan-13521/HisabX/releases/tag/v1.0.5">Release Notes</a>
     </sub>
   </p>
 </div>
@@ -68,26 +68,26 @@
 
 No programming tools or technical setup are required:
 
-1. **Click [Download Hisab for Windows](https://github.com/Manthan-13521/HisabX/releases/download/v1.0.4/Hisab_1.0.4_x64-setup.exe)** above.
-2. **Open the downloaded installer** (`Hisab_1.0.4_x64-setup.exe`).
+1. **Click [Download Hisab for Windows](https://github.com/Manthan-13521/HisabX/releases/download/v1.0.5/Hisab_1.0.5_x64-setup.exe)** above.
+2. **Open the downloaded installer** (`Hisab_1.0.5_x64-setup.exe`).
 3. Click **Install**. On a new PC, setup uses your Windows account, adds desktop and Start menu shortcuts and opens Hisab automatically.
 
 If you already have Hisab, back up your data and close the app before upgrading. Setup may ask how to update the existing installation. Windows security checks and WebView2 setup may appear separately.
 
-**Keep the pre-upgrade backup.** Version 1.0.4 upgrades the database to schema 24. Earlier versions cannot open that database.
+**Keep the pre-upgrade backup.** Versions 1.0.4 and 1.0.5 use schema 24. Versions before 1.0.4 cannot open that database.
 
 ### Optional daily entry with an AI assistant
 
-Go to **Business Settings → Security → Install AI skill** once. Restart Codex, Claude Code or Antigravity under the same Windows account. For an assistant on another device, give it [SKILL.md](skills/hisab-daily-entry/SKILL.md) separately. The skill contains instructions only. You control screen access and which sheets you share. Use **Remove skill** in the same panel before uninstalling Hisab if you want to remove the instructions.
+Go to **Business Settings → Security → Install AI skill** on first use or after updating. This refreshes unchanged 1.0.4 copies and preserves your edits. Restart Codex, Claude Code or Antigravity under the same Windows account. For an assistant on another device, give it [SKILL.md](skills/hisab-daily-entry/SKILL.md) separately. The skill contains instructions only. You control screen access and which sheets you share. Use **Remove skill** in the same panel before uninstalling Hisab if you want to remove the instructions.
 
-Ask the assistant to enter a dated sheet with each customer's name and five-digit ID. Choose Review or Automatic. Unclear or duplicate rows should pause the batch. Check saved transactions in **Entry → Today**. Review is recommended for the first sheet.
+Provide a dated sheet with customer names and preferably five-digit IDs. With a matching ID, minor name variations are fine. Without an ID, only a unique exact name qualifies. Automatic mode uses cash for a blank payment method. Review mode shows proposed cash and customer matches for approval before saving. Unclear or duplicate rows should pause the batch. Check saved transactions in **Entry → Today**. Review is recommended for the first sheet.
 
 ### System Requirements & Controlled-Pilot Notice
 
 - **Supported OS:** Windows 10 or Windows 11 (64-bit / x64). Edge WebView2 Runtime is built into modern Windows.
-- **Installer Checksum (SHA-256):** Always verify against [Hisab_1.0.4_x64-setup.exe.sha256](https://github.com/Manthan-13521/HisabX/releases/download/v1.0.4/Hisab_1.0.4_x64-setup.exe.sha256) on the `v1.0.4` release (`9d8ff333c817a010e45a4024eadde670891ff1a29c2342a62f413169eeecb5dd`).
-- **Unsigned Installer Warning:** This `v1.0.4` installer is currently unsigned (Authenticode code signing is an external release step). Windows SmartScreen may show *"Windows protected your PC"*. Verify the file SHA-256 matches the checksum above, then click **More info -> Run anyway**.
-- **Controlled-Pilot Prerelease Status:** Earlier builds were exercised under Windows 11 ARM x64 emulation. Windows acceptance of 1.0.4, live assistant operation and Authenticode signing remain pending.
+- **Installer Checksum (SHA-256):** Always verify against [Hisab_1.0.5_x64-setup.exe.sha256](https://github.com/Manthan-13521/HisabX/releases/download/v1.0.5/Hisab_1.0.5_x64-setup.exe.sha256) on the `v1.0.5` release (`b8f02e65fe5aaffb777450a925cee6ab915af5ad9874e51dd9295ee9658c4750`).
+- **Unsigned Installer Warning:** This `v1.0.5` installer is currently unsigned (Authenticode code signing is an external release step). Windows SmartScreen may show *"Windows protected your PC"*. Verify the file SHA-256 matches the checksum above, then click **More info -> Run anyway**.
+- **Controlled-Pilot Prerelease Status:** Earlier builds were exercised under Windows 11 ARM x64 emulation. Windows acceptance of 1.0.5, live assistant operation and Authenticode signing remain pending.
 
 ---
 
