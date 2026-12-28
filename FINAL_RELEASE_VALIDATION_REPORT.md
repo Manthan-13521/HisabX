@@ -2619,3 +2619,22 @@ cargo test --manifest-path src-tauri/Cargo.toml --release --locked --offline --t
 - Production frontend build passed. Vitest passed 63/63. Rust passed 105/105 plus 10/10 selected regressions. No failing property seeds.
 - Cargo Mutants on a disposable copy ran the release baseline for `cash_methods_net` and `same_amount_payments`. It caught both selected mutations, removal of the outgoing minus sign and inversion of the duplicate candidate check. Zero survived, timed out or were unviable. No equivalent or untested cases in this sample. Other mutations were outside scope.
 - The Vitest portion of the integrity command passed. Playwright could not launch Chromium in this macOS sandbox (Mach bootstrap failure). WebKit also stopped before test execution. Browser workflows, Windows ARM VM and native x64 acceptance, installed builds and 3M performance remain unverified for this change. No release was made.
+
+## 87. Windows 11 ARM UTM verification, 28 December 2026
+
+Tested local revision 7b944af on Windows 11 ARM in UTM. Playwright controlled the actual WebView2 UI of the extracted x64 NSIS payload. SHA-256 745cef2ad254d52facf3a154e92b44f0864ff76402c2305c91c452f02b0686c1 matched in the guest. Synthetic Run105598894, PID 2304, used a separate temporary profile. The runner checked a fresh database and configured only its temporary login before rotating the password through the UI.
+
+- PASS. FY 2026–27 cash received ₹2,20,000 less two separate ₹10,000 payments given. Overview, net cash and CASH method each showed ₹2,00,000.
+- PASS. A ₹100 sale followed by two ₹100 UPI payments required no duplicate confirmation. An additional ₹100 payment with proof saved. Reusing its PNG for the same customer required confirmation and saved once. Four ₹100 payments persisted.
+- PASS. Linked ₹5,000 sale opened at ₹5,000. Manual GST showed ₹5,900 and a mismatch warning. Non-GST returned to ₹5,000.
+- PASS. Read-only database checks returned the expected closing balance of −19,530,000 paise, zero journal imbalance, integrity ok and no foreign-key errors. No browser errors recorded.
+- Earlier runs stopped on navigation and an unsuccessful sample attachment. Selected Business Overview before the FY control and used a fresh 128×128 PNG in the completed run. All entries used 28 December. No installer upgrade, PDF generation, native AMD64, regular or 3M profile was tested in this run.
+
+## 88. Hisab 1.0.6 invoice print acceptance, 28 December 2026
+
+Based on 7b944af. The previous print CSS forced the invoice to 210 mm before margins. The notification container also lacked the print exclusion. The revised styles use the printable width and allow page flow past the viewport. No change to posted amounts, authentication, database schema or input handlers.
+
+- Frontend production build and 63 Vitest cases passed. Built the unsigned x64 NSIS installer with cargo-xwin. The installer checksum and 7zz archive test passed. The extracted executable SHA-256 f997e538c620f073d07389c20c4b012ee1671ec6976d724ab4c0761ddc03aa07 matched in the guest.
+- Windows 11 ARM UTM, isolated Run17109489, PID 9540. Playwright linked a synthetic Campaign Electricals ₹100 sale and verified the load notification was visible. Printed via WebView2 Page.printToPDF with 0.45 inch margins. A4 portrait, US Letter portrait and A4 landscape each produced one page with the bill header, four ₹100.00 amounts including the full grand total and no notification. The rightmost text ended 49.9 points inside A4 portrait. Also visually inspected the rendered portrait page. An earlier pre-release capture occurred before the sale painted. The final run waited for the actual linked amount and notification.
+- Five single clicks on 7 separated by AC each showed 7 after 800 ms. Each multiplication by 8 returned 56. Sequential typing produced TEST NOTE in the customer draft. These tests use direct WebView input. No cause established for intermittent remote-input behavior.
+- These checks did not operate the Microsoft Print to PDF dialog or a physical printer, run the separate browser spec, upgrade an existing install or exercise native x64 hardware. No production data was used.

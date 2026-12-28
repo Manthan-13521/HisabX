@@ -20,6 +20,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     <QueryClientProvider client={queryClient}>
       <App />
       <Toaster
+        containerClassName="no-print"
         position="top-right"
         toastOptions={{
           style: {

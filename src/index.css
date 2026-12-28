@@ -199,9 +199,27 @@ details.settings-disclosure:not([open])::details-content {
     padding: 0 !important;
     overflow: visible !important;
   }
+  /* Let the page flow past the viewport and use the printer's available width. */
+  #root *:has(#a4-invoice) {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    margin: 0 !important;
+  }
   #a4-invoice {
     box-shadow: none !important;
     margin: 0 !important;
-    width: 210mm !important;
+    box-sizing: border-box;
+    width: 100% !important;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  #a4-invoice tr,
+  #a4-invoice > div {
+    break-inside: avoid;
+  }
+  #a4-invoice :is(th, td).text-right {
+    padding-left: 0.5em;
+    overflow-wrap: normal;
   }
 }

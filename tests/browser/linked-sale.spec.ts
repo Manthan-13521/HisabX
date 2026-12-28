@@ -35,6 +35,20 @@ test("linking an untaxed sale keeps its total until GST is explicitly chosen", a
   await page.getByRole("button", { name: "Unlock Hisab Vault" }).click();
   await page.getByLabel("Link existing sale transaction").selectOption("sale-5000");
   await expect(page.getByText(/Grand Total:/)).toContainText("₹5,000.00");
+  const toast = page.getByText("Loaded sale transaction details for linked invoice");
+  await expect(toast).toBeVisible();
+  await page.emulateMedia({ media: "print" });
+  await expect(toast).toBeHidden();
+  for (const width of [690, 960]) {
+    await page.setViewportSize({ width, height: 900 });
+    const invoice = page.locator("#a4-invoice");
+    await expect(invoice).toBeVisible();
+    const right = await invoice.evaluate(el => Math.max(...Array.from(
+      el.querySelectorAll("div, th, td"), node => node.getBoundingClientRect().right
+    )));
+    expect(right).toBeLessThanOrEqual(width);
+  }
+  await page.emulateMedia({ media: "screen" });
   await page.getByRole("button", { name: "GST Tax Invoice" }).click();
   await expect(page.getByText(/Grand Total:/)).toContainText("₹5,900.00");
   await expect(page.getByText(/differs from the recorded sale/)).toBeVisible();
