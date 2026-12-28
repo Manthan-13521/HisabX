@@ -750,10 +750,12 @@ pub fn find_duplicate_payment_candidates_excluding(
              CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
              WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
                AND t.reference_no != '' AND LOWER(t.reference_no) = LOWER(?1)
+               AND t.customer_id = ?2 AND t.category = 'PAYMENT'
+               AND t.id IS NOT ?3
              LIMIT 6",
         )?;
         for r in st
-            .query_map([ref_trimmed], |r| {
+            .query_map(params![ref_trimmed, customer_id, excl], |r| {
                 Ok(DuplicatePaymentCandidate {
                     tx_id: r.get(0)?,
                     customer_id: r.get(1)?,
@@ -765,43 +767,9 @@ pub fn find_duplicate_payment_candidates_excluding(
                     match_reason: "Exact UTR / Reference No. match".into(),
                 })
             })?
-            .flatten()
         {
-            if excl == Some(r.tx_id.as_str()) {
-                continue;
-            }
+            let r = r?;
             has_exact_utr_match = true;
-            candidates.push(r);
-        }
-    }
-
-    let mut st2 = conn.prepare(
-        "SELECT t.id, t.customer_id, c.name, t.tx_date, t.amount_paise, t.payment_method, t.reference_no
-         FROM transactions t INDEXED BY idx_tx_duplicate_party_date_amount
-         CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
-         WHERE t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
-           AND t.customer_id = ?1 AND t.amount_paise = ?2 AND t.tx_date = ?3
-         LIMIT 6",
-    )?;
-    for r in st2
-        .query_map(params![customer_id, amount_paise, tx_date], |r| {
-            Ok(DuplicatePaymentCandidate {
-                tx_id: r.get(0)?,
-                customer_id: r.get(1)?,
-                customer_name: r.get(2)?,
-                tx_date: r.get(3)?,
-                amount_paise: r.get(4)?,
-                payment_method: r.get(5)?,
-                reference_no: r.get(6)?,
-                match_reason: "Same party, amount & date".into(),
-            })
-        })?
-        .flatten()
-    {
-        if excl == Some(r.tx_id.as_str()) {
-            continue;
-        }
-        if !candidates.iter().any(|c| c.tx_id == r.tx_id) {
             candidates.push(r);
         }
     }
@@ -822,10 +790,12 @@ pub fn find_duplicate_payment_candidates_excluding(
                  ON t.receipt_attachment_id = r.attachment_id
              CROSS JOIN customers c INDEXED BY sqlite_autoindex_customers_1 ON c.id = t.customer_id
              WHERE t.is_reversed = 0 AND t.receipt_attachment_id IS NOT NULL
+               AND t.doc_kind != 'REVERSAL' AND t.customer_id = ?2 AND t.id IS NOT ?3
+               AND (t.category = 'PAYMENT' OR (t.category = 'SALE' AND t.paid_amount_paise > 0))
              LIMIT 6",
         )?;
         for r in st3
-            .query_map([aid], |r| {
+            .query_map(params![aid, customer_id, excl], |r| {
                 Ok(DuplicatePaymentCandidate {
                     tx_id: r.get(0)?,
                     customer_id: r.get(1)?,
@@ -837,20 +807,21 @@ pub fn find_duplicate_payment_candidates_excluding(
                     match_reason: "Same attachment receipt".into(),
                 })
             })?
-            .flatten()
         {
-            if excl == Some(r.tx_id.as_str()) {
-                continue;
-            }
+            let r = r?;
             if !candidates.iter().any(|c| c.tx_id == r.tx_id) {
                 candidates.push(r);
             }
         }
     }
 
-    let fp = compute_payment_fingerprint(customer_id, amount_paise, tx_date, ref_trimmed);
-    let now_str = Utc::now().to_rfc3339();
-    let historical_fingerprint_match = has_historical_payment_fingerprint(conn, &fp, &now_str)?;
+    // A fingerprint with no reference would only match customer, date and amount.
+    let historical_fingerprint_match = if ref_trimmed.is_empty() {
+        false
+    } else {
+        let fp = compute_payment_fingerprint(customer_id, amount_paise, tx_date, ref_trimmed);
+        has_historical_payment_fingerprint(conn, &fp, &Utc::now().to_rfc3339())?
+    };
 
     Ok(DuplicatePaymentCheckResult {
         has_potential_duplicate: !candidates.is_empty() || historical_fingerprint_match,

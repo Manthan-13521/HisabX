@@ -1,3 +1,4 @@
+import { CGST_SGST_PRESETS, IGST_PRESETS, inferTaxPctString, pctToBps } from "../../lib/saleTax";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Paperclip, Plus, Trash2 } from "lucide-react";
@@ -39,8 +40,6 @@ export const STANDARD_UNIT_OPTIONS = [
   "Pair",
 ] as const;
 
-const CGST_SGST_PRESETS = ["0", "1.5", "2.5", "6", "9", "14"] as const;
-const IGST_PRESETS = ["0", "3", "5", "12", "18", "28"] as const;
 const GST_STORAGE_KEY = "hisab:last_sale_gst_rates";
 
 interface SavedGstRates {
@@ -77,12 +76,6 @@ function persistGstRates(rates: SavedGstRates) {
   } catch {
     // ignore storage errors
   }
-}
-
-function pctToBps(pctStr: string): number {
-  const n = Number(pctStr);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.min(10_000, Math.round(n * 100));
 }
 
 interface DraftSaleLine {
@@ -199,23 +192,6 @@ function paiseToInputStr(paise: number): string {
 function milliToQtyStr(milli: number): string {
   if (!milli) return "1";
   return (milli / 1000).toFixed(3).replace(/\.?0+$/, "");
-}
-
-function inferTaxPctString(taxPaise: number, taxableBasePaise: number, presets: readonly string[]): string {
-  if (taxPaise <= 0 || taxableBasePaise <= 0) return "0";
-  for (const preset of presets) {
-    if (calcTaxPaise(taxableBasePaise, pctToBps(preset)) === taxPaise) {
-      return preset;
-    }
-  }
-  const approxBps = Math.round((taxPaise * 10_000) / taxableBasePaise);
-  for (const delta of [0, -1, 1]) {
-    const candidate = Math.max(0, Math.min(10_000, approxBps + delta));
-    if (calcTaxPaise(taxableBasePaise, candidate) === taxPaise) {
-      return (candidate / 100).toFixed(2).replace(/\.?0+$/, "");
-    }
-  }
-  return ((taxPaise * 100) / taxableBasePaise).toFixed(2).replace(/\.?0+$/, "");
 }
 
 interface SaleTransactionModalProps {

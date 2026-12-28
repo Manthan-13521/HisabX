@@ -147,7 +147,6 @@ struct PeriodOracle {
     sales_ids: Vec<String>,
     payment_ids: Vec<String>,
     ledger_ids: Vec<String>,
-    document_amounts: Vec<i64>,
 }
 
 fn financial_cases() -> ProptestConfig {
@@ -164,14 +163,6 @@ fn compare_ids(actual: Vec<String>, expected: &[String]) -> TestCaseResult {
     expected.sort_unstable();
     actual.sort_unstable();
     prop_assert_eq!(actual, expected);
-    Ok(())
-}
-
-fn expect_payment_confirmation<T>(result: Result<T, AppError>) -> TestCaseResult {
-    prop_assert!(matches!(
-        result,
-        Err(AppError::Conflict(message)) if message.contains("Same party, amount & date")
-    ));
     Ok(())
 }
 
@@ -534,7 +525,7 @@ proptest! {
         let mut stored_transactions = 0;
         for (i, (qty, price, unit_cost, ancillary, kind, new_year)) in entries.into_iter().enumerate() {
             let [prior, current] = &mut periods;
-            let (period, alternate) = if new_year { (current, prior) } else { (prior, current) };
+            let period = if new_year { current } else { prior };
             let date = if new_year { DATE } else { PRIOR_DAY };
             let alternate_date = if new_year { PRIOR_DAY } else { DATE };
             let key = format!("integrity-entry-{i}");
@@ -617,7 +608,6 @@ proptest! {
                         period.sales_ids.push(posted.tx_id.clone());
                         if paid > 0 { period.payment_ids.push(posted.tx_id.clone()); }
                         period.ledger_ids.push(posted.tx_id);
-                        period.document_amounts.push(total);
                         if is_purchase || is_return {
                             period.received += total;
                             period.disbursements += paid;
@@ -642,31 +632,22 @@ proptest! {
                     let record = if kind >= 8 {
                         let mut original = payment(&party, &key, price + 17, !incoming);
                         original.date = Some(alternate_date.into());
-                        if alternate.document_amounts.contains(&original.amount_paise) {
-                            expect_payment_confirmation(create_payment(&mut db, original.clone()))?;
-                            original.allow_duplicate = true;
-                        }
+
                         let (original, fresh) = create_payment(&mut db, original).unwrap();
                         prop_assert!(fresh);
-                        let mut edit = UpdatePaymentInput {
+                        let edit = UpdatePaymentInput {
                             tx_id: original.id, expected_revision: original.revision,
                             customer_id: party.clone(), payment_type: input.payment_type.clone(),
                             payment_method: input.payment_method.clone(), amount_paise: price,
                             reference_no: input.reference_no.clone(), date: Some(date.into()),
                             notes: None, receipt_attachment_id: None, allow_duplicate: false,
                         };
-                        if period.document_amounts.contains(&price) {
-                            expect_payment_confirmation(update_payment(&mut db, edit.clone()))?;
-                            edit.allow_duplicate = true;
-                        }
+
                         let updated = update_payment(&mut db, edit.clone()).unwrap();
                         prop_assert!(update_payment(&mut db, edit).is_err());
                         updated
                     } else {
-                        if period.document_amounts.contains(&price) {
-                            expect_payment_confirmation(create_payment(&mut db, input.clone()))?;
-                            input.allow_duplicate = true;
-                        }
+
                         let (record, fresh) = create_payment(&mut db, input.clone()).unwrap();
                         prop_assert!(fresh);
                         record
@@ -677,7 +658,6 @@ proptest! {
                     prop_assert_eq!(&replay.id, &record.id);
                     period.payment_ids.push(record.id.clone());
                     period.ledger_ids.push(record.id);
-                    period.document_amounts.push(price);
                     if incoming {
                         due -= price;
                         period.receipts += price;
@@ -812,6 +792,7 @@ fn check_period(
         expected.revenue - expected.cost - expected.expenses
     );
     prop_assert_eq!(analysis.cash_flow.net_cash_flow_paise, cash);
+    prop_assert_eq!(analysis.cash_flow.methods_breakdown.iter().map(|m| m.total_paise).sum::<i64>(), cash);
     Ok(())
 }
 
@@ -1046,6 +1027,7 @@ proptest! {
                 prop_assert_eq!(analysis.profit_and_loss.uncosted_lines_count, uncosted);
                 prop_assert_eq!(analysis.profit_and_loss.has_complete_cost_data, uncosted == 0);
                 prop_assert_eq!(analysis.cash_flow.net_cash_flow_paise, cash);
+                prop_assert_eq!(analysis.cash_flow.methods_breakdown.iter().map(|m| m.total_paise).sum::<i64>(), cash);
                 prop_assert_eq!(sales.sent_total_paise + sales.historical_sent_total_paise, revenue);
                 prop_assert_eq!(payments.summary.total_receipts_paise + payments.summary.historical_receipts_paise, cash);
             }
@@ -1571,4 +1553,90 @@ fn customer_codes_survive_migration_edits_and_exact_lookup() {
         [&code], |r| r.get::<_,bool>(0)).unwrap());
     assert!(db::verify_foreign_keys(&conn).unwrap());
     db::verify_db_integrity(&conn).unwrap();
+}
+
+#[test]
+fn cash_methods_net_outgoing_and_incoming_in_the_same_fiscal_year() {
+    let (mut db, party) = financial_fixture();
+    for (key, amount, incoming, day) in [
+        ("cash-in-first", 10_000_000, true, "2026-04-01"),
+        ("cash-in-second", 12_000_000, true, "2026-12-26"),
+        ("cash-out-first", 1_000_000, false, "2026-12-25"),
+        ("cash-out-second", 1_000_000, false, "2027-03-31"),
+        ("out-of-period", 75, false, "2027-04-01"),
+    ] {
+        let mut p = payment(&party, key, amount, incoming);
+        p.date = Some(day.into());
+        p.payment_method = "cash".into();
+        create_payment(&mut db, p).unwrap();
+    }
+    let cf = get_cash_flow(&db, Some(DATE), Some("2027-03-31")).unwrap();
+    assert_eq!(cf.net_cash_flow_paise, 20_000_000);
+    assert_eq!(cf.methods_breakdown.len(), 1);
+    assert_eq!(cf.methods_breakdown[0].method, "cash");
+    assert_eq!(cf.methods_breakdown[0].total_paise, 20_000_000);
+
+    let mut purchase = sale(&party, "inline-purchase", 1000, 50000, 0);
+    purchase.sale_type = "purchase".into();
+    purchase.paid_amount_paise = 12345;
+    purchase.payment_method = Some("upi".into());
+    post_sale(&mut db, purchase).unwrap();
+    let cf = get_cash_flow(&db, None, None).unwrap();
+    assert_eq!(cf.methods_breakdown[1].method, "upi");
+    assert_eq!(cf.methods_breakdown[1].total_paise, -12345);
+    assert_eq!(cf.methods_breakdown.iter().map(|m| m.total_paise).sum::<i64>(), cf.net_cash_flow_paise);
+}
+
+#[test]
+fn same_amount_payments_need_matching_proof_for_the_same_customer() {
+    let (mut db, party) = financial_fixture();
+    let other = synthetic_party(&mut db, "Other party");
+    let mut bill = sale(&party, "sale-100", 1000, 10_000, 0);
+    bill.reference_no = "BILL-100".into();
+    post_sale(&mut db, bill).unwrap();
+    let mut p = payment(&party, "upi-first", 10_000, true);
+    p.payment_method = "upi".into();
+    p.reference_no.clear();
+    create_payment(&mut db, p.clone()).unwrap();
+    assert_eq!(get_customer_detail(&db, &party).unwrap().customer.current_due_paise, 0);
+    p.idempotency_key = "upi-second".into();
+    create_payment(&mut db, p.clone()).unwrap();
+    p.reference_no = "BILL-100".into();
+    p.idempotency_key = "upi-with-ref".into();
+    create_payment(&mut db, p.clone()).unwrap();
+    p.reference_no = " bill-100 ".into();
+    p.amount_paise = 900;
+    p.idempotency_key = "upi-another-party".into();
+    p.customer_id = other;
+    create_payment(&mut db, p.clone()).unwrap();
+    p.customer_id = party.clone();
+    p.idempotency_key = "upi-confirmed".into();
+    assert!(matches!(create_payment(&mut db, p.clone()), Err(AppError::Conflict(_))));
+    assert_eq!(get_customer_detail(&db, &party).unwrap().customer.current_due_paise, -20_000);
+    p.allow_duplicate = true;
+    assert!(create_payment(&mut db, p.clone()).unwrap().1);
+    assert!(!create_payment(&mut db, p).unwrap().1);
+    assert_eq!(get_customer_detail(&db, &party).unwrap().customer.current_due_paise, -20_900);
+    db::verify_db_integrity(&db).unwrap();
+}
+
+#[test]
+fn archived_outgoing_cash_stays_negative_without_a_false_duplicate() {
+    let (_dir, paths, mut conn, party) = isolated_db();
+    let account = authorize_cleanup_fixture(&conn);
+    let mut p = payment(&party, "historic-payment", 1200, false);
+    p.date = Some(HISTORICAL_DAY.into());
+    p.payment_method = "cash".into();
+    p.reference_no.clear();
+    create_payment(&mut conn, p).unwrap();
+    cleanup_party(&mut conn, &paths, &account, &party, "DELETE_CUSTOMER_BEFORE_DATE", Some(CUTOFF_DAY));
+    let cf = get_cash_flow(&conn, Some(HISTORICAL_DAY), Some(HISTORICAL_DAY)).unwrap();
+    assert_eq!(cf.net_cash_flow_paise, -1200);
+    assert_eq!(cf.methods_breakdown.len(), 1);
+    assert_eq!(cf.methods_breakdown[0].method, "cash");
+    assert_eq!(cf.methods_breakdown[0].total_paise, -1200);
+    let duplicate = hisab_desktop_lib::storage::find_duplicate_payment_candidates(
+        &conn, &party, 1200, HISTORICAL_DAY, "", None,
+    ).unwrap();
+    assert!(!duplicate.has_potential_duplicate);
 }

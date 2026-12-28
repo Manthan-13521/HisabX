@@ -360,7 +360,7 @@ fn duplicate_attachment_dhash_duplicate_payment_and_statutory_policy() {
     assert_eq!(hits_sim.len(), 1);
     assert_eq!(hits_sim[0].match_kind, "SIMILAR_IMAGE");
 
-    // Duplicate payment check (UTR + same party/amount/date)
+    // Duplicate payment check (same customer, UTR and proof)
     let cust = create_customer(
         &mut conn,
         CreateCustomerInput {
@@ -1216,6 +1216,9 @@ fn schema_v6_upgrade_preserves_payments_and_indexes_duplicate_queries() {
         notes: None, receipt_attachment_id: None, idempotency_key: "qa-idx-pay-first".into(), allow_duplicate: false,
     }).unwrap();
     // Remove the relevant newer artifacts before replaying the version 6 upgrade.
+    conn.execute_batch(include_str!("fixtures/drop_v23_product_analysis.sql")).unwrap();
+    conn.execute_batch(include_str!("fixtures/drop_v22_financial_daily_totals.sql")).unwrap();
+    conn.execute_batch(include_str!("fixtures/drop_v20_search_projections.sql")).unwrap();
     conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql")).unwrap();
     conn.execute_batch("DROP TRIGGER payment_rollup_insert;
         DROP TRIGGER payment_rollup_delete; DROP TRIGGER payment_rollup_update;
@@ -1229,7 +1232,7 @@ fn schema_v6_upgrade_preserves_payments_and_indexes_duplicate_queries() {
     let by_reference = find_duplicate_payment_candidates(&conn, &party.id, 1, "2024-03-31", "qa-index-utr", None).unwrap();
     assert!(by_reference.has_exact_utr_match);
     let by_party = find_duplicate_payment_candidates(&conn, &party.id, 99100, "2024-03-31", "", None).unwrap();
-    assert!(by_party.has_potential_duplicate);
+    assert!(!by_party.has_potential_duplicate, "Amount and date alone are not a receipt");
     let plan: String = conn.query_row("EXPLAIN QUERY PLAN SELECT id FROM transactions
         WHERE is_reversed=0 AND doc_kind != 'REVERSAL' AND customer_id='synthetic' AND tx_date='2024-03-31' AND amount_paise=99100", [], |row| row.get(3)).unwrap();
     assert!(plan.contains("idx_tx_duplicate_party_date_amount"), "unexpected lookup plan: {plan}");

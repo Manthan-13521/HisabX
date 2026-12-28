@@ -1,3 +1,4 @@
+import { CGST_SGST_PRESETS, IGST_PRESETS, inferTaxPctString } from "../lib/saleTax";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import { useRef, useEffect, useMemo, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
@@ -99,6 +100,7 @@ export function InvoicePage() {
   const [saleTerm, setSaleTerm] = useState("");
   const saleSearch = useDebouncedValue(saleTerm.trim(), 200);
   const [linkedRevision, setLinkedRevision] = useState<number | null>(null);
+  const [linkedTotal, setLinkedTotal] = useState<number | null>(null);
   const [linkError, setLinkError] = useState("");
   const request = useRef(0);
   const { data: salesData, error: salesError } = useQuery({
@@ -133,6 +135,14 @@ export function InvoicePage() {
     request.current++;
     setLinkedSaleId(null);
     setLinkedRevision(null);
+    setLinkedTotal(null);
+    if (linkedSaleId) {
+      setIsGstInvoice(true);
+      setGstMode("intra");
+      setCgstPct("9");
+      setSgstPct("9");
+      setIgstPct("18");
+    }
     setLinkError("");
     setCustomerId("");
     setCustName("");
@@ -155,6 +165,15 @@ export function InvoicePage() {
       const tx = await ipc.invoiceSale(saleId);
       const cd = await ipc.getCustomerDetail(tx.customerId);
       if (request.current !== ticket) return;
+      // Sales store the posted tax amounts, not the original percentage strings.
+      const taxable = tx.subtotalPaise + tx.transportationCostPaise;
+      const taxed = tx.cgstPaise + tx.sgstPaise + tx.igstPaise > 0;
+      setIsGstInvoice(taxed);
+      setGstMode(tx.igstPaise > 0 ? "inter" : "intra");
+      setCgstPct(taxed ? inferTaxPctString(tx.cgstPaise, taxable, CGST_SGST_PRESETS) : "9");
+      setSgstPct(taxed ? inferTaxPctString(tx.sgstPaise, taxable, CGST_SGST_PRESETS) : "9");
+      setIgstPct(taxed ? inferTaxPctString(tx.igstPaise, taxable, IGST_PRESETS) : "18");
+      setLinkedTotal(tx.amountPaise);
       setLinkedRevision(tx.revision);
       setInvoiceDate(tx.txDate);
       handleSelectCustomer(cd.customer);
@@ -605,6 +624,12 @@ export function InvoicePage() {
               </div>
             )}
 
+            {linkedTotal !== null && totals.grandTotal !== linkedTotal && (
+              <p role="alert" className="text-sm text-amber-600">
+                Invoice total {formatRupees(totals.grandTotal)} differs from the recorded sale of {formatRupees(linkedTotal)}.
+                Check the tax settings. Issuing this invoice will leave the sale balance unchanged.
+              </p>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label htmlFor="inv-disc" className="block text-xs text-muted mb-1">

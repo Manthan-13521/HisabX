@@ -55,7 +55,8 @@ export function PaymentTransactionModal({
   const [receiptId, setReceiptId] = useState<string | undefined>(undefined);
   const [receiptName, setReceiptName] = useState("");
   const [keepOriginalReceipt, setKeepOriginalReceipt] = useState(false);
-  const [dupAttNotice, setDupAttNotice] = useState<string | null>(null);
+  const uploadVersion = useRef(0);
+  const [uploading, setUploading] = useState(false);
   const [duplicateReview, setDuplicateReview] = useState<{
     draftKey: string;
     warning: DuplicatePaymentCheckResult;
@@ -77,6 +78,9 @@ export function PaymentTransactionModal({
   const dupPayWarning = duplicateReview?.draftKey === draftKey ? duplicateReview.warning : null;
 
   useEffect(() => {
+    // A receipt uploaded for a closed draft must never attach to a new one.
+    uploadVersion.current++;
+    setUploading(false);
     if (!open) return;
     if (editingTransaction) {
       setCustomerId(editingTransaction.customerId);
@@ -93,7 +97,6 @@ export function PaymentTransactionModal({
       setReceiptId(editingTransaction.receiptAttachmentId || undefined);
       setReceiptName(editingTransaction.receiptAttachmentId ? "Existing receipt attached" : "");
       setKeepOriginalReceipt(false);
-      setDupAttNotice(null);
       setDuplicateReview(null);
       lastAttempt.current = null;
       return;
@@ -108,7 +111,6 @@ export function PaymentTransactionModal({
     setReceiptId(undefined);
     setReceiptName("");
     setKeepOriginalReceipt(false);
-    setDupAttNotice(null);
     setDuplicateReview(null);
     lastAttempt.current = null;
   }, [open, fixedCustomer?.id, initialType, editingTransaction]);
@@ -164,31 +166,25 @@ export function PaymentTransactionModal({
   });
 
   const handleUploadReceipt = async (file: File) => {
+    const version = ++uploadVersion.current;
+    setUploading(true);
     try {
       const b64 = await fileToBase64(file);
-      const dupHits = await ipc.checkAttachmentDuplicates(b64).catch(() => []);
-      if (dupHits.length > 0) {
-        const hit = dupHits[0];
-        setDupAttNotice(
-          hit.matchKind === "EXACT_SHA256"
-            ? `Identical file already stored (${hit.originalFilename}); reusing single physical copy.`
-            : `Visually similar image detected (${hit.originalFilename}, distance ${hit.hammingDistance}). Verify this is not a duplicate payment screenshot.`,
-        );
-      } else {
-        setDupAttNotice(null);
-      }
       const att = await ipc.storeAttachmentBase64(file.name, b64, keepOriginalReceipt);
+      if (version !== uploadVersion.current) return;
       setReceiptId(att.id);
       setReceiptName(att.originalFilename);
       toast.success(`Attached ${att.originalFilename}`);
     } catch (err) {
-      toast.error(parseIpcError(err));
+      if (version === uploadVersion.current) toast.error(parseIpcError(err));
+    } finally {
+      if (version === uploadVersion.current) setUploading(false);
     }
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (posting.current) return;
+    if (posting.current || uploading) return;
     if (!draft.customerId || draft.amountPaise <= 0) {
       toast.error("Customer and positive amount required");
       return;
@@ -235,7 +231,7 @@ export function PaymentTransactionModal({
   return (
     <Modal open={open} onClose={onClose} title={isEditing ? "Edit Payment" : "Record Payment"}>
       <form onSubmit={handleSubmit}>
-        <fieldset disabled={checkingDuplicate || isSaving} className="min-w-0 space-y-4">
+        <fieldset disabled={uploading || checkingDuplicate || isSaving} className="min-w-0 space-y-4">
         <div>
           <span className="block text-xs text-muted mb-1">Customer *</span>
           {fixedCustomer ? (
@@ -327,6 +323,7 @@ export function PaymentTransactionModal({
             <input
               id="pay-ref"
               type="text"
+              maxLength={80}
               value={referenceNo}
               onChange={(e) => setReferenceNo(e.target.value)}
               placeholder="UTR / Cheque #"
@@ -350,7 +347,7 @@ export function PaymentTransactionModal({
 
         <label className="inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-background text-xs cursor-pointer">
           <Paperclip className="w-3.5 h-3.5 text-brand" />
-          <span>{receiptName || "Attach payment proof / receipt"}</span>
+          <span>{uploading ? "Attaching receipt…" : receiptName || "Attach payment proof / receipt"}</span>
           <input
             type="file"
             accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
@@ -366,12 +363,6 @@ export function PaymentTransactionModal({
           <input type="checkbox" checked={keepOriginalReceipt} onChange={(e) => setKeepOriginalReceipt(e.target.checked)} />
           Keep original
         </label>
-
-        {dupAttNotice && (
-          <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-500 text-xs">
-            {dupAttNotice}
-          </div>
-        )}
 
         {dupPayWarning && (
           <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs space-y-1.5">

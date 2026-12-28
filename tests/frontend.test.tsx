@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { cleanup, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import type { ReactElement } from "react";
+import { useState, type ReactElement } from "react";
 
 import { AppShell } from "../src/components/layout/AppShell";
 import { DateInput } from "../src/components/common/DateInput";
@@ -3111,4 +3111,110 @@ describe("Audit defect reproductions (UI/UX)", () => {
       if (baseImpl) invokeMock.mockImplementation(baseImpl);
     }
   });
+});
+
+it.each([
+  [0, 0, 0, "5,000.00"],
+  [12_500, 12_500, 0, "5,250.00"],
+  [0, 0, 60_000, "5,600.00"],
+] as const)("links a sale using its recorded tax amounts %i / %i / %i", async (cgstPaise, sgstPaise, igstPaise, total) => {
+  const existing = invokeMock.getMockImplementation()!;
+  const tx = {
+    ...sampleMultiItemSale, linkedInvoiceNumber: null, transportationCostPaise: 0,
+    items: [sampleMultiItemSale.items[1]], subtotalPaise: 500_000,
+    amountPaise: 500_000 + cgstPaise + sgstPaise + igstPaise, cgstPaise, sgstPaise, igstPaise,
+  };
+  invokeMock.mockImplementation(async (cmd: string, args: unknown) => {
+    if (cmd === "cmd_list_sales_register") return {data: [tx], totalPages: 1};
+    if (cmd === "cmd_invoice_sale") return tx;
+    if (cmd === "cmd_generate_linked_invoice_pdf") return [{ filename: "linked.pdf" }, { invoiceNumber: "LINK-1" }];
+    return existing(cmd, args);
+  });
+  wrap(<InvoicePage />);
+  await screen.findByRole("option", { name: /Rajeshwari Traders/ });
+  fireEvent.change(screen.getByLabelText("Link existing sale transaction"), { target: { value: tx.id } });
+  await screen.findByDisplayValue(tx.customerName);
+  expect(screen.getByText(/Grand Total:/)).toHaveTextContent("₹" + total);
+  if (igstPaise) expect(screen.getByLabelText("GST mode")).toHaveValue("inter");
+  else if (cgstPaise) expect(screen.getByPlaceholderText("CGST %")).toHaveValue("2.5");
+  else {
+    expect(screen.queryByLabelText("GST mode")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "GST Tax Invoice" }));
+    expect(screen.getByText(/Grand Total:/)).toHaveTextContent("₹5,900.00");
+    expect(screen.getByText(/differs from the recorded sale/)).toHaveTextContent("₹5,000.00");
+    fireEvent.click(screen.getByRole("button", { name: "Non-GST Bill" }));
+    expect(screen.queryByText(/differs from the recorded sale/)).toBeNull();
+    expect(screen.getByText(/Grand Total:/)).toHaveTextContent("₹5,000.00");
+  }
+  const download = vi.spyOn(invoiceExports, "downloadExportResult").mockResolvedValue(null);
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Save & Export Invoice PDF" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("cmd_generate_linked_invoice_pdf", expect.objectContaining({
+      input: expect.objectContaining({
+        saleTransactionId: tx.id, isGstInvoice: tx.amountPaise > 500_000,
+        cgstBps: cgstPaise / 50, sgstBps: sgstPaise / 50, igstBps: igstPaise / 50,
+      }),
+      expectedTotal: tx.amountPaise,
+    })));
+    await waitFor(() => expect(screen.getByLabelText("Link existing sale transaction")).toHaveValue(""));
+    expect(screen.getByPlaceholderText("CGST %")).toHaveValue("9");
+  } finally {
+    download.mockRestore();
+  }
+});
+
+it("reviews a reused receipt for this customer and lets the user save once", async () => {
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === "cmd_store_attachment_base64") return { id: "proof", originalFilename: "proof.png" };
+    if (cmd === "cmd_check_duplicate_payment") return {
+      hasPotentialDuplicate: true, hasExactUtrMatch: false, historicalFingerprintMatch: false,
+      candidates: [{ txId: "other", txDate: "2026-12-26", customerName: "QA Customer", matchReason: "Same attachment receipt" }],
+    };
+    if (cmd === "cmd_create_payment") return samplePaymentTx;
+    throw new Error("Unexpected request " + cmd);
+  });
+  wrap(<PaymentTransactionModal open onClose={() => {}} fixedCustomer={{ id: "cust_qa", name: "QA Customer" }} />);
+  fireEvent.change(screen.getByLabelText(/amount/i), { target: { value: "100" } });
+  const file = { name: "proof.png", arrayBuffer: async () => new Uint8Array([1, 2]).buffer };
+  fireEvent.change(screen.getByLabelText(/Attach payment proof/), { target: { files: [file] } });
+  await screen.findByText("proof.png");
+  fireEvent.click(screen.getByRole("button", { name: "Save Payment" }));
+  await screen.findByText(/Same attachment receipt/);
+  expect(invokeMock).toHaveBeenCalledWith("cmd_check_duplicate_payment", expect.objectContaining({
+    customerId: "cust_qa", attachmentId: "proof",
+  }));
+  expect(invokeMock.mock.calls.some(([cmd]) => cmd === "cmd_create_payment")).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Confirm Separate Payment" }));
+  await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("cmd_create_payment", expect.objectContaining({
+    input: expect.objectContaining({ amountPaise: 10_000, receiptAttachmentId: "proof", allowDuplicate: true }),
+  })));
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "cmd_create_payment")).toHaveLength(1);
+});
+
+it("does not carry a late receipt upload into another customer's payment", async () => {
+  let finish!: () => void;
+  const upload = new Promise<void>((resolve) => { finish = resolve; });
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === "cmd_store_attachment_base64") {
+      await upload;
+      return { id: "late", originalFilename: "late.png" };
+    }
+    throw new Error("Unexpected request " + cmd);
+  });
+  function Drafts() {
+    const [id, setId] = useState("first");
+    return <PaymentTransactionModal open onClose={() => setId("second")} fixedCustomer={{ id, name: id }} />;
+  }
+  wrap(<Drafts />);
+  fireEvent.input(screen.getByLabelText(/amount/i), { target: { value: "100" } });
+  const file = { name: "late.png", arrayBuffer: async () => new Uint8Array([1, 2]).buffer };
+  fireEvent.change(screen.getByLabelText(/Attach payment proof/), { target: { files: [file] } });
+  await waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === "cmd_store_attachment_base64")).toBe(true));
+  expect(screen.getByRole("button", { name: "Save Payment" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Discard" }));
+  await screen.findByText("second");
+  await act(async () => { finish(); await upload; });
+  expect(screen.queryByText("late.png")).toBeNull();
+  expect(screen.getByLabelText(/Attach payment proof/)).toBeEnabled();
 });

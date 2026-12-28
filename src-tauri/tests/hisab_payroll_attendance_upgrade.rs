@@ -285,6 +285,10 @@ fn excess_wage_payment_advance_auto_adjustment_and_reversals_gl_parity() {
             assert_eq!(ana.cash_flow.payroll_payments_paise, 700_000);
             assert_eq!(ana.cash_flow.payroll_advances_paise, 150_000);
 
+            let methods: Vec<_> = ana.cash_flow.methods_breakdown.iter()
+                .map(|m| (m.method.as_str(), m.total_paise)).collect();
+            assert_eq!(methods, [("upi", -150_000), ("cash", -700_000)]);
+
             // 5. Reverse the Rs 1,500 advance -> Due returns cleanly to Rs 1,000, Adv = Rs 0
             labour::reverse_labour_advance(conn, &a1.id, Some("Entered wrong worker"))?;
             assert!(matches!(
@@ -305,6 +309,7 @@ fn excess_wage_payment_advance_auto_adjustment_and_reversals_gl_parity() {
             assert_eq!(ana_after_rev.profit_and_loss.payroll_expenses_paise, 800_000);
             assert_eq!(ana_after_rev.cash_flow.payroll_payments_paise, 0);
             assert_eq!(ana_after_rev.cash_flow.payroll_advances_paise, 0);
+            assert!(ana_after_rev.cash_flow.methods_breakdown.is_empty());
             assert!(accounting::get_trial_balance(conn, None)?.is_balanced);
 
             // Double check ACC_WAGES_PAYABLE in Trial Balance equals Rs 8,000 Cr and ACC_STAFF_ADVANCE = 0

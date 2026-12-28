@@ -2594,3 +2594,28 @@ Base ef800fe plus sections 80–83 and the authenticated opt-in skill installati
 Based on 01c517a. No accounting or schema changes. All 58 Vitest tests passed. An isolated Rust harness ran the two installation tests and a third test using the original 1.0.4 release guide across all three targets. Five upgrade/reinstall cycles passed and a same-length edit was preserved. Fourteen static wording checks passed. These do not exercise AI decisions.
 
 TypeScript, Vite and the Tauri x64 NSIS cross-build passed on macOS with the cached SDK, with debug stripping and cross-build warnings. 7zz checked nine entries. The extracted x64 application contains the new instructions and version and differs from the build by the three NSIS marker bytes. Unsigned installer SHA-256 b8f02e65fe5aaffb777450a925cee6ab915af5ad9874e51dd9295ee9658c4750. Extracted executable SHA-256 9f690b581bc0ac0badf73a2f28b3568793fe871379cd4fea748b572b4e88cc67. Full Rust regression, installed Windows acceptance and end-to-end AI use were not part of these checks.
+
+## 86. Cash Flow, payment proof and linked invoices, 28 December 2026
+
+Local changes based on Hisab 1.0.5 (`2530291`). All inputs were synthetic. No customer profile, VM ledger, existing invoice, backup or cloud account was used.
+
+- Before the change, the FY 2026–27 fixture returned 22,000,000 paise for cash movement despite net cash of 20,000,000 paise. The first ₹100 UPI receipt after a ₹100 sale failed with a party, amount and date conflict. The linked invoice preview returned ₹5,900 for all three ₹5,000 tax bases.
+- After the change, two cash receipts totalling ₹2,20,000 and two payments given totalling ₹20,000 net to ₹2,00,000 for the method and report. The following FY is excluded. Tests also cover inline purchases, paid expenses, wage and advance reversals, archived outflows and reconciliation. Archived expenses and payroll that have no stored method are grouped separately.
+- Repeated amounts pass. Matching payment references or exact receipt uploads for the same customer warn. Confirming a separate payment commits once. Tests cover edits, customer isolation, receipt backup and restore, a discarded draft during upload, concurrent retries and rollback. The synthetic v6/v7 upgrade fixtures now remove newer projections before replaying migrations. Runtime migrations are unchanged.
+- Linked previews and mocked PDF requests agree at ₹5,000 without tax, ₹5,250 for 2.5% each CGST/SGST and ₹5,600 for 12% IGST. Switching an untaxed link manually to 9% each shows ₹5,900 with a mismatch warning. Switching back clears it. Standalone defaults remain unchanged.
+
+### Local validation on macOS ARM64
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+pnpm test
+pnpm test:integrity
+export HISAB_FAIL_CLOSED_ISOLATION=1 HISAB_SECRET_BACKEND=memory PROPTEST_CASES=64
+cargo test --manifest-path src-tauri/Cargo.toml --release --locked --offline --lib --test production_integrity --test hisab_backup_retention --test hisab_isolation_and_recovery --test hisab_attachment_compression --test hisab_transactions_and_reconciliation --no-fail-fast -- --test-threads=1
+cargo test --manifest-path src-tauri/Cargo.toml --release --locked --offline --test hisab_unified_lifecycle_validation --test hisab_payroll_attendance_upgrade --test hisab_entry_and_edit_acceptance --test hisab_exports_and_pdf_parity -- duplicate_ concurrent_payments housekeeping_expires excess_wage_payment safe_transaction_editing all_pdf_and_xlsx analysis_expense --test-threads=1
+```
+
+- Production frontend build passed. Vitest passed 63/63. Rust passed 105/105 plus 10/10 selected regressions. No failing property seeds.
+- Cargo Mutants on a disposable copy ran the release baseline for `cash_methods_net` and `same_amount_payments`. It caught both selected mutations, removal of the outgoing minus sign and inversion of the duplicate candidate check. Zero survived, timed out or were unviable. No equivalent or untested cases in this sample. Other mutations were outside scope.
+- The Vitest portion of the integrity command passed. Playwright could not launch Chromium in this macOS sandbox (Mach bootstrap failure). WebKit also stopped before test execution. Browser workflows, Windows ARM VM and native x64 acceptance, installed builds and 3M performance remain unverified for this change. No release was made.

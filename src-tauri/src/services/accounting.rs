@@ -1101,6 +1101,52 @@ pub(super) fn get_cash_disbursements(
     start_ms: Option<i64>,
     end_exclusive_ms: Option<i64>,
 ) -> AppResult<CashDisbursements> {
+    cash_disbursements_by_method(conn, start_ms, end_exclusive_ms, None)
+}
+
+type MethodTotals = std::collections::BTreeMap<String, i64>;
+
+fn add_movement(totals: &mut MethodTotals, method: String, amount: i64) -> AppResult<()> {
+    let total = totals.entry(method).or_default();
+    *total = total.checked_add(amount)
+        .ok_or_else(|| AppError::Internal("Payment method total overflow".into()))?;
+    Ok(())
+}
+
+// Overview only needs the scalar sum. Cash Flow also needs the same rows by method.
+fn sum_outflow(
+    conn: &Connection,
+    column: &str,
+    table: &str,
+    conditions: &str,
+    binds: impl rusqlite::Params,
+    methods: &mut Option<&mut MethodTotals>,
+) -> AppResult<i64> {
+    let Some(totals) = methods else {
+        return Ok(conn.query_row(
+            &format!("SELECT COALESCE(SUM({column}), 0) FROM {table} WHERE {conditions}"),
+            binds, |r| r.get(0),
+        )?);
+    };
+    let mut statement = conn.prepare(&format!(
+        "SELECT payment_method, SUM({column}) FROM {table} WHERE {conditions} GROUP BY payment_method"
+    ))?;
+    let mut rows = statement.query(binds)?;
+    let mut sum = 0i64;
+    while let Some(row) = rows.next()? {
+        let amount: i64 = row.get(1)?;
+        sum = sum.checked_add(amount).ok_or_else(|| AppError::Internal("Cash outflow overflow".into()))?;
+        add_movement(totals, row.get(0)?, -amount)?;
+    }
+    Ok(sum)
+}
+
+fn cash_disbursements_by_method(
+    conn: &Connection,
+    start_ms: Option<i64>,
+    end_exclusive_ms: Option<i64>,
+    mut methods: Option<&mut MethodTotals>,
+) -> AppResult<CashDisbursements> {
     // Use the settlement date for cash. Legacy paid rows without a paid date
     // use their posting date, as they did before settlement was tracked.
     let mut exp_clauses = vec!["is_reversed = 0", "is_paid = 1"];
@@ -1118,13 +1164,9 @@ pub(super) fn get_cash_disbursements(
         exp_binds.push(ist_day(e)?);
         exp_clauses.push("COALESCE(NULLIF(TRIM(paid_date), ''), expense_date) < ?");
     }
-    let active_expense_payments_paise: i64 = conn.query_row(
-        &format!(
-            "SELECT COALESCE(SUM(amount_paise), 0) FROM expenses WHERE {}",
-            exp_clauses.join(" AND ")
-        ),
-        rusqlite::params_from_iter(exp_binds.iter()),
-        |r| r.get(0),
+    let active_expense_payments_paise = sum_outflow(
+        conn, "amount_paise", "expenses", &exp_clauses.join(" AND "),
+        rusqlite::params_from_iter(exp_binds.iter()), &mut methods,
     )?;
     let mut hist_exp_clauses = vec!["1=1".to_string()];
     let mut hist_exp_binds: Vec<i64> = Vec::new();
@@ -1156,13 +1198,9 @@ pub(super) fn get_cash_disbursements(
         lp_binds.push(e);
         lp_clauses.push(format!("payment_date_epoch_ms < ?{}", lp_binds.len()));
     }
-    let payroll_payments_paise: i64 = conn.query_row(
-        &format!(
-            "SELECT COALESCE(SUM(net_paid_paise), 0) FROM labour_payments WHERE {}",
-            lp_clauses.join(" AND ")
-        ),
-        rusqlite::params_from_iter(lp_binds.iter()),
-        |r| r.get(0),
+    let payroll_payments_paise = sum_outflow(
+        conn, "net_paid_paise", "labour_payments", &lp_clauses.join(" AND "),
+        rusqlite::params_from_iter(lp_binds.iter()), &mut methods,
     )?;
 
     let mut adv_clauses = vec!["is_reversed = 0".to_string()];
@@ -1175,13 +1213,9 @@ pub(super) fn get_cash_disbursements(
         adv_binds.push(e);
         adv_clauses.push(format!("entry_date_epoch_ms < ?{}", adv_binds.len()));
     }
-    let payroll_advances_paise: i64 = conn.query_row(
-        &format!(
-            "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_advance_entries WHERE {}",
-            adv_clauses.join(" AND ")
-        ),
-        rusqlite::params_from_iter(adv_binds.iter()),
-        |r| r.get(0),
+    let payroll_advances_paise = sum_outflow(
+        conn, "amount_paise", "labour_advance_entries", &adv_clauses.join(" AND "),
+        rusqlite::params_from_iter(adv_binds.iter()), &mut methods,
     )?;
 
     let mut hist_pay_clauses = vec!["1=1".to_string()];
@@ -1204,6 +1238,14 @@ pub(super) fn get_cash_disbursements(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
+    // Expense and payroll summaries do not retain the original payment method.
+    if let Some(totals) = methods {
+        for amount in [hist_expense_payments_paise, hist_pay_net, hist_adv_given] {
+            if amount != 0 {
+                add_movement(totals, "archived (method unavailable)".into(), -amount)?;
+            }
+        }
+    }
     Ok(CashDisbursements {
         expense_payments_paise,
         payroll_payments_paise: payroll_payments_paise + hist_pay_net,
@@ -1234,7 +1276,7 @@ pub fn get_cash_flow(
     let tx_access = if binds.is_empty() { "NOT INDEXED" } else { "INDEXED BY idx_tx_date" };
 
     // Accumulate method totals and cash components in one streaming pass.
-    let mut pm_map = std::collections::BTreeMap::<String, i64>::new();
+    let mut pm_map = MethodTotals::new();
     let (mut active_cust_pay_recv, mut active_sale_inline_recv,
          mut active_cust_pay_given, mut active_recv_inline_paid) = (0i64,0i64,0i64,0i64);
     // Rollups have an IST midnight key. Historical offset transitions can
@@ -1263,15 +1305,12 @@ pub fn get_cash_flow(
         let (target, amount, incoming) = match (category, direction) {
             ("PAYMENT","received") => (&mut active_cust_pay_recv, row.get::<_,i64>(2)?, true),
             ("PAYMENT","paid" | "sent") => (&mut active_cust_pay_given, row.get(2)?, false),
-            ("SALE","sent") => (&mut active_sale_inline_recv, row.get(3)?, row.get::<_,i64>(3)? > 0),
+            ("SALE","sent") => (&mut active_sale_inline_recv, row.get(3)?, true),
             ("SALE","received") => (&mut active_recv_inline_paid, row.get(3)?, false),
             _ => continue,
         };
         *target = target.checked_add(amount).ok_or_else(|| AppError::Internal("Cash flow overflow".into()))?;
-        if incoming {
-            let total = pm_map.entry(row.get(4)?).or_default();
-            *total = total.checked_add(amount).ok_or_else(|| AppError::Internal("Receipt total overflow".into()))?;
-        }
+        add_movement(&mut pm_map, row.get(4)?, if incoming { amount } else { -amount })?;
     }
 
     let mut hist_clauses = vec!["1=1".to_string()];
@@ -1308,21 +1347,22 @@ pub fn get_cash_flow(
     let customer_payments_given_paise = active_cust_pay_given + hist_cust_pay_given;
     let received_goods_inline_paid_paise = active_recv_inline_paid + hist_recv_inline_paid;
 
-    let disbursements = get_cash_disbursements(conn, sms, ems)?;
+    let disbursements = cash_disbursements_by_method(conn, sms, ems, Some(&mut pm_map))?;
 
-    // Method breakdown for incoming receipts (active + historical)
+    // Historical transaction summaries retain both directions by method.
     let mut hist_pm_stmt = conn.prepare(&format!(
         "SELECT COALESCE(NULLIF(payment_method, ''), 'cash'),
-                COALESCE(SUM(payments_received_paise + sales_sent_paid_paise), 0) AS total
+                SUM(payments_received_paise + sales_sent_paid_paise - payments_given_paise - products_received_paid_paise) AS total
          FROM historical_tx_daily_summaries
-         WHERE {hist_where} AND (payments_received_paise + sales_sent_paid_paise) > 0
+         WHERE {hist_where} AND (payments_received_paise > 0 OR sales_sent_paid_paise > 0
+                                  OR payments_given_paise > 0 OR products_received_paid_paise > 0)
          GROUP BY COALESCE(NULLIF(payment_method, ''), 'cash')"
     ))?;
     for r in hist_pm_stmt.query_map(rusqlite::params_from_iter(hist_binds.iter()), |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
     })? {
         let (m, t) = r?;
-        *pm_map.entry(m).or_insert(0) += t;
+        add_movement(&mut pm_map, m, t)?;
     }
     let mut methods_breakdown: Vec<MethodBreakdownPoint> = pm_map
         .into_iter()

@@ -76,6 +76,21 @@ fn uploads_share_exact_pixels_and_keep_original_fingerprints_across_restore() {
             conn, &party.id, 1, "2026-12-02", "", Some(&raw.id),
         )?.has_potential_duplicate);
 
+        assert!(!storage::find_duplicate_payment_candidates(
+            conn, "different-customer", 47_865, "2026-12-01", "QA-RECEIPT", Some(&raw.id),
+        )?.has_potential_duplicate);
+        assert!(!storage::find_duplicate_payment_candidates_excluding(
+            conn, &party.id, 47_865, "2026-12-01", "QA-RECEIPT", Some(&raw.id), Some(&paid.id),
+        )?.has_potential_duplicate);
+        let mut another = payment(&party.id, &pending.id, 47_865);
+        another.reference_no.clear();
+        another.idempotency_key = "confirmed-receipt".into();
+        assert!(matches!(ledger::create_payment(conn, another.clone()),
+            Err(hisab_desktop_lib::error::AppError::Conflict(_))));
+        another.allow_duplicate = true;
+        assert!(ledger::create_payment(conn, another.clone())?.1);
+        assert!(!ledger::create_payment(conn, another)?.1);
+        assert_eq!(customers::get_customer_by_id(conn, &party.id)?.current_due_paise, 24_270);
         let backup = backup::create_backup(conn, &state.paths, None, "compression")?;
         assert_eq!(backup.attachment_count, 1, "cancelled original belongs outside backups");
         let raw_path = storage::resolve_attachment_path(conn, &state.paths, &raw.id)?;
@@ -98,7 +113,7 @@ fn uploads_share_exact_pixels_and_keep_original_fingerprints_across_restore() {
         assert_ne!(preview.info.sha256, raw_sha);
         assert_eq!(storage::sha256_file(&storage::resolve_attachment_path(conn, &restored.paths, &attachment_id)?)?, preview.info.sha256);
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM attachments", [], |r| r.get::<_,i64>(0))?, 1);
-        assert_eq!(conn.query_row("SELECT current_due_paise FROM customers", [], |r| r.get::<_,i64>(0))?, 72_135);
+        assert_eq!(conn.query_row("SELECT current_due_paise FROM customers", [], |r| r.get::<_,i64>(0))?, 24_270);
         assert!(db::verify_foreign_keys(conn)?);
         Ok(())
     }).unwrap();
@@ -155,6 +170,9 @@ fn schema_seven_backup_restores_without_rewriting_legacy_attachment() {
     let (path, id) = state.with_conn(|conn| {
         let att = storage::store_attachment_from_base64(conn, &state.paths, "legacy.png", &STANDARD.encode(&original), true)?;
         conn.execute("UPDATE attachments SET status='COMMITTED' WHERE id=?1", [&att.id])?;
+        conn.execute_batch(include_str!("fixtures/drop_v23_product_analysis.sql"))?;
+        conn.execute_batch(include_str!("fixtures/drop_v22_financial_daily_totals.sql"))?;
+        conn.execute_batch(include_str!("fixtures/drop_v20_search_projections.sql"))?;
         conn.execute_batch(include_str!("fixtures/drop_v17_performance_objects.sql"))?;
         conn.execute_batch(
             "DROP TABLE attachment_upload_fingerprints;
