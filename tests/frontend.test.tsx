@@ -1170,6 +1170,46 @@ describe("Hisab primary pages render & core interactions", () => {
     })));
   });
 
+  it.each([
+    [0, "Edit Product Transaction", "cmd_update_sale", sampleMultiItemSale.id, "Add Sale", "New Product Transaction"],
+    [1, "Edit Payment", "cmd_update_payment", samplePaymentTx.id, "Add Payment", "Record Payment"],
+  ] as const)("edits customer ledger row %i and refreshes the workspace", async (index, title, command, txId, add, fresh) => {
+    let payment = samplePaymentTx;
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === "cmd_get_customer_detail") {
+        const detail = await base(cmd, args);
+        detail.financials.currentBalancePaise = 516000 - 100000 - payment.amountPaise;
+        return detail;
+      }
+      if (cmd === "cmd_update_payment") {
+        payment = { ...payment, amountPaise: args.input.amountPaise };
+        return payment;
+      }
+      if (cmd === "cmd_list_transactions") {
+        const page = await base(cmd, args);
+        return { ...page, data: [{ ...sampleMultiItemSale, linkedInvoiceNumber: null }, payment] };
+      }
+      if (cmd === "cmd_update_sale") return sampleMultiItemSale;
+      return base(cmd, args);
+    });
+    wrap(<Routes><Route path="/customers/:customerId" element={<CustomerDetailPage />} /></Routes>, "/customers/cust_1");
+    fireEvent.click((await screen.findAllByRole("button", { name: "Edit transaction" }))[index]);
+    expect(await screen.findByText(title)).toBeInTheDocument();
+    if (index === 1) fireEvent.change(screen.getByDisplayValue("300"), { target: { value: "400" } });
+    invokeMock.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => {
+      const updates = invokeMock.mock.calls.filter(([cmd]) => cmd === command);
+      expect(updates).toHaveLength(1);
+      expect(updates[0][1]).toMatchObject({ input: { txId, customerId: "cust_1" } });
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === "cmd_get_customer_workspace")).toBe(true);
+    });
+    if (index === 1) expect(await screen.findByText(/3,760\.00/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: add }));
+    expect(await screen.findByText(fresh)).toBeInTheDocument();
+  });
+
   it("renders CustomerDetailPage with 7 clean ledger columns including separate Qty & Unit Price", async () => {
     wrap(
       <Routes>
@@ -1191,6 +1231,7 @@ describe("Hisab primary pages render & core interactions", () => {
     expect(screen.queryByText(/Filtered Totals/i)).toBeNull();
     expect(screen.queryByText(/Live Bal:/i)).toBeNull();
 
+    expect(screen.getByLabelText("Linked to statutory invoice HSB-0011")).toBeDisabled();
     // Clicking Add Sale opens New Product Transaction with locked customer and no Linked Payment
     fireEvent.click(screen.getByRole("button", { name: /Add Sale/i }));
     expect(await screen.findByText("New Product Transaction")).toBeInTheDocument();

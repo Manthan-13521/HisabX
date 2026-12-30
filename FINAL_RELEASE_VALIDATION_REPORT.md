@@ -2648,3 +2648,9 @@ Version-only update to 0eac37c. All 63 frontend tests passed. TypeScript, Vite a
 Based on 60e00b9. The two rendered Entry tests first reproduced ₹6 and ₹11 for one ₹56 item. After calculating the displayed Entry subtotal from quantity and rate, both showed ₹56 with separate discounts and unchanged totals ₹75.19 and ₹57.68. Fractional multi-item quantities and the unchanged customer ledger were checked. No storage or posting changes.
 
 All 66 Vitest tests passed. TypeScript, Vite and the Windows x64 NSIS build passed. Verified the installer checksum, nine archive entries and 2.0.1.0 version resources on the installer and AMD64 payload. Unsigned. No live Windows run for this display change.
+
+## 91. Customer Details transaction editing, 30 December 2026
+
+Base 6e661c5. pnpm test passed 66 before and 68 after. Mocked cust_1 tests checked original IDs on sale/payment updates, workspace refresh, ₹400 payment replacing ₹300 with ₹3,760 due, fresh Add forms and disabled linked invoice HSB-0011. pnpm build passed. The isolated release Cargo production_integrity test filter edit passed 5/5 including concurrent edits, fiscal boundaries and rollback. pnpm test:integrity reached Playwright but macOS denied Chromium Mach port registration. No live Windows or full browser verification.
+
+2.0.2 release verification, 30 December 2026. pnpm test 68/68. Tauri cargo-xwin NSIS x64 build passed, unsigned. Installer archive and SHA-256 verified, both PE versions 2.0.2.0. UTM Windows 11 ARM Run770622710 tested extracted AMD64 payload SHA-256 509913aa64add68ab35ce1682c24b49d7e4daffad558ce4ce272b49f1c15be97 in a fresh synthetic profile via Playwright WebView2. Customer Details sale ₹100 to ₹500 and cash receipt ₹200 to ₹300 displayed ₹200 receivable, two rows. Read-only SQLite confirmed both amounts, integrity OK and zero foreign-key failures. No browser errors recorded. Installer wizard and native x64 hardware untested.

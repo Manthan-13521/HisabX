@@ -44,7 +44,7 @@ import {
   tryAcquireGlobalExport,
   useGlobalExportActive,
 } from "../lib/exportLock";
-import type { LedgerPageCursor } from "../lib/ipc";
+import type { LedgerPageCursor, TransactionRecord } from "../lib/ipc";
 import {
   PartyLedgerCleanupModal,
   type PartyCleanupMode,
@@ -73,6 +73,7 @@ export function CustomerDetailPage() {
   const [uploadingTxId, setUploadingTxId] = useState<string | null>(null);
 
   // Quick Add Sale & Payment modals
+  const [editingTx, setEditingTx] = useState<TransactionRecord | null>(null);
   const [saleOpen, setSaleOpen] = useState(false);
   const [paymentOpen, setPaymentOpen] = useState(false);
 
@@ -608,6 +609,7 @@ export function CustomerDetailPage() {
         uploadingTxId={uploadingTxId}
         onViewReceipt={(attId) => setViewerAttachmentId(attId)}
         onUploadReceipt={(txId, file) => void handleAttachReceipt(txId, file)}
+        onEditTx={setEditingTx}
         onReverseTx={(txId) => setReverseTxId(txId)}
       />
 
@@ -771,14 +773,22 @@ export function CustomerDetailPage() {
       </Modal>
 
       <SaleTransactionModal
-        open={saleOpen}
-        onClose={() => setSaleOpen(false)}
+        open={saleOpen || editingTx?.category === "SALE"}
+        editingTransaction={editingTx?.category === "SALE" ? editingTx : null}
+        onClose={() => {
+          setSaleOpen(false);
+          setEditingTx(null);
+        }}
         fixedCustomer={{ id: customer.id, name: customer.name }}
       />
 
       <PaymentTransactionModal
-        open={paymentOpen}
-        onClose={() => setPaymentOpen(false)}
+        open={paymentOpen || editingTx?.category === "PAYMENT"}
+        editingTransaction={editingTx?.category === "PAYMENT" ? editingTx : null}
+        onClose={() => {
+          setPaymentOpen(false);
+          setEditingTx(null);
+        }}
         fixedCustomer={{ id: customer.id, name: customer.name }}
         onSaved={() => { void qc.invalidateQueries({ queryKey: ["sales-trends"] }); }}
       />
