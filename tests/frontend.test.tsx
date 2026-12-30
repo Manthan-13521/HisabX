@@ -1,3 +1,4 @@
+import { LedgerTransactionTable } from "../src/components/transactions/LedgerTransactionTable";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, cleanup, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -3217,4 +3218,39 @@ it("does not carry a late receipt upload into another customer's payment", async
   await act(async () => { finish(); await upload; });
   expect(screen.queryByText("late.png")).toBeNull();
   expect(screen.getByLabelText(/Attach payment proof/)).toBeEnabled();
+});
+
+it.each([
+  [5000, 6700, 219, 7519, "75.19"],
+  [4500, 4500, 168, 5768, "57.68"],
+])("Entry shows ₹56 before a %i paise discount without changing Total", (discount, freight, gst, total, expected) => {
+  const tx = {
+    ...sampleMultiItemSale, items: [{ ...sampleMultiItemSale.items[0], pricePaise: 5600 }],
+    discountPaise: discount, subtotalPaise: 5600 - discount, transportationCostPaise: freight,
+    cgstPaise: gst, amountPaise: total, paidAmountPaise: 0, linkedInvoiceNumber: null,
+  };
+  wrap(<LedgerTransactionTable transactions={[tx]} showEntryColumns onViewReceipt={() => {}} onUploadReceipt={() => {}} />);
+  const cells = screen.getAllByRole("cell");
+  expect(cells[7].firstElementChild?.textContent).toBe("₹56.00");
+  expect(cells[7]).toHaveTextContent("Discount -₹" + (discount / 100).toFixed(2));
+  expect(cells[8].textContent).toBe("₹" + expected);
+});
+
+it("shows gross fractional item subtotals only in Entry and keeps the customer ledger unchanged", () => {
+  const tx = {
+    ...sampleMultiItemSale, discountPaise: 500, subtotalPaise: 10100, amountPaise: 10100,
+    transportationCostPaise: 0, paidAmountPaise: 0, linkedInvoiceNumber: null,
+    items: [
+      { ...sampleMultiItemSale.items[0], qtyMilli: 1500, pricePaise: 4000, discountPaise: 500 },
+      { ...sampleMultiItemSale.items[1], qtyMilli: 2000, pricePaise: 2300 },
+    ],
+  };
+  const props = { transactions: [tx], onViewReceipt: () => {}, onUploadReceipt: () => {} };
+  const entry = wrap(<LedgerTransactionTable {...props} showEntryColumns />);
+  expect(screen.getByText("₹60.00")).toBeInTheDocument();
+  expect(screen.getByText("₹46.00")).toBeInTheDocument();
+  expect(screen.getByText("₹101.00")).toBeInTheDocument();
+  entry.unmount();
+  wrap(<LedgerTransactionTable {...props} />);
+  expect(screen.getByText("₹55.00")).toBeInTheDocument();
 });

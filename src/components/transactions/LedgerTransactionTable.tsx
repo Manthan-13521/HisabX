@@ -386,15 +386,13 @@ export function LedgerTransactionTable({
 
                 if (isSingleProduct) {
                   const it = items[0];
-                  const itemLinePaise = Math.max(
-                    0,
-                    calcLineAmountPaise(it.qtyMilli, it.pricePaise) - (it.discountPaise || 0)
-                  );
+                  const gross = calcLineAmountPaise(it.qtyMilli, it.pricePaise);
                   const storedSub =
                     tx.subtotalPaise > 0 || taxTotal > 0 || tx.transportationCostPaise > 0
                       ? tx.subtotalPaise
-                      : itemLinePaise;
-                  singleSubtotalDisplay = formatRupees(storedSub);
+                      : Math.max(0, gross - (it.discountPaise || 0));
+                  // Entry lists the full discount separately below the gross subtotal.
+                  singleSubtotalDisplay = formatRupees(showEntryColumns ? gross : storedSub);
 
                   if (taxTotal > 0) subtotalCharges.push(`GST ${formatRupees(taxTotal)}`);
                   if (tx.transportationCostPaise > 0) {
@@ -557,7 +555,9 @@ export function LedgerTransactionTable({
                           {row.unitPriceDisplay}
                         </td>
                         <td className={`px-3 py-1 text-xs text-right tabular-nums font-medium text-foreground whitespace-nowrap ${colDivider}`}>
-                          {formatRupees(row.totalPaise)}
+                          {formatRupees(showEntryColumns
+                            ? calcLineAmountPaise(tx.items[itemIdx].qtyMilli, tx.items[itemIdx].pricePaise)
+                            : row.totalPaise)}
                         </td>
                         <td className={`px-3 py-1 text-xs text-right whitespace-nowrap ${colDivider}`} />
                         {itemIdx === 0 && (

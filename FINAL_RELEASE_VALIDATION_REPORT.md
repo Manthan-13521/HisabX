@@ -2642,3 +2642,9 @@ Based on 7b944af. The previous print CSS forced the invoice to 210 mm before mar
 ## 89. Hisab 2.0.0 packaging, 28 December 2026
 
 Version-only update to 0eac37c. All 63 frontend tests passed. TypeScript, Vite and cargo-xwin NSIS build succeeded with a debug stripping warning. The installer is unsigned. Both installer and extracted application carry Windows file and product version 2.0.0.0. The payload is AMD64. The archive test passed with nine entries and no QA datasets or Playwright tools. Installer SHA-256 3cb0b53483dbf8cd1dd7e02eaebdeb87105f7d9004f6882c820f42872e69fdc8. The Windows runtime evidence above covers the preceding candidate. No separate 2.0.0 upgrade or native hardware run.
+
+## 90. Hisab 2.0.1 Entry subtotal, 30 December 2026
+
+Based on 60e00b9. The two rendered Entry tests first reproduced ₹6 and ₹11 for one ₹56 item. After calculating the displayed Entry subtotal from quantity and rate, both showed ₹56 with separate discounts and unchanged totals ₹75.19 and ₹57.68. Fractional multi-item quantities and the unchanged customer ledger were checked. No storage or posting changes.
+
+All 66 Vitest tests passed. TypeScript, Vite and the Windows x64 NSIS build passed. Verified the installer checksum, nine archive entries and 2.0.1.0 version resources on the installer and AMD64 payload. Unsigned. No live Windows run for this display change.
